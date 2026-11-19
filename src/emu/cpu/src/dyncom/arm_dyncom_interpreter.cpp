@@ -29,6 +29,10 @@
 
 #include <cpu/arm_interface.h>
 
+#if EKA2L1_DYNCOM_WASMJIT
+#include <cpu/dyncom/wasmjit/wasmjit.h>
+#endif
+
 #define RM BITS(sht_oper, 0, 3)
 #define RS BITS(sht_oper, 8, 11)
 
@@ -1896,6 +1900,16 @@ static unsigned int InterpreterTranslateInstruction(ARMul_State *cpu, const std:
     return inst_size;
 }
 
+#if EKA2L1_DYNCOM_WASMJIT
+namespace eka2l1::arm::wasmjit {
+    // For the recompiler, which leaves such a block to the interpreter.
+    bool interpreter_accelerates(ARMul_State *cpu, const std::uint32_t pc) {
+        loop_accel_inst desc;
+        return analyze_thumb_bulk_loop(cpu, pc, desc);
+    }
+}
+#endif
+
 static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, std::uint32_t addr) {
     // Decode instruction, get index
     // Allocate memory and init InsCream
@@ -1904,6 +1918,9 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
     ARM_INST_PTR inst_base = nullptr;
     TransExtData ret = TransExtData::NON_BRANCH;
     int size = 0; // instruction size of basic block
+#if EKA2L1_DYNCOM_WASMJIT
+    eka2l1::arm::wasmjit::put_header(cpu);
+#endif
     bb_start = cpu->trans_cache_buf_top;
 
     std::uint32_t phys_addr = addr;
@@ -1969,6 +1986,9 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
 
 static int InterpreterTranslateSingle(ARMul_State *cpu, std::size_t &bb_start, std::uint32_t addr) {
     ARM_INST_PTR inst_base = nullptr;
+#if EKA2L1_DYNCOM_WASMJIT
+    eka2l1::arm::wasmjit::put_header(cpu);
+#endif
     bb_start = cpu->trans_cache_buf_top;
 
     std::uint32_t phys_addr = addr;
@@ -2502,6 +2522,20 @@ unsigned InterpreterMainLoop(ARMul_State *cpu, std::uint32_t &num_instrs) {
 
 #define PC (cpu->Reg[15])
 
+// The recompiler's door: where the block at `ptr` is about to be interpreted,
+// run its compiled region instead when it has one (or is due one). Compiled
+// code leaves Reg[15] and the flags where the interpreter keeps them, so the
+// loop just looks the next block up.
+#if EKA2L1_DYNCOM_WASMJIT
+#define WASMJIT_ENTER                                                    \
+    if (cpu->jit && eka2l1::arm::wasmjit::enter(cpu, ptr, num_instrs)) { \
+        link = nullptr;                                                  \
+        goto DISPATCH;                                                   \
+    }
+#else
+#define WASMJIT_ENTER
+#endif
+
 // GCC and Clang have a C++ extension to support a lookup table of labels. Otherwise, fallback
 // to a clunky switch statement.
 #if defined __GNUC__ || defined __clang__
@@ -2749,6 +2783,7 @@ DISPATCH : {
     if (link && link_gen == gen && link->gen == gen && link->pc == cpu->Reg[15]) {
         ptr = link->ptr;
         link = nullptr;
+        WASMJIT_ENTER;
         inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
         GOTO_NEXT_INST;
     }
@@ -2808,6 +2843,7 @@ DISPATCH : {
     link = nullptr;
     link_gen = cpu->trans_gen;
 
+    WASMJIT_ENTER;
     inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
     GOTO_NEXT_INST;
 }

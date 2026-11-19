@@ -133,6 +133,18 @@ else()
             dynarmic)
 endif()
 
+if (EMSCRIPTEN)
+    # The ARM to WebAssembly recompiler: part of every WebAssembly build of the
+    # interpreter (EKA2L1_DYNCOM_WASMJIT in armstate.h), switched at run time.
+    # The frontend that links it needs -sALLOW_TABLE_GROWTH.
+    target_sources(cpu PRIVATE
+            include/cpu/dyncom/wasmjit/wasmjit.h
+            src/dyncom/wasmjit/compiler.cpp
+            src/dyncom/wasmjit/compiler.h
+            src/dyncom/wasmjit/emitter.h
+            src/dyncom/wasmjit/runtime.cpp)
+endif()
+
 if (EKA2L1_DYNCOM_PROFILE)
     # PUBLIC so the ARMul_State layout (which gains two profiling fields) is
     # consistent in every TU that includes armstate.h, avoiding an ODR mismatch.

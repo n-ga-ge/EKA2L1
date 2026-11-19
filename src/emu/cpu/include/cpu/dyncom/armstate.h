@@ -32,6 +32,18 @@ namespace eka2l1::arm {
     class exclusive_monitor;
 }
 
+// The ARM to WebAssembly recompiler (cpu/dyncom/wasmjit/) is part of every
+// WebAssembly build of the interpreter; whether it runs is a switch at run time.
+#if defined(__EMSCRIPTEN__) && !defined(EKA2L1_DYNCOM_NO_WASMJIT)
+#define EKA2L1_DYNCOM_WASMJIT 1
+
+namespace eka2l1::arm::wasmjit {
+    struct state;
+}
+#else
+#define EKA2L1_DYNCOM_WASMJIT 0
+#endif
+
 #if defined(__EMSCRIPTEN__)
 // The cache is part of the CPU state and is zero-filled with it, so in a
 // browser its whole size is real memory from the start. A full cache is
@@ -411,6 +423,13 @@ public:
 
     // Bumped on every translation flush; invalidates all block_link entries.
     std::uint32_t trans_gen = 1;
+
+#if EKA2L1_DYNCOM_WASMJIT
+    // The recompiler's state: `jit` while it is switched on for the running
+    // time slice, `jit_state` for as long as it exists.
+    eka2l1::arm::wasmjit::state *jit = nullptr;
+    eka2l1::arm::wasmjit::state *jit_state = nullptr;
+#endif
 
     void flush_block_l1_cache() {
         trans_gen++;

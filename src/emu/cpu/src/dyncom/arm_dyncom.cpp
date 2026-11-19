@@ -29,6 +29,10 @@
 #include <common/webdiag/speed.h>
 #endif
 
+#if EKA2L1_DYNCOM_WASMJIT
+#include <cpu/dyncom/wasmjit/wasmjit.h>
+#endif
+
 namespace eka2l1::arm {
     dyncom_core::dyncom_core(arm::exclusive_monitor *monitor, const std::size_t page_bits)
         : monitor_(monitor)
@@ -42,6 +46,9 @@ namespace eka2l1::arm {
     }
 
     dyncom_core::~dyncom_core() {
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::destroy(state_.get());
+#endif
     }
 
     void dyncom_core::run(const std::uint32_t instruction_count) {
@@ -49,7 +56,13 @@ namespace eka2l1::arm {
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = instruction_count;
 
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::slice_begin(state_.get());
+#endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::slice_end(state_.get());
+#endif
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.cache_bytes.store(state_->trans_cache_buf_top, std::memory_order_relaxed);
 #endif
@@ -64,6 +77,10 @@ namespace eka2l1::arm {
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = 1;
 
+#if EKA2L1_DYNCOM_WASMJIT
+        // A single step is the interpreter's.
+        state_->jit = nullptr;
+#endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
     }
 
