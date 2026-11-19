@@ -80,8 +80,8 @@ namespace eka2l1::arm::wasmjit {
     // measurements.
     settings &tune();
 
-    // The switch. It may be called from any thread and takes effect when the
-    // core starts its next time slice.
+    // The switch, on from the start. It may be called from any thread and
+    // takes effect when the core starts its next time slice.
     void set_enabled(bool on);
     bool enabled();
 

@@ -31,9 +31,9 @@
 //   ?memory=<MB>  the heap's ceiling, 1024 (default) to 2048; an N-Gage 2.0
 //                 game gets 2048 without asking, which its phone needs
 //   ?diag=1|0     show or hide the performance overlay (see diag/hud.js)
-//   ?jit=1|0      switch the recompiler on or off: the game's ARM code is
-//                 then compiled to WebAssembly, or interpreted. Without the
-//                 parameter the emulator's own default applies; the
+//   ?jit=0|1      switch the recompiler off or on: the game's ARM code is
+//                 then interpreted, or compiled to WebAssembly. It is on
+//                 without the parameter (the emulator's own default); the
 //                 diagnostics say which one ran (diag/speed.js).
 //                 ?jitset=threshold:200,... sets its limits, for measurements
 //   ?room=<code>  join that multiplayer room once the game is running (see

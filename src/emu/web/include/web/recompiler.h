@@ -22,8 +22,8 @@ namespace eka2l1::web {
     // countExits on, GET ...?exits=1 adds "exits": how often compiled code
     // went back to the interpreter, by the kind of instruction that sent it.
     //
-    // The switch takes effect when the emulated processor starts its next time
-    // slice; guest code that is not compiled, and all of it while the switch
+    // The recompiler is on from the start. The switch takes effect when the
+    // emulated processor starts its next time slice; guest code that is not compiled, and all of it while the switch
     // is off, is interpreted. Like GET /v1/web/diag this is answered on the
     // dispatcher thread without the control lock.
 

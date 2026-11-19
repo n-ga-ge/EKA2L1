@@ -63,6 +63,11 @@ export const LIMITS = {
   // machine busy with other work it did 90 to 92, which holds a game back as
   // well. Pinned to one core it does 102, and nothing is said.
   fast: 100,
+  // The same with the recompiler on, which runs a game's code several times
+  // as fast as the interpreter: the reference laptop does 320 to 600 million
+  // a second in six games (docs/emulator-port.md, "Performance"), and under
+  // a quota of 30% of a core well under half of that.
+  fastCompiled: 250,
   // The refreshes a second the emulator's frame limit stands for when it is
   // not known, and when it is switched off (the emulator then uses 240).
   refresh: 60,
@@ -274,6 +279,14 @@ export function pace(data) {
   return null;
 }
 
+// Below how many million instructions per second of running the game's code
+// a device that sets the pace is said to hold the game back, and what a fast
+// computer does: both depend on whether the code was compiled or interpreted.
+export function fastLimit(data) {
+  const compiled = data && data.recompiler && data.recompiler.on && data.recompiler.share >= 0.5;
+  return compiled ? { below: LIMITS.fastCompiled, reference: 400 } : { below: LIMITS.fast, reference: LIMITS.fast + 20 };
+}
+
 const fpsText = (data) => (data.fps && Number.isFinite(data.fps.average) ? `${number(data.fps.average, 1)} frames per second` : null);
 
 export default {
@@ -321,13 +334,14 @@ export default {
 
     // The device sets the pace and is faster than the phone was, but well
     // behind a fast computer: the game runs, slower than it can.
-    if (who === 'device' && Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.fast) {
+    const fast = fastLimit(data);
+    if (who === 'device' && Number.isFinite(data.mipsCode) && data.mipsCode < fast.below) {
       return [{
         code: 'cpu-bound',
         level: 'warn',
         title: 'This device holds the game back.',
         detail: `The emulated phone's processor was busy ${percent(data.busy)} of the last ${Math.round(data.seconds)} seconds, so the game runs as fast as this device lets it.`
-          + ` The device ran the game's code at ${number(data.mipsCode, 0)} million instructions a second; a fast computer does more than ${LIMITS.fast + 20}.`
+          + ` The device ran the game's code at ${number(data.mipsCode, 0)} million instructions a second; a fast computer does more than ${fast.reference}.`
           + (shown ? ` The game showed ${shown}.` : '') + (lateText ? ` ${lateText[0].toUpperCase()}${lateText.slice(1)}.` : ''),
         advice: 'Close other programs and browser tabs, plug the device in and switch off its power saving, then try again. On a faster device this game runs faster.',
       }];

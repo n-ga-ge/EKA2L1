@@ -38,17 +38,20 @@ export const REFERENCE_MIPS = { wasm: 830, js: 460 };
 // the game, the one that draws, the sound mixer, and the page's own.
 export const BUSY_THREADS = 4;
 
-// The score below which the device runs a game's code slower than the phone
-// did. The speed section (speed.js) measures that directly while a game is
-// played: the reference machine interprets about 135 million instructions a
-// second, the phone ran about 50 (LIMITS.phone there), which is 0.37 of it.
+// The score below which the most demanding games cannot keep their pace. With
+// the recompiler (on unless switched off) the reference machine runs the most
+// demanding game measured, Shadowkey, with its processor busy about a third
+// of the time: 0.29 to 0.35, of which 0.11 is the emulator's own work for the
+// game. At 0.4 of the reference's speed that is 0.7 to 0.9 of the time, which
+// is where a game starts to fall behind.
 export const GAME_NEEDS = 0.4;
 
-// device-slow: below `bad` the device is slower than the phone and a
-// demanding game cannot keep its pace. Below `warn` such a game runs, clearly
-// slower than on a fast computer: the speed section warns below 100 million a
-// second (LIMITS.fast there), 0.7 of the reference.
-export const SLOW = { warn: 0.7, bad: GAME_NEEDS };
+// device-slow: below `bad` a demanding game cannot keep its pace. Below
+// `warn` it still does, with little to spare: at half the reference's speed
+// the processor is busy two thirds of the time in such a game. (Before the
+// recompiler the warning started at 0.7, the 100 million interpreted
+// instructions a second below which the speed section warned.)
+export const SLOW = { warn: 0.5, bad: GAME_NEEDS };
 
 // main-thread-stalls: in the last two minutes of play that were watched, the
 // page's thread was held up at least `count` times and for at least `share`
@@ -286,7 +289,7 @@ function benchRow(bench, spare) {
   return {
     label,
     value: `${percent(bench.score)} of the reference computer`,
-    note: `${how} Below about ${percent(SLOW.warn)} demanding games run slower than they can, below ${percent(GAME_NEEDS)} they cannot keep their pace.`,
+    note: `${how} Below about ${percent(SLOW.warn)} demanding games have little to spare, below ${percent(GAME_NEEDS)} they cannot keep their pace.`,
     mark: bench.score < SLOW.bad ? 'bad' : bench.score < SLOW.warn ? 'warn' : 'ok',
   };
 }
@@ -411,7 +414,7 @@ const section = {
         code: 'device-slow',
         level: bad ? 'bad' : 'warn',
         title: bad ? 'This device is too slow for demanding games' : 'This device is on the slow side for demanding games',
-        detail: `In the speed test it reached ${percent(bench.score)} of the speed of the computer the games are tested on. Below about ${percent(needs)} the most demanding games cannot keep their pace; between that and ${percent(SLOW.warn)} they run, slower than on a fast computer.`
+        detail: `In the speed test it reached ${percent(bench.score)} of the speed of the computer the games are tested on. Below about ${percent(needs)} the most demanding games cannot keep their pace; between that and ${percent(SLOW.warn)} they keep it with little to spare.`
           + (Number.isFinite(bench.bestScore) && bench.bestScore >= bench.score * UNEVEN
             ? ` The speed was uneven, ${percent(bench.bestScore)} at its best, as it is when other programs use the processor or the device saves power.` : '')
           + (bench.withGame ? ' A game was running during the test, which can lower the result.' : ''),

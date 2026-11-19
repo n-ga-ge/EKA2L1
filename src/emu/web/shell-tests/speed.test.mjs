@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import speed, { LIMITS, between, lateShare, measure, pace, refreshMs, tenth } from '../shell/diag/speed.js';
+import speed, { LIMITS, between, fastLimit, lateShare, measure, pace, refreshMs, tenth } from '../shell/diag/speed.js';
 
 // A stretch of `seconds` samples, one a second. `each` describes one second of
 // the emulator, or is a function of the second's number that does:
@@ -336,6 +336,25 @@ test('findings: the speed of the interpreter decides, at the limit', () => {
   const at = (mips) => codes(measure(stretch(30, { ...SHADOWKEY, mips })));
   assert.deepEqual(at(LIMITS.phone - 1), ['cpu-bound']);
   assert.deepEqual(at(LIMITS.fast + 1), []);
+});
+
+test('findings: with the recompiler on, "well behind a fast computer" is measured against compiled code', () => {
+  const compiled = { recompiler: { on: true, share: 0.99 } };
+  const at = (mips, options = compiled) => speed.findings(measure(stretch(30, { ...SHADOWKEY, mips }, options)));
+  // 150 million a second is fine interpreted and slow compiled.
+  assert.deepEqual(at(150, {}), []);
+  const slow = at(150);
+  assert.deepEqual(slow.map((finding) => `${finding.code} ${finding.level}`), ['cpu-bound warn']);
+  assert.match(slow[0].detail, /150 million instructions a second; a fast computer does more than 400/);
+  assert.deepEqual(at(LIMITS.fastCompiled - 1).map((finding) => finding.level), ['warn']);
+  assert.deepEqual(at(LIMITS.fastCompiled + 1), []);
+  // Slower than the phone is as bad as ever.
+  assert.deepEqual(at(LIMITS.phone - 1).map((finding) => finding.level), ['bad']);
+  // A build with the recompiler switched off, or one that ran next to nothing
+  // compiled, is held to the interpreter's limit.
+  assert.deepEqual(at(150, { recompiler: { on: false } }), []);
+  assert.deepEqual(at(150, { recompiler: { on: true, share: 0.1 } }), []);
+  assert.deepEqual(fastLimit(null), { below: LIMITS.fast, reference: LIMITS.fast + 20 });
 });
 
 test('findings: faster than the phone and well behind a fast computer is a warning', () => {

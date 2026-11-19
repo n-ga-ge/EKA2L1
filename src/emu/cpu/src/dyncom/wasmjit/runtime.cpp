@@ -132,7 +132,10 @@ namespace eka2l1::arm::wasmjit {
         };
 
         settings g_settings;
-        std::atomic<bool> g_wanted{ false };
+        // On unless switched off: the differential test and the reference
+        // games in Chrome and Firefox are the evidence (the arcade
+        // repository's docs/emulator-port.md has the numbers).
+        std::atomic<bool> g_wanted{ true };
         std::atomic<int> g_available{ -1 };
         std::uint32_t g_exit_counts[EXIT_SLOTS];
 
