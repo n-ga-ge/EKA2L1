@@ -5,7 +5,12 @@
 
 #include <common/algorithm.h>
 #include <common/cvt.h>
+#include <common/platform.h>
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/speed.h>
+#endif
 #include <cpu/arm_interface.h>
+#include <cpu/dyncom/standin.h>
 #include <kernel/codeseg.h>
 #include <kernel/kernel.h>
 #include <kernel/process.h>
@@ -167,7 +172,7 @@ namespace eka2l1::enhance {
         return list;
     }
 
-    json engine::sample(const double milliseconds, const std::size_t limit) {
+    json engine::sample(const double milliseconds, const std::size_t limit, const bool guest_only) {
         arm::core *cpu = kern()->get_cpu();
         if (!cpu) {
             throw api_error(409, "no_device", "no device is booted");
@@ -176,16 +181,43 @@ namespace eka2l1::enhance {
         // Read the program counter and the link register as fast as this
         // thread can, while the guest runs on its own. The reads race with the
         // interpreter, which is fine for a histogram.
+        //
+        // The program counter stands still while the emulator works for the
+        // guest (a system call, a hook) and while no thread runs, so a sample
+        // taken then says nothing about guest code. Where the build counts
+        // those states (the browser's), each sample is put under what the
+        // guest's thread was doing, and `guest_only` keeps the histogram to
+        // the samples that saw guest code being interpreted. Another build
+        // counts every sample and says so (`guestOnly` false).
         std::unordered_map<std::uint64_t, std::uint32_t> counts;
+        std::unordered_map<std::uint32_t, std::uint32_t> call_counts;
         std::uint64_t samples = 0;
+        std::uint64_t in_guest = 0;
+        std::uint64_t in_call = 0;
         const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double, std::milli>(milliseconds);
 
         while (std::chrono::steady_clock::now() < until) {
             for (int n = 0; n < 512; n++) {
                 const std::uint64_t pc = cpu->get_pc();
                 const std::uint64_t lr = cpu->get_lr();
-                counts[(pc << 32) | lr]++;
                 samples++;
+
+#if EKA2L1_PLATFORM(WEB)
+                const bool running = webdiag::speed.interpreting.load(std::memory_order_relaxed) != 0;
+                const bool calling = webdiag::speed.in_call.load(std::memory_order_relaxed) != 0;
+
+                if (running && calling) {
+                    in_call++;
+                    call_counts[static_cast<std::uint32_t>(pc)]++;
+                } else if (running) {
+                    in_guest++;
+                }
+
+                if (guest_only && (!running || calling)) {
+                    continue;
+                }
+#endif
+                counts[(pc << 32) | lr]++;
             }
             std::this_thread::yield();
         }
@@ -199,8 +231,24 @@ namespace eka2l1::enhance {
                 hex(static_cast<std::uint32_t>(sorted[n].first)), static_cast<std::int64_t>(sorted[n].second) });
         }
 
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> calls_sorted(call_counts.begin(), call_counts.end());
+        std::sort(calls_sorted.begin(), calls_sorted.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+
+        json::array calls;
+        for (std::size_t n = 0; n < calls_sorted.size() && n < 200; n++) {
+            calls.push_back(json::array{ hex(calls_sorted[n].first), static_cast<std::int64_t>(calls_sorted[n].second) });
+        }
+
         return { { "samples", static_cast<std::int64_t>(samples) }, { "distinct", static_cast<std::int64_t>(sorted.size()) },
-            { "columns", json::array{ "pc", "lr", "count" } }, { "top", top } };
+            { "guest", static_cast<std::int64_t>(in_guest) }, { "inCall", static_cast<std::int64_t>(in_call) },
+#if EKA2L1_PLATFORM(WEB)
+            { "states", true },
+            { "guestOnly", guest_only },
+#else
+            { "states", false },
+            { "guestOnly", false },
+#endif
+            { "columns", json::array{ "pc", "lr", "count" } }, { "top", top }, { "calls", calls } };
     }
 
     json engine::debug_hook_json(const debug_hook &hook, const bool with_hits) {
@@ -414,7 +462,8 @@ namespace eka2l1::enhance {
             if (!std::isfinite(milliseconds) || milliseconds < 1 || milliseconds > 30000) {
                 throw api_error(400, "bad_request", "`ms` must be between 1 and 30000");
             }
-            return response::from_json(sample(milliseconds, static_cast<std::size_t>(std::clamp(body["limit"].number(400), 1.0, 20000.0))));
+            return response::from_json(sample(milliseconds, static_cast<std::size_t>(std::clamp(body["limit"].number(400), 1.0, 200000.0)),
+                body["guest"].boolean(false)));
         }
 
         if (debug && what == "hooks") {
@@ -676,10 +725,44 @@ namespace eka2l1::enhance {
         throw api_error(404, "not_found", "unknown endpoint; see GET /v1");
     }
 
+    // GET and PATCH /v1/debug/standins: the host routines that stand in for
+    // guest ones (cpu/dyncom/standin.h). They are the interpreter's own and
+    // need no emulated system, so the switch can be set before one is started.
+    static response standins_route(const request &req) {
+        if (req.method == "PATCH") {
+            const json body = req.data();
+            if (!body["enabled"].is_boolean()) {
+                throw api_error(400, "bad_request", "`enabled` must be true or false");
+            }
+            arm::standin::set_enabled(body["enabled"].boolean());
+        } else if (req.method != "GET") {
+            throw api_error(405, "method_not_allowed", "GET or PATCH");
+        }
+
+        json::array routines;
+        for (std::size_t n = 0; n < arm::standin::count(); n++) {
+            const arm::standin::routine &routine = arm::standin::routine_at(n);
+            const arm::standin::counters &counted = arm::standin::counters_at(n);
+            routines.push_back({ { "name", routine.name },
+                { "address", routine.address ? json(hex(routine.address)) : json(nullptr) },
+                { "found", static_cast<std::int64_t>(counted.found.load(std::memory_order_relaxed)) },
+                { "calls", static_cast<std::int64_t>(counted.calls.load(std::memory_order_relaxed)) },
+                { "declined", static_cast<std::int64_t>(counted.declined.load(std::memory_order_relaxed)) },
+                { "instructions", static_cast<std::int64_t>(counted.instructions.load(std::memory_order_relaxed)) } });
+        }
+
+        return response::from_json({ { "enabled", arm::standin::enabled() }, { "routines", routines } });
+    }
+
     bool handle_request(system *sys, const request &req, response &res) {
         const auto &p = req.path;
         if (p.size() < 2 || p[0] != "v1" || (p[1] != "debug" && p[1] != "enhance")) {
             return false;
+        }
+
+        if ((p.size() == 3) && (p[1] == "debug") && (p[2] == "standins")) {
+            res = standins_route(req);
+            return true;
         }
 
         if (!sys || !sys->get_kernel_system()) {

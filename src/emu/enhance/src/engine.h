@@ -232,7 +232,7 @@ namespace eka2l1::enhance {
         kernel::process *process_of(const control::request &req, const control::json &body);
         control::json codesegs();
         control::json threads();
-        control::json sample(double milliseconds, std::size_t limit);
+        control::json sample(double milliseconds, std::size_t limit, bool guest_only);
         control::json debug_hook_json(const debug_hook &hook, bool with_hits);
         control::json status();
         control::json frame_json(const frame &f);

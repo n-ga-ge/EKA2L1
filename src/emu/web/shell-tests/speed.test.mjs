@@ -23,7 +23,7 @@ import speed, { LIMITS, between, lateShare, measure, pace, refreshMs, tenth } fr
 //                       and the sum of their lateness
 // Options: idleCounted, calls (false: a build that does not time them),
 // frameLimit.
-function stretch(seconds, each, { idleCounted = true, calls = true, frameLimit = 60 } = {}) {
+function stretch(seconds, each, { idleCounted = true, calls = true, frameLimit = 60, standins = null } = {}) {
   const samples = [];
   const total = { idleUs: 0, pausedUs: 0, callUs: 0, instructions: 0, fired: 0, lateUs: 0, over20: 0, over100: 0, frames: 0, blocks: 0 };
   for (let i = 0; i <= seconds; i++) {
@@ -59,6 +59,7 @@ function stretch(seconds, each, { idleCounted = true, calls = true, frameLimit =
           ...(calls ? { calls: i * 1200, callUs: total.callUs } : {}),
           timers: { fired: total.fired, lateUs: total.lateUs, maxLateUs: 0, lateOver: { '1ms': total.over20, '5ms': total.over20, '20ms': total.over20, '100ms': total.over100 } },
           cache: { bytes: 5.5 * 1048576, sizeBytes: 32 * 1048576, blocks: total.blocks, flushes: 0, clears: 2 },
+          ...(standins ? { standins: { enabled: standins.enabled, calls: i * standins.calls, declined: i * 3, instructions: total.instructions * standins.share } } : {}),
           guestFps: 15,
           frameLimit,
         },
@@ -435,4 +436,23 @@ test('measure: a stretch under the slowdown switch says so', () => {
   // Switched on for part of the stretch: the numbers are no longer this
   // device's, so the highest factor is the one that is said.
   assert.equal(slowed((index) => (index > 20 ? 2.5 : 1)).slowFactor, 2.5);
+});
+
+test('the stand-ins: their share of the instructions, their calls, and the switch', () => {
+  const on = measure(stretch(30, SHADOWKEY, { standins: { enabled: true, calls: 5000, share: 0.25 } }));
+  assert.equal(on.standins.on, true);
+  close(on.standins.share, 0.25, 'share');
+  close(on.standins.callsPerSecond, 5000);
+  close(on.standins.declinedPerSecond, 3);
+  // The instructions a second count their work; the speed of the device,
+  // which the findings go by, does not.
+  close(on.mips, 75, 'mips');
+  close(on.mipsCode, 75, 'mipsCode');
+  const off = measure(stretch(30, SHADOWKEY, { standins: { enabled: false, calls: 0, share: 0 } }));
+  assert.equal(off.standins.on, false);
+  assert.equal(off.standins.share, 0);
+  close(off.mipsCode, 100, 'mipsCode without');
+  // A build without them says nothing about them.
+  assert.equal(measure(stretch(30, SHADOWKEY)).standins, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(on)), on, 'survives JSON');
 });

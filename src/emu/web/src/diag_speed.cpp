@@ -52,6 +52,15 @@
 //                 request: the guest's code changed, as when a program or
 //                 library is loaded, or the system was reset).
 //
+//   standins      host code that does the work of guest routines the
+//                 interpreter would otherwise run instruction by instruction
+//                 (cpu/dyncom/standin.h): `enabled` (the switch, PATCH
+//                 /v1/debug/standins), the `calls` they did, the calls they
+//                 `declined` (the guest's own code ran), and the guest
+//                 `instructions` the calls they did stood in for. Those are
+//                 part of `instructions` above; the page takes them off where
+//                 it works out how fast the device interprets.
+//
 // And, when the emulator can be looked into (see system_access) and has a
 // screen:
 //
@@ -68,6 +77,7 @@
 #include <common/webdiag/slow.h>
 #include <common/webdiag/speed.h>
 #include <cpu/dyncom/armstate.h>
+#include <cpu/dyncom/standin.h>
 #include <services/window/screen.h>
 #include <services/window/window.h>
 
@@ -84,6 +94,16 @@ namespace eka2l1::web {
         for (std::size_t i = 0; i < webdiag::SPEED_TIMER_LATE_STEP_COUNT; i++) {
             late_over.emplace(std::to_string(webdiag::SPEED_TIMER_LATE_STEPS_US[i] / 1000) + "ms",
                 number(counters.timers_late_over[i]));
+        }
+
+        double standin_calls = 0;
+        double standin_declined = 0;
+        double standin_instructions = 0;
+        for (std::size_t n = 0; n < arm::standin::count(); n++) {
+            const arm::standin::counters &counted = arm::standin::counters_at(n);
+            standin_calls += number(counted.calls);
+            standin_declined += number(counted.declined);
+            standin_instructions += number(counted.instructions);
         }
 
         control::json::object speed{
@@ -106,6 +126,10 @@ namespace eka2l1::web {
                            { "blocks", number(counters.cache_blocks) },
                            { "flushes", number(counters.cache_flushes) },
                            { "clears", number(counters.cache_clears) } }) },
+            { "standins", control::json({ { "enabled", arm::standin::enabled() },
+                              { "calls", standin_calls },
+                              { "declined", standin_declined },
+                              { "instructions", standin_instructions } }) },
         };
 
         // The screen belongs to the guest's window server. Its numbers are
