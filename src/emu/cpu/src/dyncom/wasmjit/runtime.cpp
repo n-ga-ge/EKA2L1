@@ -218,6 +218,7 @@ namespace eka2l1::arm::wasmjit {
         // everything compiled again each time, for nothing. After a flush
         // that follows another within FLUSH_NEAR_US nothing is compiled for a
         // while, and for twice as long each time it goes on.
+        std::uint32_t asked = 0; // compilations asked for since the last flush (settings::defer_all_but_one_in)
         std::uint64_t last_flush = 0;
         std::uint64_t hold = 0;
         std::uint64_t hold_until = 0;
@@ -306,6 +307,8 @@ namespace eka2l1::arm::wasmjit {
                 used_slots.clear();
             }
             clear_map();
+            asked = 0;
+            window_spent = 0;
             warm.clear(); // their headers went with the translations
             n.flushes++;
             n.live = 0;
@@ -511,7 +514,8 @@ namespace eka2l1::arm::wasmjit {
             j->window_start = now;
             j->window_spent = 0;
         }
-        if (j->window_spent >= g_settings.window_us || now < j->hold_until) {
+        const bool put_off = g_settings.defer_all_but_one_in && (j->asked++ % g_settings.defer_all_but_one_in) != 0;
+        if (put_off || j->window_spent >= g_settings.window_us || now < j->hold_until) {
             // Enough compiled for now (the game must get its frame out), or
             // the translations are being thrown away faster than compiling
             // pays. The block asks again after a few more entries.

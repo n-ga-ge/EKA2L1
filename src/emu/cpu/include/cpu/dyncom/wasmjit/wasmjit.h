@@ -77,6 +77,10 @@ namespace eka2l1::arm::wasmjit {
         // twice within two seconds, and for longer each time that goes on.
         // Off in the differential test, which throws them away per case.
         bool hold_after_flushes = true;
+        // For tests: of every so many compilations asked for, only the first
+        // is done and the others are put off, as when the time for
+        // compiling is used up, but by count instead of by the clock. 0: off.
+        std::uint32_t defer_all_but_one_in = 0;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
