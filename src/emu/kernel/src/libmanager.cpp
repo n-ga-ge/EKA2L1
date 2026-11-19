@@ -106,8 +106,31 @@ namespace eka2l1::hle {
         return dll_name + (ext.empty() ? ".dll" : ext);
     }
 
-    static bool pe_fix_up_iat(memory_system *mem, hle::lib_manager &mngr, const std::uint32_t iat_offset_from_codebase,
+    /**
+     * @brief The ordinal an EKA1 image wants in one slot of its import address table.
+     *
+     * A PE-derived image names every import twice: in the import block's list and in
+     * the slot itself, which holds the ordinal until the loader replaces it with the
+     * address. The phone's loader reads the slot (the list is the "redundant ordinal
+     * list" that later image formats dropped). The two differ only in images edited
+     * after they were built, and there the slot is the one the edit meant: it is what
+     * runs on a phone. The list's ordinal stays where the slot has none: past the end
+     * of the table as the loader read it (it stops at an empty slot), or a number the
+     * library does not export.
+     */
+    static std::uint32_t pe_slot_ordinal(const loader::e32img *img, const std::uint32_t slot_index, const std::uint32_t listed,
+        const std::uint32_t exports) {
+        if (slot_index >= img->iat.its.size()) {
+            return listed;
+        }
+
+        const std::uint32_t in_slot = img->iat.its[slot_index];
+        return ((in_slot == 0) || (in_slot > exports)) ? listed : in_slot;
+    }
+
+    static bool pe_fix_up_iat(memory_system *mem, hle::lib_manager &mngr, const loader::e32img *img,
         loader::e32img_import_block &import_block, uint32_t &crr_idx, codeseg_ptr &parent_codeseg) {
+        const std::uint32_t iat_offset_from_codebase = img->header.text_size;
         const std::string dll_name8 = get_real_dll_name(import_block.dll_name);
         const std::u16string dll_name = common::utf8_to_ucs2(dll_name8);
 
@@ -127,7 +150,14 @@ namespace eka2l1::hle {
         uint32_t *imdir = &(import_block.ordinals[0]);
 
         for (std::uint32_t j = 0; j < import_block.ordinals.size(); crr_idx++, j++) {
-            dependency_info.import_info_.push_back(kernel::make_import_info(iat_offset_from_codebase + sizeof(address) * crr_idx, import_block.ordinals[j]));
+            const std::uint32_t ordinal = pe_slot_ordinal(img, crr_idx, import_block.ordinals[j], cs->export_count());
+            if (ordinal != import_block.ordinals[j]) {
+                LOG_INFO(KERNEL, "{}: import {} of {} is ordinal {} in the address table, {} in the list; the table's is taken",
+                    parent_codeseg->name(), j, dll_name8, ordinal, import_block.ordinals[j]);
+            }
+
+            dependency_info.import_info_.push_back(kernel::make_import_info(iat_offset_from_codebase + sizeof(address) * crr_idx,
+                static_cast<std::uint16_t>(ordinal)));
         }
 
         // Add dependency for the codeseg
@@ -187,7 +217,7 @@ namespace eka2l1::hle {
             std::uint32_t track = 0;
 
             for (auto &ib : img->import_section.imports) {
-                if (!pe_fix_up_iat(mem, mngr, img->header.text_size, ib, track, cs)) {
+                if (!pe_fix_up_iat(mem, mngr, img, ib, track, cs)) {
                     return false;
                 }
             }

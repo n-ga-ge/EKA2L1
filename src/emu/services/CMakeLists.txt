@@ -105,6 +105,7 @@ add_library(epocservs
         include/services/msv/store.h
         include/services/notifier/notifier.h
         include/services/notifier/bluetooth.h
+        include/services/notifier/bluetooth_power.h
         include/services/notifier/queries.h
         include/services/posix/op.h
         include/services/posix/posix.h
@@ -268,6 +269,7 @@ add_library(epocservs
         src/msv/store.cpp
         src/notifier/notifier.cpp
         src/notifier/bluetooth.cpp
+        src/notifier/bluetooth_power.cpp
         src/notifier/queries.cpp
         src/notifier/message_query.cpp
         src/posix/posix.cpp
