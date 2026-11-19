@@ -401,6 +401,28 @@ namespace eka2l1::manager {
             return;
         }
 
+        const bool already_patched = (target & 1) ? (*reinterpret_cast<std::uint16_t *>(data) == 0xBE00)
+                                                  : (data[0] == 0xE1200070);
+
+        if (already_patched) {
+            // Code loaded into RAM is one piece of memory for every process
+            // on EKA1, so this is the breakpoint another process left here:
+            // one that exited while it was the current one, which
+            // write_back_breakpoint leaves alone. Saving the breakpoint as
+            // the instruction would lose the real one for good, and a thread
+            // that hits the hook would then step onto the breakpoint forever.
+            // Take over the instruction that process saved instead. (Only a
+            // process the hook is for comes here: a hook bound to one
+            // process that exits leaves its breakpoint to nobody.)
+            if (!source_insts.empty()) {
+                auto saved = source_insts.extract(source_insts.begin());
+                saved.key() = pr->get_uid();
+                source_insts.insert(std::move(saved));
+            }
+
+            return;
+        }
+
         bool should_full_flush = (data[0] & 0xF800) > 0xE800;
         source_insts[pr->get_uid()] = data[0];
 
