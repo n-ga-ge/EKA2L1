@@ -224,6 +224,17 @@ export function measure(samples) {
   const screen = [...readings].reverse().find((reading) => Number.isFinite(reading.frameLimit)) || {};
   data.guestFps = finite(screen.guestFps);
   data.frameLimit = finite(screen.frameLimit);
+
+  // The slowdown switch (a test instrument, PATCH /v1/web/slow): above 1 the
+  // emulator was made to behave as on a processor that many times slower for
+  // some of the stretch, and every number here is that pretend device's. A
+  // build without the switch has no such field.
+  const slowed = readings.map((reading) => reading.slowFactor).filter(Number.isFinite);
+  if (slowed.length) data.slowFactor = Math.max(...slowed);
+
+  // Who set the pace ('device', 'game', or null when it is not clear), so
+  // that a reader of the report need not know the rule.
+  data.pace = pace(data);
   return data;
 }
 
@@ -351,6 +362,7 @@ export default {
     const cache = data.cache;
     const slow = Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.phone;
     return [rows([
+      data.slowFactor > 1 && { label: 'Test switch', value: `the emulator is slowed down ${number(data.slowFactor, 1)} times`, mark: 'warn' },
       Number.isFinite(data.busy) && {
         label: 'Emulated processor',
         value: `busy ${percent(data.busy)} of the time`,

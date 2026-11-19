@@ -31,6 +31,7 @@
 #include <common/platform.h>
 
 #if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/slow.h>
 #include <common/webdiag/speed.h>
 #endif
 #include <common/random.h>
@@ -817,6 +818,7 @@ namespace eka2l1 {
             to_run->add_ticks(cpu->get_num_instruction_executed());
 #if EKA2L1_PLATFORM(WEB)
             webdiag::speed.ran(cpu->get_num_instruction_executed());
+            webdiag::slow.ran();
 #endif
         }
 

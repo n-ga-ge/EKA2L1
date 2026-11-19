@@ -413,3 +413,26 @@ test('collect: no emulator, no game or no stretch of play, no section', () => {
   const data = speed.collect({ emu: {}, game: { uid: 1 }, span: () => ({ samples }) });
   close(data.busy, 0.32);
 });
+
+test('measure: the report says who set the pace', () => {
+  assert.equal(measure(stretch(30, SHADOWKEY)).pace, 'device');
+  assert.equal(measure(stretch(30, POCKET_KINGDOM)).pace, 'game');
+  assert.equal(measure(stretch(30, { idle: 0.43, frames: 19, fired: 200 })).pace, null);
+  // A build without the emulator's part cannot say.
+  assert.equal('pace' in measure(stretch(12, SHADOWKEY).map((sample) => ({ ...sample, diag: null }))), false);
+});
+
+test('measure: a stretch under the slowdown switch says so', () => {
+  // A build without the switch has no field, and neither has its report.
+  assert.equal('slowFactor' in measure(stretch(30, SHADOWKEY)), false);
+  const slowed = (factors) => {
+    const samples = stretch(30, SHADOWKEY);
+    samples.forEach((sample, index) => { sample.diag.speed.slowFactor = factors(index); });
+    return measure(samples);
+  };
+  assert.equal(slowed(() => 1).slowFactor, 1);
+  assert.equal(slowed(() => 4).slowFactor, 4);
+  // Switched on for part of the stretch: the numbers are no longer this
+  // device's, so the highest factor is the one that is said.
+  assert.equal(slowed((index) => (index > 20 ? 2.5 : 1)).slowFactor, 2.5);
+});
