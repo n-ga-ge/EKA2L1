@@ -126,6 +126,16 @@ built and documented in `src/emu/web/src/diag_<part>.cpp` from the atomics in
 `GET /v1/net` it is answered without the control lock, so it never reports
 "busy".
 
+`GET /v1/web/slow` and `PATCH /v1/web/slow` exist on the web frontend only
+and are a test instrument (`src/emu/web/src/slow.cpp`,
+`common/webdiag/slow.h`): `{ "factor": 4 }` makes the emulator behave as on a
+processor four times slower, by making the thread that runs the guest, the
+graphics thread and the audio mixer wait three times as long as each stretch
+of their work took; `{ "threads": { "graphics": false } }` leaves a thread
+out. 1 is off, which is how it starts, and nothing in the page sets it. Both
+answer `{ "factor", "threads": { "emulation" | "graphics" | "audio": { "on",
+"workUs", "waitUs", "waits" } } }`.
+
 `GET /v1/net` exists on the web frontend only and reports the Bluetooth link
 between players (`src/emu/web/src/net.cpp`, `services/bluetooth/protocols/web`).
 The page owns the transport and hands the emulator whole frames; this endpoint

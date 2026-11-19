@@ -7,6 +7,7 @@
 #include <common/log.h>
 #include <common/thread.h>
 #include <common/webdiag/audio.h>
+#include <common/webdiag/slow.h>
 
 #include <algorithm>
 #include <chrono>
@@ -182,6 +183,9 @@ namespace eka2l1::drivers {
 
                 frames -= chunk;
             }
+
+            // The slowdown switch (a test instrument) makes the mix take longer.
+            webdiag::slow.stretch(webdiag::slow.audio, now);
 
             was_attached = attached;
             asleep = clock::now();
