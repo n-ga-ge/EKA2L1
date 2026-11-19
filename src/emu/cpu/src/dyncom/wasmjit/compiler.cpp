@@ -67,6 +67,7 @@
 #include <cpu/arm_interface.h>
 #include <cpu/dyncom/arm_dyncom_dec.h>
 #include <cpu/dyncom/arm_dyncom_thumb.h>
+#include <cpu/dyncom/standin.h>
 
 #include <algorithm>
 #include <bit>
@@ -371,8 +372,10 @@ namespace eka2l1::arm::wasmjit {
             L_I64_END
         };
 
-        // The module's functions: the imported helper, then the regions.
+        // The module's functions: the two imported helpers (the one that
+        // finds a page, the one that runs a stand-in), then the regions.
         constexpr u32 FUNC_HELPER = 0;
+        constexpr u32 FUNC_STANDIN = 1;
 
         enum : std::uint8_t {
             F_N = 1,
@@ -428,6 +431,7 @@ namespace eka2l1::arm::wasmjit {
                 std::size_t count = 0;
                 int label = 0;
                 std::size_t compiled = 0; // instructions that got code
+                bool standin = false; // a stand-in is called in front of it
             };
 
             struct snapshot {
@@ -524,6 +528,8 @@ namespace eka2l1::arm::wasmjit {
             result gen_extend(const dinst &d);
             result gen_status(const dinst &d, int k);
             void push_cpsr();
+            int standin_at(u32 pc);
+            void gen_standin(const block &b, int standin);
             void gen_block(int index);
         };
 
@@ -2623,6 +2629,87 @@ namespace eka2l1::arm::wasmjit {
             return r;
         }
 
+        // The stand-in the interpreter would put in front of a block that
+        // starts at `pc` (cpu/dyncom/standin.h: host code that does a hot
+        // guest routine's work), or -1. Same rules as the interpreter's:
+        // the routine's code must be the code the stand-in was made for, and
+        // none of it may be hooked.
+        int compiler::standin_at(const u32 pc) {
+            // The lookup goes by the instruction set the processor is in.
+            const std::uint32_t was = cpu_->TFlag;
+            cpu_->TFlag = thumb_ ? 1 : 0;
+            const int found = standin::find(cpu_, pc);
+            cpu_->TFlag = was;
+
+            if (found < 0) {
+                return -1;
+            }
+            for (const std::uint32_t hooked : cpu_->hook_addrs) {
+                if (standin::covers(found, pc & ~1U, hooked)) {
+                    return -1;
+                }
+            }
+            return found;
+        }
+
+        // In front of the block's own code: call the stand-in, as the
+        // interpreter's synthetic instruction does. It reads and leaves the
+        // flags and the program counter in the state, so those go there
+        // first (the registers are there already). Where it did the
+        // routine's work, the function ends at once: the registers in its
+        // locals are no longer the state's, and the state says where the
+        // guest goes on. Where it declines, nothing has changed and the
+        // block's code follows.
+        void compiler::gen_standin(const block &b, const int found) {
+            // The interpreter runs it when the slice has room for one more
+            // instruction, whatever the routine's length.
+            c.get(L_REM);
+            c.i32c(1);
+            c.o(op::I32_LT_S);
+            c.if_();
+            c.i32c(b.pc);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+            c.end();
+
+            fl_used_ |= F_N | F_Z | F_C | F_V;
+            c.get(L_STATE);
+            c.get(L_FN);
+            c.i32c(31);
+            c.o(op::I32_SHR_U);
+            c.i32_store(at_.nflag - at_.reg);
+            c.get(L_STATE);
+            c.get(L_FZ);
+            c.o(op::I32_EQZ);
+            c.i32_store(at_.zflag - at_.reg);
+            c.get(L_STATE);
+            c.get(L_FC);
+            c.i32_store(at_.cflag - at_.reg);
+            c.get(L_STATE);
+            c.get(L_FV);
+            c.i32_store(at_.vflag - at_.reg);
+            c.get(L_STATE);
+            c.i32c(b.pc);
+            c.i32_store(4 * 15);
+
+            c.i32c(static_cast<u32>(found));
+            c.i32c(at_.cpu);
+            c.i32c(b.pc);
+            c.call(FUNC_STANDIN);
+            c.tee(L_T0);
+            c.if_();
+            // It did the work of that many instructions.
+            c.get(L_N);
+            c.get(L_REM0);
+            c.o(op::I32_ADD);
+            c.get(L_REM);
+            c.o(op::I32_SUB);
+            c.get(L_T0);
+            c.o(op::I32_ADD);
+            c.ret();
+            c.end();
+        }
+
         void compiler::gen_block(const int index) {
             block &b = blocks_[index];
             cur_block_ = index;
@@ -2631,6 +2718,12 @@ namespace eka2l1::arm::wasmjit {
             fs_ = flag_state();
             blk_def_ = 0;
             in_cond_ = 0;
+
+            const int standin = standin_at(b.pc);
+            if (standin >= 0) {
+                gen_standin(b, standin);
+                b.standin = true;
+            }
 
             // The interpreter ends a slice in front of the first instruction
             // the budget has no room for. A block therefore runs only when
@@ -2705,7 +2798,7 @@ namespace eka2l1::arm::wasmjit {
             c.end();
 
             const int entry = block_of_key_[entry_key];
-            if (blocks_[entry].compiled == 0) {
+            if (blocks_[entry].compiled == 0 && !blocks_[entry].standin) {
                 return false;
             }
 
@@ -2815,7 +2908,7 @@ namespace eka2l1::arm::wasmjit {
             out.insts = max_pass_;
             out.entries.clear();
             for (int i = 0; i < count; i++) {
-                if (blocks_[i].compiled) {
+                if (blocks_[i].compiled || blocks_[i].standin) {
                     out.entries.push_back({ key_of(blocks_[i].pc, blocks_[i].thumb), static_cast<u32>(i) });
                 }
             }

@@ -249,12 +249,16 @@ namespace eka2l1::arm::wasmjit {
         byte_writer body; // without the final `end`
     };
 
-    // A module of functions that all have the type (i32, i32) -> i32. It
-    // imports a memory as "e"."m" and `import_count` functions of that same
-    // type as "e"."h0", "e"."h1", ..., and exports its own functions as "f0",
-    // "f1", ... Function index space: the imports first, then the functions.
-    inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs,
-        const std::uint32_t import_count, const bool shared_memory) {
+    // A module of functions of the type (i32, i32) -> i32. It imports a
+    // memory as "e"."m" and two functions: "e"."h0" of that same type and
+    // "e"."h1" of the type (i32, i32, i32) -> i32. Its own functions are
+    // exported as "f0", "f1", ... Function index space: h0, h1, then the
+    // functions.
+    constexpr std::uint32_t MODULE_IMPORTS = 2;
+
+    inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs, const bool shared_memory) {
+        const std::uint32_t import_count = MODULE_IMPORTS;
+
         byte_writer out;
         for (const std::uint8_t b : { 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 }) {
             out.u8(b);
@@ -262,13 +266,16 @@ namespace eka2l1::arm::wasmjit {
 
         {
             byte_writer s; // types
-            s.uleb(1);
-            s.u8(0x60);
             s.uleb(2);
-            s.u8(T_I32);
-            s.u8(T_I32);
-            s.uleb(1);
-            s.u8(T_I32);
+            for (const std::uint32_t params : { 2U, 3U }) {
+                s.u8(0x60);
+                s.uleb(params);
+                for (std::uint32_t i = 0; i < params; i++) {
+                    s.u8(T_I32);
+                }
+                s.uleb(1);
+                s.u8(T_I32);
+            }
             out.section(1, s);
         }
         {
@@ -291,7 +298,7 @@ namespace eka2l1::arm::wasmjit {
                 s.name("e");
                 s.name("h" + std::to_string(i));
                 s.u8(0x00);
-                s.uleb(0);
+                s.uleb(i); // h0 has type 0, h1 type 1
             }
             out.section(2, s);
         }

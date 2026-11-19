@@ -37,6 +37,7 @@
 
 #include <common/log.h>
 #include <cpu/arm_interface.h>
+#include <cpu/dyncom/standin.h>
 
 #include <atomic>
 #include <chrono>
@@ -79,7 +80,7 @@ EM_JS(int, eka2l1_wasmjit_js_grow, (int count), {
 });
 
 // Compiles the module and puts its functions "f0".. into the given slots.
-EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper), {
+EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin), {
     try {
         bytes >>>= 0;
         slots >>>= 0;
@@ -87,7 +88,7 @@ EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const 
         var copy = new Uint8Array(size);
         copy.set(new Uint8Array(wasmMemory.buffer, bytes, size));
         var module = new WebAssembly.Module(copy);
-        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "h0": wasmTable.get(helper) } });
+        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin) } });
         var list = new Uint32Array(wasmMemory.buffer, slots, count);
         for (var i = 0; i < count; i++) {
             wasmTable.set(list[i], instance.exports["f" + i]);
@@ -163,6 +164,15 @@ namespace eka2l1::arm::wasmjit {
                 host = tlb->lookup(address);
             }
             return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(host));
+        }
+
+        // What generated code calls in front of a block that has a stand-in
+        // (cpu/dyncom/standin.h): the guest instructions the stand-in did
+        // the work of, with the state where the guest goes on, or 0 with
+        // nothing changed.
+        std::uint32_t run_standin(const std::uint32_t index, const std::uint32_t cpu_address, const std::uint32_t pc) {
+            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            return standin::run(static_cast<int>(index), cpu, pc);
         }
     }
 
@@ -551,10 +561,12 @@ namespace eka2l1::arm::wasmjit {
         for (const member &m : members) {
             slots.push_back(m.slot);
         }
-        const std::vector<std::uint8_t> module = build_module(functions, 1, j->shared);
+        const std::vector<std::uint8_t> module = build_module(functions, j->shared);
         const int helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer));
+        const int standin_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&run_standin));
 
-        if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper)) {
+        if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
+                standin_helper)) {
             // The host would not have it: none of these blocks is tried again.
             for (const member &m : members) {
                 for (const std::uint64_t key : m.added) {
