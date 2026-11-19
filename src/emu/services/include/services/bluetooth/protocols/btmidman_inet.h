@@ -176,6 +176,11 @@ namespace eka2l1::epoc::bt {
         void ref_port(const std::uint16_t virtual_port);
         std::uint16_t get_free_port();
 
+        /// A guest's KLMDisconnectACL: drop the link to the device at `addr`,
+        /// and with it every connection to that device. `reason` is the HCI
+        /// reason the guest gave. Returns the result of the guest's request.
+        virtual int disconnect_acl(const device_address &addr, const std::uint8_t reason);
+
         std::vector<std::uint32_t> get_friend_index_with_address(epoc::socket::saddress &addr);
         bool get_first_friend_device_address(device_address &result);
         // LAN peers carry their virtual address in the mDNS record instead of being asked for it.

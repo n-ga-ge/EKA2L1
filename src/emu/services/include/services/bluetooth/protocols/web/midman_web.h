@@ -25,6 +25,9 @@ namespace eka2l1::epoc::bt {
         explicit midman_web();
         ~midman_web() override;
 
+        /// The link is the stack's to drop: see web::stack::disconnect_link().
+        int disconnect_acl(const device_address &addr, const std::uint8_t reason) override;
+
         // Shared: the sockets of a session can outlive the server that owns this.
         std::shared_ptr<web::stack> get_stack() {
             return stack_;
