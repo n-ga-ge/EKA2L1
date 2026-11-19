@@ -357,6 +357,16 @@ namespace eka2l1::arm::wasmjit {
         j->where.page_bits = static_cast<std::uint32_t>(tlb->page_bits);
         j->where.exit_counts = address(&g_exit_counts[0]);
 
+        // Generated code reaches the state's fields as offsets from Reg[0].
+        for (const std::uint32_t field : { j->where.nflag, j->where.zflag, j->where.cflag, j->where.vflag, j->where.tflag,
+                 j->where.cpsr, j->where.num_to_execute }) {
+            if (field < j->where.reg) {
+                delete j;
+                g_available.store(0, std::memory_order_relaxed);
+                return nullptr;
+            }
+        }
+
         // The entry's fields as generated code reads them.
         const r12l1::tlb_entry *first = &tlb->entries[0];
         if (address(&first->read_addr) != j->where.tlb || address(&first->write_addr) != j->where.tlb + 4

@@ -29,9 +29,7 @@
 // The shape of a function, for a region of N blocks sorted by address:
 //
 //   (func (param $n i32) (param $blk i32) (result i32)
-//     if the time slice has fewer instructions left than one pass over the
-//       region can run: return $n          ;; nothing done
-//     load the registers and flags the region reads
+//     read the slice's budget; load the registers and flags the region reads
 //     block $exit
 //       loop $head
 //         block $bN-1 ... block $b1 block $b0
@@ -49,7 +47,9 @@
 // earlier block (or to itself) sets $blk and goes round $head; before it does,
 // it reads the slice's budget again, which is also how a stop asked for by
 // another thread is seen. $n is the number of guest instructions run in the
-// slice, as the interpreter counts them. Registers live in locals and every
+// slice, as the interpreter counts them; a block starts by checking that the
+// budget has room for all of it, and leaves to the interpreter when not, so a
+// slice ends at the same instruction as it does interpreted. Registers live in locals and every
 // write also goes to the state, so the state is right at each exit and only
 // Reg[15] and the flags are stored there.
 //
@@ -83,6 +83,7 @@ namespace eka2l1::arm::wasmjit {
         // Indices the interpreter's decoder gives (the order of its table).
         enum : int {
             IDX_BLX_IMM = 35,
+            IDX_PLD = 37,
             IDX_SXTB = 42,
             IDX_UXTB = 43,
             IDX_SXTH = 44,
@@ -362,10 +363,16 @@ namespace eka2l1::arm::wasmjit {
             L_T0,
             L_T1,
             L_T2,
+            L_STATE, // the address of Reg[0]: the state's fields are short offsets from it
+            L_REM, // instructions the slice still has room for
+            L_REM0, // what that was when the function was entered
             L_I32_END,
             L_L0 = L_I32_END, // i64
             L_I64_END
         };
+
+        // The module's functions: the imported helper, then the regions.
+        constexpr u32 FUNC_HELPER = 0;
 
         enum : std::uint8_t {
             F_N = 1,
@@ -712,7 +719,7 @@ namespace eka2l1::arm::wasmjit {
 
             if (idx >= IDX_T_B) {
                 written = (idx == IDX_T_B || idx == IDX_T_BCOND) ? 0 : (1U << 14);
-            } else if (is_compare(idx) || is_msr(idx)) {
+            } else if (is_compare(idx) || is_msr(idx) || idx == IDX_PLD) {
                 written = 0;
             } else if (is_dp_rd(idx)) {
                 written = 1U << rd;
@@ -803,7 +810,13 @@ namespace eka2l1::arm::wasmjit {
                         leaders.insert(key);
                         break;
                     }
-                    if (seen.size() >= limits_.max_region_insts || (walked && !copy && compiled_(key))) {
+                    // A run of instructions is taken to its end even where
+                    // another region begins in the middle of it. Regions
+                    // begin wherever the interpreter happened to start a
+                    // block (a time slice that ended inside a loop will do),
+                    // and a loop cut in two there would leave compiled code
+                    // and come back once per turn.
+                    if (seen.size() >= limits_.max_region_insts) {
                         break;
                     }
 
@@ -921,26 +934,26 @@ namespace eka2l1::arm::wasmjit {
         // Pops the value: into the register's local and into the state.
         void compiler::set_reg(const int r) {
             c.set(L_R0 + r);
-            c.i32c(0);
+            c.get(L_STATE);
             c.get(L_R0 + r);
-            c.i32_store(at_.reg + 4 * r);
+            c.i32_store(4 * r);
             if (!in_cond_) {
                 blk_def_ |= 1U << r;
             }
         }
 
         void compiler::store_tflag_const(const u32 v) {
-            c.i32c(0);
+            c.get(L_STATE);
             c.i32c(v);
-            c.i32_store(at_.tflag);
+            c.i32_store(at_.tflag - at_.reg);
         }
 
         void compiler::store_tflag_bit0(const u32 local) {
-            c.i32c(0);
+            c.get(L_STATE);
             c.get(local);
             c.i32c(1);
             c.o(op::I32_AND);
-            c.i32_store(at_.tflag);
+            c.i32_store(at_.tflag - at_.reg);
         }
 
         // ---------------------------------------------------------------
@@ -1153,12 +1166,16 @@ namespace eka2l1::arm::wasmjit {
         // Leaving a block
         // ---------------------------------------------------------------
 
+        // A block takes its whole length off the budget where it starts.
+        // Where it is left after `executed` instructions instead, the rest
+        // goes back.
         void compiler::add_n(const int executed) {
-            if (executed) {
-                c.get(L_N);
-                c.i32c(static_cast<u32>(executed));
+            const int unused = static_cast<int>(blocks_[cur_block_].count) - executed;
+            if (unused) {
+                c.get(L_REM);
+                c.i32c(static_cast<u32>(unused));
                 c.o(op::I32_ADD);
-                c.set(L_N);
+                c.set(L_REM);
             }
         }
 
@@ -1221,16 +1238,12 @@ namespace eka2l1::arm::wasmjit {
                 return;
             }
 
-            // Backwards: only with budget for another pass. NumInstrsToExecute
-            // is read from the state each time, since a stop asked for from
-            // another thread sets it to zero.
-            c.get(L_N);
-            c.o(op::I64_EXTEND_I32_U);
-            c.i64c(max_pass_);
-            c.o(op::I64_ADD);
-            c.i32c(0);
-            c.i64_load(at_.num_to_execute);
-            c.o(op::I64_GT_U);
+            // Backwards, round the loop, unless the processor was told to
+            // stop meanwhile: another thread does that by setting the budget
+            // in the state to zero.
+            c.get(L_STATE);
+            c.i64_load(at_.num_to_execute - at_.reg);
+            c.o(op::I64_EQZ);
             c.if_();
             c.i32c(key & ~1U);
             c.set(L_XPC);
@@ -1576,6 +1589,10 @@ namespace eka2l1::arm::wasmjit {
         // interpreter's TLB gives it. On a miss the helper does what the
         // interpreter's slow path does to fill the TLB; where that finds no
         // page, the interpreter gets the instruction (and raises the fault).
+        //
+        // (Remembering the last pages in locals, in front of the TLB, was
+        // tried: no faster where it hit, and slower where two pointers took
+        // turns at one slot.)
         void compiler::push_host_ptr(const bool write, const int k, const dinst &d) {
             const u32 bits = at_.page_bits;
             const u32 mask = (1U << bits) - 1;
@@ -1604,7 +1621,7 @@ namespace eka2l1::arm::wasmjit {
             {
                 c.i32c(at_.cpu);
                 c.get(L_A);
-                c.call(0);
+                c.call(FUNC_HELPER);
                 c.tee(L_P);
                 c.o(op::I32_EQZ);
                 c.if_();
@@ -2320,8 +2337,8 @@ namespace eka2l1::arm::wasmjit {
         // into the word. Needs C and V in their locals.
         void compiler::push_cpsr() {
             fl_used_ |= F_N | F_Z | F_C | F_V;
-            c.i32c(0);
-            c.i32_load(at_.cpsr);
+            c.get(L_STATE);
+            c.i32_load(at_.cpsr - at_.reg);
             c.i32c(0x0FFFFFDFU | 0x20U);
             c.o(op::I32_AND);
             c.i32c(thumb_ ? ~0U : ~0x20U);
@@ -2363,9 +2380,9 @@ namespace eka2l1::arm::wasmjit {
                 push_cpsr();
                 c.tee(L_T0);
                 set_reg(rd);
-                c.i32c(0);
+                c.get(L_STATE);
                 c.get(L_T0);
-                c.i32_store(at_.cpsr);
+                c.i32_store(at_.cpsr - at_.reg);
                 return R_OK;
             }
 
@@ -2388,8 +2405,8 @@ namespace eka2l1::arm::wasmjit {
             // The interpreter then sets the mode from the register's mode
             // bits. The kernel leaves those clear, and then nothing changes;
             // with anything else there it is the interpreter's business.
-            c.i32c(0);
-            c.i32_load(at_.cpsr);
+            c.get(L_STATE);
+            c.i32_load(at_.cpsr - at_.reg);
             c.i32c(0x1F);
             c.o(op::I32_AND);
             c.if_();
@@ -2411,9 +2428,9 @@ namespace eka2l1::arm::wasmjit {
                 c.o(op::I32_OR);
             }
             c.set(L_T0);
-            c.i32c(0);
+            c.get(L_STATE);
             c.get(L_T0);
-            c.i32_store(at_.cpsr);
+            c.i32_store(at_.cpsr - at_.reg);
 
             if (mask & 0xF0000000U) {
                 c.get(L_T0);
@@ -2446,6 +2463,9 @@ namespace eka2l1::arm::wasmjit {
 
             if (idx == IDX_MRS || is_msr(idx)) {
                 return gen_status(d, k);
+            }
+            if (idx == IDX_PLD) {
+                return R_OK; // a hint, which the interpreter does not take either
             }
 
             if (is_compare(idx) || is_dp_rd(idx)) {
@@ -2612,6 +2632,23 @@ namespace eka2l1::arm::wasmjit {
             blk_def_ = 0;
             in_cond_ = 0;
 
+            // The interpreter ends a slice in front of the first instruction
+            // the budget has no room for. A block therefore runs only when
+            // there is room for all of it; otherwise the interpreter takes
+            // over right here and ends the slice at the exact instruction.
+            c.get(L_REM);
+            c.i32c(static_cast<u32>(b.count));
+            c.o(op::I32_SUB);
+            c.tee(L_REM);
+            c.i32c(0);
+            c.o(op::I32_LT_S);
+            c.if_();
+            add_n(0);
+            c.i32c(b.pc);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+            c.end();
+
             for (std::size_t k = 0; k < b.count; k++) {
                 const dinst &d = insts_[b.first + k];
                 const dinst *prev = k ? &insts_[b.first + k - 1] : nullptr;
@@ -2674,80 +2711,99 @@ namespace eka2l1::arm::wasmjit {
 
             // What comes before it, now that it is known what the code reads.
             code_writer pre;
+            pre.i32c(at_.reg);
+            pre.set(L_STATE);
+            // The room the slice has left: the budget less what was executed,
+            // brought into 32 bits (a slice has millions of instructions at
+            // most; none left, or the budget already overrun, is "no room").
+            pre.get(L_STATE);
+            pre.i64_load(at_.num_to_execute - at_.reg);
             pre.get(L_N);
             pre.o(op::I64_EXTEND_I32_U);
-            pre.i64c(max_pass_);
-            pre.o(op::I64_ADD);
-            pre.i32c(0);
-            pre.i64_load(at_.num_to_execute);
-            pre.o(op::I64_GT_U);
-            pre.if_();
-            pre.get(L_N);
-            pre.ret();
-            pre.end();
+            pre.o(op::I64_SUB);
+            pre.set(L_L0);
+            pre.i32c(0x7FFFFFFFU);
+            pre.get(L_L0);
+            pre.o(op::I32_WRAP_I64);
+            pre.i32c(~0U);
+            pre.get(L_L0);
+            pre.i64c(0);
+            pre.o(op::I64_GE_S);
+            pre.select();
+            pre.get(L_L0);
+            pre.i64c(0x7FFFFFFF);
+            pre.o(op::I64_GT_S);
+            pre.select();
+            pre.tee(L_REM);
+            pre.set(L_REM0);
 
             for (int r = 0; r < 15; r++) {
                 if (regs_read_ & (1U << r)) {
-                    pre.i32c(0);
-                    pre.i32_load(at_.reg + 4 * r);
+                    pre.get(L_STATE);
+                    pre.i32_load(4 * r);
                     pre.set(L_R0 + r);
                 }
             }
 
             const std::uint8_t loaded = fl_used_ | fl_set_;
             if (loaded & F_N) {
-                pre.i32c(0);
-                pre.i32_load(at_.nflag);
+                pre.get(L_STATE);
+                pre.i32_load(at_.nflag - at_.reg);
                 pre.i32c(31);
                 pre.o(op::I32_SHL);
                 pre.set(L_FN);
             }
             if (loaded & F_Z) {
-                pre.i32c(0);
-                pre.i32_load(at_.zflag);
+                pre.get(L_STATE);
+                pre.i32_load(at_.zflag - at_.reg);
                 pre.o(op::I32_EQZ);
                 pre.set(L_FZ);
             }
             if (loaded & F_C) {
-                pre.i32c(0);
-                pre.i32_load(at_.cflag);
+                pre.get(L_STATE);
+                pre.i32_load(at_.cflag - at_.reg);
                 pre.set(L_FC);
             }
             if (loaded & F_V) {
-                pre.i32c(0);
-                pre.i32_load(at_.vflag);
+                pre.get(L_STATE);
+                pre.i32_load(at_.vflag - at_.reg);
                 pre.set(L_FV);
             }
 
             // And after it.
             code_writer post;
-            post.i32c(0);
+            post.get(L_STATE);
             post.get(L_XPC);
-            post.i32_store(at_.reg + 4 * 15);
+            post.i32_store(4 * 15);
             if (fl_set_ & F_N) {
-                post.i32c(0);
+                post.get(L_STATE);
                 post.get(L_FN);
                 post.i32c(31);
                 post.o(op::I32_SHR_U);
-                post.i32_store(at_.nflag);
+                post.i32_store(at_.nflag - at_.reg);
             }
             if (fl_set_ & F_Z) {
-                post.i32c(0);
+                post.get(L_STATE);
                 post.get(L_FZ);
                 post.o(op::I32_EQZ);
-                post.i32_store(at_.zflag);
+                post.i32_store(at_.zflag - at_.reg);
             }
             if (fl_set_ & F_C) {
-                post.i32c(0);
+                post.get(L_STATE);
                 post.get(L_FC);
-                post.i32_store(at_.cflag);
+                post.i32_store(at_.cflag - at_.reg);
             }
             if (fl_set_ & F_V) {
-                post.i32c(0);
+                post.get(L_STATE);
                 post.get(L_FV);
-                post.i32_store(at_.vflag);
+                post.i32_store(at_.vflag - at_.reg);
             }
+            // The instructions executed: the budget's room that was used up.
             post.get(L_N);
+            post.get(L_REM0);
+            post.o(op::I32_ADD);
+            post.get(L_REM);
+            post.o(op::I32_SUB);
 
             out.function.i32_locals = L_I32_END - 2;
             out.function.i64_locals = L_I64_END - L_I32_END;
@@ -2789,7 +2845,7 @@ namespace eka2l1::arm::wasmjit {
             { 0xE8BD0001, IDX_LDM }, { 0xE92D0001, IDX_STM }, { 0xEA000000, IDX_BBL }, { 0xE12FFF1E, IDX_BX },
             { 0xE12FFF3E, IDX_BLX_REG }, { 0xFA000000, IDX_BLX_IMM }, { 0xEF000000, IDX_SWI }, { 0xE16F0F10, IDX_CLZ },
             { 0xE6AF0070, IDX_SXTB }, { 0xE6EF0070, IDX_UXTB }, { 0xE6BF0070, IDX_SXTH }, { 0xE6FF0070, IDX_UXTH },
-            { 0xE10F0000, IDX_MRS }, { 0xE129F000, IDX_MSR }
+            { 0xE10F0000, IDX_MRS }, { 0xE129F000, IDX_MSR }, { 0xF5D0F000, IDX_PLD }
         };
 
         // The MSR forms with an immediate are spread over five rows.
