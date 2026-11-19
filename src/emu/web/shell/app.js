@@ -36,6 +36,9 @@
 //                 without the parameter (the emulator's own default); the
 //                 diagnostics say which one ran (diag/speed.js).
 //                 ?jitset=threshold:200,... sets its limits, for measurements
+//   ?standins=0   run every guest routine as the guest's own code: none is
+//                 replaced by host code (for telling a fault of a stand-in
+//                 from one of the game, and for measuring what they gain)
 //   ?room=<code>  join that multiplayer room once the game is running (see
 //                 net.js); an invite link is the game's link with this added
 //
@@ -451,7 +454,7 @@ function wireSetup() {
     const link = shareLink();
     if (link) {
       const next = new URL(link);
-      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room']) {
+      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room', 'standins']) {
         if (params.has(key)) next.searchParams.set(key, params.get(key));
       }
       history.replaceState(null, '', next);
@@ -1859,6 +1862,12 @@ async function main() {
   if (params.get('jit') === '1' || params.get('jit') === '0' || Object.keys(limits).length) {
     const on = params.get('jit') === '1' ? { on: true } : params.get('jit') === '0' ? { on: false } : {};
     await emu.request('PUT', '/v1/web/recompiler', { ...on, ...limits });
+  }
+
+  // ?standins=0 switches the host stand-ins for guest routines off, before
+  // anything of the guest runs.
+  if (params.get('standins') === '0') {
+    await emu.call('PATCH', '/v1/debug/standins', { enabled: false });
   }
 
   if (early) {

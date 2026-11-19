@@ -59,11 +59,15 @@ namespace eka2l1::arm {
 #if EKA2L1_DYNCOM_WASMJIT
         wasmjit::slice_begin(state_.get());
 #endif
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
+#endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
 #if EKA2L1_DYNCOM_WASMJIT
         wasmjit::slice_end(state_.get());
 #endif
 #if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(0, std::memory_order_relaxed);
         webdiag::speed.cache_bytes.store(state_->trans_cache_buf_top, std::memory_order_relaxed);
 #endif
     }
@@ -81,7 +85,13 @@ namespace eka2l1::arm {
         // A single step is the interpreter's.
         state_->jit = nullptr;
 #endif
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
+#endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(0, std::memory_order_relaxed);
+#endif
     }
 
     std::uint32_t dyncom_core::get_reg(size_t idx) {
