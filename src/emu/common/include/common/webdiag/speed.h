@@ -155,6 +155,111 @@ namespace eka2l1::webdiag {
 
     inline speed_counters speed;
 
+    // Timing a system call costs two readings of the clock, which in a browser
+    // are two calls out of the WebAssembly module: more than many system calls
+    // take themselves. A game that asks for its thread's data on every access
+    // to a global makes hundreds of thousands of such calls a second, and the
+    // readings were a tenth of its time.
+    //
+    // So calls are told apart by their number. Every call of a kind is timed
+    // until SPEED_CALL_LEARN of them were; if those took less than
+    // SPEED_CALL_QUICK_US on average the kind is quick, and from then on one
+    // call in SPEED_CALL_SAMPLE of it, picked at random, is timed and counted
+    // that many times. A quick kind of which a timed call takes longer than
+    // SPEED_CALL_SLOW_US (it waited for something) is learned again. Calls
+    // that wait, where nearly all of the time is, are thus always timed, and
+    // the count of calls stays exact.
+    inline constexpr std::uint32_t SPEED_CALL_KINDS = 1024;
+    inline constexpr std::uint32_t SPEED_CALL_LEARN = 256;
+    inline constexpr std::uint32_t SPEED_CALL_SAMPLE = 32;
+    inline constexpr std::uint64_t SPEED_CALL_QUICK_US = 2;
+    inline constexpr std::uint64_t SPEED_CALL_SLOW_US = 200;
+
+    /// What is known of the system calls of one number. Only the thread that
+    /// runs the guest touches it.
+    struct speed_call_kind {
+        std::uint32_t timed = 0;
+        std::uint32_t timed_us = 0;
+        bool quick = false;
+    };
+
+    struct speed_call_kinds {
+        speed_call_kind kinds[SPEED_CALL_KINDS];
+        std::uint32_t random = 0x9E3779B9U;
+
+        /// All of the number counts: its upper bits tell the classes of
+        /// calls apart, the lower ones the calls of a class.
+        speed_call_kind &of(const std::uint32_t number) {
+            return kinds[(number * 0x9E3779B1U) >> 22];
+        }
+
+        /// One time in SPEED_CALL_SAMPLE.
+        bool pick() {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            return (random >> 16) % SPEED_CALL_SAMPLE == 0;
+        }
+    };
+
+    inline speed_call_kinds speed_calls;
+
+    /// Lives for one system call: see above. `in_call` is kept for every call.
+    struct speed_system_call_scope {
+        speed_call_kind &kind;
+        bool timed = false;
+        std::uint64_t started_us = 0;
+
+        explicit speed_system_call_scope(const std::uint32_t number)
+            : kind(speed_calls.of(number)) {
+            // The flag first: reading the clock takes long enough for a
+            // sampler to see, and it is not the guest's code that runs then.
+            // Only this thread writes the flag and the counts, so they are
+            // loaded and stored, not added to under a lock.
+            speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            timed = !kind.quick || speed_calls.pick();
+
+            if (timed) {
+                started_us = speed_clock_us();
+            }
+        }
+
+        speed_system_call_scope(const speed_system_call_scope &) = delete;
+        speed_system_call_scope &operator=(const speed_system_call_scope &) = delete;
+
+        ~speed_system_call_scope() {
+            if (timed) {
+                const std::uint64_t now = speed_clock_us();
+                const std::uint64_t took = now > started_us ? now - started_us : 0;
+
+                // A call of a quick kind stands for all those not timed,
+                // unless it waited for something: that is one call's time,
+                // and says nothing about how long the kind takes when it does
+                // not wait, so the kind is learned again.
+                const bool waited = took > SPEED_CALL_SLOW_US;
+                const std::uint64_t counted = (kind.quick && !waited) ? took * SPEED_CALL_SAMPLE : took;
+
+                speed.call_us.store(speed.call_us.load(std::memory_order_relaxed) + counted, std::memory_order_relaxed);
+
+                if (waited) {
+                    kind = speed_call_kind{};
+                } else if (!kind.quick) {
+                    kind.timed++;
+                    kind.timed_us += static_cast<std::uint32_t>(took);
+
+                    if (kind.timed >= SPEED_CALL_LEARN) {
+                        kind.quick = kind.timed_us < SPEED_CALL_QUICK_US * SPEED_CALL_LEARN;
+                        kind.timed = 0;
+                        kind.timed_us = 0;
+                    }
+                }
+            }
+
+            speed.calls.store(speed.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+        }
+    };
+
     /// Lives for one call of the interpreter out to the emulator.
     struct speed_call_scope {
         std::uint64_t started_us = 0;
