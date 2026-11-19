@@ -47,7 +47,7 @@ namespace eka2l1::arm::wasmjit {
         module_function function;
 
         struct entry {
-            std::uint32_t pc;
+            std::uint32_t key; // the block's address, bit 0 set for Thumb
             std::uint32_t blk;
         };
         // The blocks execution may start at, the region's first one included.
@@ -56,13 +56,14 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t insts = 0;
     };
 
-    // Compiles the region that starts at `pc` in the processor's current
-    // address space. False when not even the first instruction can be compiled.
-    // `compiled` says whether a block that starts at an address has code
-    // already: the region then ends there and leaves to that code, so that
-    // guest code is compiled once and not again in every region that reaches it.
-    bool compile_region(ARMul_State *cpu, std::uint32_t pc, bool thumb, const layout &where,
-        const settings &limits, const std::function<bool(std::uint32_t)> &compiled, region &out);
+    // Compiles the region that starts at the block `key` (its address, with
+    // bit 0 set when it is Thumb code) in the processor's current address
+    // space. False when not even the first instruction can be compiled.
+    // `compiled` says whether the block with a key has code already: the
+    // region then ends there and leaves to that code, so that guest code is
+    // compiled once and not again in every region that reaches it.
+    bool compile_region(ARMul_State *cpu, std::uint32_t key, const layout &where, const settings &limits,
+        const std::function<bool(std::uint32_t)> &compiled, region &out);
 
     // Whether the interpreter's decoder still numbers instructions the way
     // this recompiler assumes.

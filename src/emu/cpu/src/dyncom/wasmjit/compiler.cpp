@@ -146,6 +146,7 @@ namespace eka2l1::arm::wasmjit {
             u32 w; // the ARM word, a Thumb instruction's ARM equivalent, or a raw Thumb branch
             std::uint16_t idx;
             std::uint8_t size;
+            bool thumb; // the instruction set it is decoded in
             bool adr; // Thumb "ADD Rd, PC, #imm": reads the word-aligned PC
             bool ends; // the scan ended a block here
         };
@@ -155,8 +156,21 @@ namespace eka2l1::arm::wasmjit {
             bool has_target = false; // a known target in the same instruction set
             bool falls = false; // may go on at the next instruction
             bool call = false; // execution is likely to come back to the next instruction
-            u32 target = 0;
+            u32 target = 0; // a block key: the address, with bit 0 set for Thumb
         };
+
+        // A block's key: its address and, in bit 0, its instruction set. A
+        // region may hold both; ARM code that calls Thumb code and gets
+        // called back is the ordinary case on this phone.
+        u32 key_of(const u32 pc, const bool thumb) {
+            return thumb ? ((pc & ~1U) | 1U) : (pc & ~3U);
+        }
+
+        // Where a jump to `address` goes when its bit 0 chooses the
+        // instruction set (BX and what loads R15), as a key.
+        u32 key_of_interworking(const u32 address) {
+            return key_of(address, address & 1);
+        }
 
         u32 rotr32(const u32 v, u32 n) {
             n &= 31;
@@ -221,33 +235,47 @@ namespace eka2l1::arm::wasmjit {
             flow f;
             const u32 w = d.w;
             const bool conditional = (w >> 28) < 14;
+            const bool pair = prev && prev->idx == IDX_T_BL1 && prev->pc + 2 == d.pc;
 
             switch (d.idx) {
             case IDX_T_B:
                 f.ends = f.has_target = true;
-                f.target = (d.pc + 4 + t_b_imm(w)) & ~1U;
+                f.target = key_of(d.pc + 4 + t_b_imm(w), true);
                 break;
             case IDX_T_BCOND:
                 f.ends = f.has_target = f.falls = true;
-                f.target = (d.pc + 4 + t_bcond_imm(w)) & ~1U;
+                f.target = key_of(d.pc + 4 + t_bcond_imm(w), true);
                 break;
             case IDX_T_BL2:
                 f.ends = f.call = true;
-                if (prev && prev->idx == IDX_T_BL1 && prev->pc + 2 == d.pc) {
+                if (pair) {
                     f.has_target = true;
-                    f.target = (prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(w)) & ~1U;
+                    f.target = key_of(prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(w), true);
                 }
                 break;
             case IDX_T_BLX1:
+                f.ends = f.call = true;
+                if (pair) {
+                    f.has_target = true;
+                    f.target = key_of(prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(w), false);
+                }
+                break;
             case IDX_BLX_IMM:
                 f.ends = f.call = true;
+                if (!d.thumb) {
+                    f.has_target = true;
+                    f.target = key_of(d.pc + 8 + simm24(w) + (((w >> 24) & 1) << 1), true);
+                }
                 break;
             case IDX_NONE:
                 f.ends = true;
                 break;
             case IDX_BBL:
-                f.ends = f.has_target = true;
-                f.target = (d.pc + 8 + simm24(w)) & ~3U;
+                f.ends = true;
+                if (!d.thumb) {
+                    f.has_target = true;
+                    f.target = key_of(d.pc + 8 + simm24(w), false);
+                }
                 f.falls = conditional;
                 f.call = (w >> 24) & 1;
                 break;
@@ -255,6 +283,11 @@ namespace eka2l1::arm::wasmjit {
             case IDX_BXJ:
                 f.ends = true;
                 f.falls = conditional;
+                if ((w & 15) == 15) {
+                    // "bx pc": to ARM, two instructions on.
+                    f.has_target = true;
+                    f.target = key_of_interworking(d.pc + 2 * d.size);
+                }
                 break;
             case IDX_BLX_REG:
                 f.ends = f.call = true;
@@ -286,6 +319,22 @@ namespace eka2l1::arm::wasmjit {
 
             return f;
         }
+
+        // What registers hold as far as the block so far can tell: a constant
+        // moved in, an address computed from R15, a word loaded from a place
+        // known that way (read when the region is compiled). It is a guess,
+        // made for one purpose: the target of a jump through a register or
+        // through memory, which import stubs and calls between ARM and Thumb
+        // are made of. The compiled jump compares the real target with the
+        // guess, so a wrong guess costs a comparison and nothing else.
+        struct known_regs {
+            u32 valid = 0;
+            u32 value[16] = {};
+
+            bool has(const int r) const {
+                return (valid >> r) & 1;
+            }
+        };
 
         enum result {
             R_OK,
@@ -354,20 +403,20 @@ namespace eka2l1::arm::wasmjit {
 
         class compiler {
         public:
-            compiler(ARMul_State *cpu, const bool thumb, const layout &where, const settings &limits,
+            compiler(ARMul_State *cpu, const layout &where, const settings &limits,
                 const std::function<bool(u32)> &compiled)
                 : cpu_(cpu)
-                , thumb_(thumb)
                 , at_(where)
                 , limits_(limits)
                 , compiled_(compiled) {
             }
 
-            bool build(u32 entry_pc, region &out);
+            bool build(u32 entry_key, region &out);
 
         private:
             struct block {
                 u32 pc = 0;
+                bool thumb = false;
                 std::size_t first = 0;
                 std::size_t count = 0;
                 int label = 0;
@@ -386,18 +435,19 @@ namespace eka2l1::arm::wasmjit {
             };
 
             ARMul_State *cpu_;
-            bool thumb_;
+            bool thumb_ = false; // the instruction set of the block being read or generated
+            known_regs known_;
             const layout &at_;
             const settings &limits_;
             const std::function<bool(u32)> &compiled_;
 
             std::vector<dinst> insts_;
             std::vector<block> blocks_;
-            std::unordered_map<u32, int> block_of_pc_;
+            std::unordered_map<u32, int> block_of_key_;
             u32 max_pass_ = 0;
 
             // The calls to a known address: where to, and where the callee
-            // comes back to.
+            // comes back to, both as keys.
             struct call_site {
                 u32 target;
                 u32 back;
@@ -419,8 +469,10 @@ namespace eka2l1::arm::wasmjit {
             // Scan
             bool read_code(u32 addr, u32 &out);
             void decode(u32 pc, dinst &d);
-            bool scan(u32 entry_pc);
+            bool scan(u32 entry_key);
             bool accelerated(u32 pc);
+            bool predicted_target(const dinst &d, u32 &value, bool &interworking);
+            void track(const dinst &d);
 
             // State access
             u32 pc_value(const dinst &d, bool word_aligned) const;
@@ -443,8 +495,10 @@ namespace eka2l1::arm::wasmjit {
             void count_exit(u32 slot);
             void exit_at(int k, u32 pc, u32 slot);
             void exit_dyn(int executed);
+            void goto_key(u32 key, int executed);
             void goto_pc(u32 target, int executed);
             void goto_return(u32 value_local, bool interworking, const dinst &d, int executed);
+            void goto_predicted(u32 value_local, const dinst &d, int executed);
 
             // Instructions
             snapshot save() const;
@@ -487,6 +541,7 @@ namespace eka2l1::arm::wasmjit {
             d.w = 0;
             d.idx = IDX_NONE;
             d.size = thumb_ ? 2 : 4;
+            d.thumb = thumb_;
             d.adr = false;
             d.ends = false;
 
@@ -580,85 +635,247 @@ namespace eka2l1::arm::wasmjit {
             return false;
         }
 
-        bool compiler::scan(const u32 entry_pc) {
+        // The word at a guest address, when it can be read without a fault.
+        static bool peek32(ARMul_State *cpu, const u32 address, u32 &out) {
+            if (const std::uint8_t *p = cpu->mem_cache_->lookup(address)) {
+                std::memcpy(&out, p, sizeof(out));
+                return true;
+            }
+            return cpu->parent()->read_32bit(address, &out);
+        }
+
+        // The target of the jump `d` makes, as the registers known so far
+        // suggest it.
+        bool compiler::predicted_target(const dinst &d, u32 &value, bool &interworking) {
+            const u32 w = d.w;
+            const int rm = w & 15;
+
+            switch (d.idx) {
+            case IDX_BX:
+            case IDX_BXJ:
+            case IDX_BLX_REG:
+                interworking = true;
+                if (rm == 15 || !known_.has(rm)) {
+                    return false;
+                }
+                value = known_.value[rm];
+                return true;
+
+            case IDX_CPY:
+            case IDX_MOV:
+                // mov pc, rm
+                interworking = false;
+                if (((w >> 12) & 15) != 15 || (w & (1U << 25)) || ((w >> 4) & 0xFF) != 0 || rm == 15 || !known_.has(rm)) {
+                    return false;
+                }
+                value = known_.value[rm];
+                return true;
+
+            case IDX_LDR:
+            case IDX_LDRCOND: {
+                // ldr pc, [rn, #imm]
+                interworking = true;
+                const int rn = (w >> 16) & 15;
+                if (((w >> 12) & 15) != 15 || ((w >> 24) & 15) != 5 || ((w >> 21) & 1)) {
+                    return false;
+                }
+                u32 base = 0;
+                if (rn == 15) {
+                    base = pc_value(d, true);
+                } else if (known_.has(rn)) {
+                    base = known_.value[rn];
+                } else {
+                    return false;
+                }
+                const u32 address = ((w >> 23) & 1) ? base + (w & 0xFFF) : base - (w & 0xFFF);
+                return peek32(cpu_, address, value);
+            }
+
+            default:
+                return false;
+            }
+        }
+
+        // Takes `d` into account in what the registers are known to hold.
+        void compiler::track(const dinst &d) {
+            const u32 w = d.w;
+            const int idx = d.idx;
+            const int rd = (w >> 12) & 15;
+            const int rn = (w >> 16) & 15;
+            const int rm = w & 15;
+            const bool always = (w >> 28) >= 14;
+
+            u32 written = 0xFFFF; // an instruction this does not know writes anything
+            bool learnt = false;
+            u32 value = 0;
+            int into = rd;
+
+            if (idx >= IDX_T_B) {
+                written = (idx == IDX_T_B || idx == IDX_T_BCOND) ? 0 : (1U << 14);
+            } else if (is_compare(idx) || is_msr(idx)) {
+                written = 0;
+            } else if (is_dp_rd(idx)) {
+                written = 1U << rd;
+                const bool plain_register = !(w & (1U << 25)) && ((w >> 4) & 0xFF) == 0;
+                if (always && (idx == IDX_MOV || idx == IDX_CPY)) {
+                    if (w & (1U << 25)) {
+                        value = rotr32(w & 0xFF, ((w >> 8) & 15) * 2);
+                        learnt = true;
+                    } else if (plain_register && rm == 15) {
+                        value = pc_value(d, false);
+                        learnt = true;
+                    } else if (plain_register && known_.has(rm)) {
+                        value = known_.value[rm];
+                        learnt = true;
+                    }
+                } else if (always && idx == IDX_ADD && rn == 15 && (w & (1U << 25))) {
+                    // An address made from R15.
+                    value = pc_value(d, !d.thumb || d.adr) + rotr32(w & 0xFF, ((w >> 8) & 15) * 2);
+                    learnt = true;
+                }
+            } else if (is_multiply(idx)) {
+                written = (1U << rn) | ((idx == IDX_MUL || idx == IDX_MLA) ? 0 : (1U << rd));
+            } else if (idx == IDX_LDR || idx == IDX_LDRCOND || idx == IDX_LDRB || idx == IDX_STR || idx == IDX_STRB) {
+                const bool load = idx != IDX_STR && idx != IDX_STRB;
+                const bool offset_only = (((w >> 24) & 15) == 5 || ((w >> 24) & 15) == 7) && !((w >> 21) & 1);
+                written = (load ? (1U << rd) : 0) | (offset_only ? 0 : (1U << rn));
+                if (always && (idx == IDX_LDR) && ((w >> 24) & 15) == 5 && !((w >> 21) & 1) && (rn == 15 || known_.has(rn))) {
+                    const u32 base = rn == 15 ? pc_value(d, true) : known_.value[rn];
+                    learnt = peek32(cpu_, ((w >> 23) & 1) ? base + (w & 0xFFF) : base - (w & 0xFFF), value);
+                }
+            } else if (idx == IDX_LDRH || idx == IDX_STRH || idx == IDX_LDRSB || idx == IDX_LDRSH) {
+                const bool offset_only = ((w >> 24) & 15) == 1 && !((w >> 21) & 1);
+                written = (idx != IDX_STRH ? (1U << rd) : 0) | (offset_only ? 0 : (1U << rn));
+            } else if (idx == IDX_LDM || idx == IDX_STM) {
+                written = (idx == IDX_LDM ? (w & 0xFFFF) : 0) | (((w >> 21) & 1) ? (1U << rn) : 0);
+            } else if (idx == IDX_BBL || idx == IDX_BLX_REG || idx == IDX_BLX_IMM) {
+                written = 1U << 14;
+            } else if (idx == IDX_BX || idx == IDX_BXJ) {
+                written = 0;
+            } else if (idx == IDX_MRS || idx == IDX_CLZ || idx == IDX_SXTB || idx == IDX_SXTH || idx == IDX_UXTB || idx == IDX_UXTH) {
+                written = 1U << rd;
+            }
+
+            known_.valid &= ~written;
+            if (learnt && into != 15) {
+                known_.valid |= 1U << into;
+                known_.value[into] = value;
+            }
+        }
+
+        bool compiler::scan(const u32 entry_key) {
             // A place to go on at. `copy`: reached through a call, so its code
             // is taken even where another region has it already.
             struct item {
-                u32 pc;
+                u32 key;
                 bool copy;
             };
 
-            std::map<u32, dinst> seen;
+            std::map<u32, dinst> seen; // by key: an address may be read in both instruction sets
             std::set<u32> leaders;
-            std::deque<item> work{ { entry_pc, false } };
+            std::deque<item> work{ { entry_key, false } };
             u32 copied = 0;
 
             while (!work.empty() && seen.size() < limits_.max_region_insts && leaders.size() < limits_.max_region_blocks) {
                 const item from = work.front();
                 work.pop_front();
-                u32 pc = from.pc;
 
                 const bool copy = from.copy && copied < limits_.max_copied_insts;
-                if (pc != entry_pc && !copy && compiled_(pc)) {
+                if (from.key != entry_key && !copy && compiled_(from.key)) {
                     // Somebody else's block: a branch there leaves the region.
                     continue;
                 }
 
-                if (!leaders.insert(pc).second || seen.count(pc)) {
+                if (!leaders.insert(from.key).second || seen.count(from.key)) {
                     // Known already; if it was inside a run of instructions,
                     // being a leader now splits that run.
                     continue;
                 }
 
+                thumb_ = from.key & 1;
+                known_ = known_regs();
+                u32 pc = from.key & ~1U;
                 const dinst *prev = nullptr;
+
                 for (u32 walked = 0; walked < limits_.max_block_insts; walked++) {
-                    if (seen.count(pc)) {
-                        leaders.insert(pc);
+                    const u32 key = key_of(pc, thumb_);
+                    if (seen.count(key)) {
+                        leaders.insert(key);
                         break;
                     }
-                    if (seen.size() >= limits_.max_region_insts || (walked && !copy && compiled_(pc))) {
+                    if (seen.size() >= limits_.max_region_insts || (walked && !copy && compiled_(key))) {
                         break;
                     }
 
                     dinst d;
                     decode(pc, d);
-                    const flow f = classify(d, prev);
+                    flow f = classify(d, prev);
                     d.ends = f.ends;
-                    dinst &kept = (seen[pc] = d);
+                    dinst &kept = (seen[key] = d);
                     if (from.copy) {
                         copied++;
                     }
 
                     if (f.ends) {
+                        // A jump through a register or a word in memory goes,
+                        // by the look of the block, to this address.
+                        u32 guess = 0;
+                        bool interworking = false;
+                        if (!f.has_target && predicted_target(d, guess, interworking)) {
+                            f.has_target = true;
+                            f.target = interworking ? key_of_interworking(guess) : key_of(guess, thumb_);
+                        }
+
+                        // "mov lr, pc" in front of a jump is how ARM code
+                        // without BLX calls through a register.
+                        if (!thumb_ && !f.call && prev && prev->w == 0xE1A0E00FU && prev->pc + 4 == pc) {
+                            f.call = true;
+                        }
+
+                        const u32 next = key_of(pc + d.size, thumb_);
                         if (f.has_target) {
                             work.push_back({ f.target, from.copy || f.call });
                             if (f.call) {
-                                calls_.push_back({ f.target, pc + d.size });
+                                if (calls_.size() < 256) {
+                                    calls_.push_back({ f.target, next });
+                                }
+                            } else if (!f.falls) {
+                                // A block that calls go to and that jumps on
+                                // (an import stub): whoever called it comes
+                                // back from where it jumps to.
+                                for (std::size_t q = 0, count = calls_.size(); q < count && calls_.size() < 256; q++) {
+                                    if (calls_[q].target == from.key) {
+                                        calls_.push_back({ f.target, calls_[q].back });
+                                    }
+                                }
                             }
                         }
                         if (f.falls || f.call) {
-                            work.push_back({ pc + d.size, from.copy });
+                            work.push_back({ next, from.copy });
                         }
                         break;
                     }
 
+                    track(d);
                     prev = &kept;
                     pc += d.size;
                 }
             }
 
             for (const u32 leader : leaders) {
-                if (!seen.count(leader) || accelerated(leader)) {
+                thumb_ = leader & 1;
+                if (!seen.count(leader) || accelerated(leader & ~1U)) {
                     continue;
                 }
 
                 block b;
-                b.pc = leader;
+                b.pc = leader & ~1U;
+                b.thumb = thumb_;
                 b.first = insts_.size();
 
-                u32 pc = leader;
+                u32 key = leader;
                 for (;;) {
-                    const auto it = seen.find(pc);
+                    const auto it = seen.find(key);
                     if (it == seen.end()) {
                         break;
                     }
@@ -667,18 +884,18 @@ namespace eka2l1::arm::wasmjit {
                     if (it->second.ends) {
                         break;
                     }
-                    pc += it->second.size;
-                    if (leaders.count(pc)) {
+                    key = key_of(it->second.pc + it->second.size, thumb_);
+                    if (leaders.count(key)) {
                         break;
                     }
                 }
 
-                block_of_pc_[leader] = static_cast<int>(blocks_.size());
+                block_of_key_[leader] = static_cast<int>(blocks_.size());
                 max_pass_ += static_cast<u32>(b.count);
                 blocks_.push_back(b);
             }
 
-            return block_of_pc_.count(entry_pc) != 0;
+            return block_of_key_.count(entry_key) != 0;
         }
 
         // ---------------------------------------------------------------
@@ -978,13 +1195,21 @@ namespace eka2l1::arm::wasmjit {
             c.br_label(exit_label_);
         }
 
-        void compiler::goto_pc(const u32 target, const int executed) {
+        // On to the block with this key, inside the region when it is there.
+        void compiler::goto_key(const u32 key, const int executed) {
             mat();
             add_n(executed);
 
-            const auto it = block_of_pc_.find(target);
-            if (it == block_of_pc_.end()) {
-                c.i32c(target);
+            // The state's Thumb flag is that of the running block at all
+            // times, so that every way out finds it right.
+            const bool to_thumb = key & 1;
+            if (to_thumb != thumb_) {
+                store_tflag_const(to_thumb ? 1 : 0);
+            }
+
+            const auto it = block_of_key_.find(key);
+            if (it == block_of_key_.end()) {
+                c.i32c(key & ~1U);
                 c.set(L_XPC);
                 c.br_label(exit_label_);
                 return;
@@ -1007,7 +1232,7 @@ namespace eka2l1::arm::wasmjit {
             c.i64_load(at_.num_to_execute);
             c.o(op::I64_GT_U);
             c.if_();
-            c.i32c(target);
+            c.i32c(key & ~1U);
             c.set(L_XPC);
             c.br_label(exit_label_);
             c.end();
@@ -1015,6 +1240,11 @@ namespace eka2l1::arm::wasmjit {
             c.i32c(static_cast<u32>(to));
             c.set(L_BLK);
             c.br_label(head_label_);
+        }
+
+        // The same for an address in the running block's instruction set.
+        void compiler::goto_pc(const u32 target, const int executed) {
+            goto_key(key_of(target, thumb_), executed);
         }
 
         // A jump to an address in a register or from the stack is, more often
@@ -1027,10 +1257,12 @@ namespace eka2l1::arm::wasmjit {
         void compiler::goto_return(const u32 value_local, const bool interworking, const dinst &d, const int executed) {
             // The function this instruction is in starts, as far as anyone
             // can tell, at the nearest call target at or below it.
+            const u32 here = key_of(d.pc, thumb_);
             u32 function = 0;
             bool found = false;
             for (const call_site &site : calls_) {
-                if (site.target <= d.pc && (!found || site.target > function) && block_of_pc_.count(site.target)) {
+                if ((site.target & 1) == (here & 1) && site.target <= here && (!found || site.target > function)
+                    && block_of_key_.count(site.target)) {
                     function = site.target;
                     found = true;
                 }
@@ -1042,7 +1274,10 @@ namespace eka2l1::arm::wasmjit {
             mat();
             int compared = 0;
             for (const call_site &site : calls_) {
-                if (site.target != function || !block_of_pc_.count(site.back) || compared >= 3) {
+                // A jump that keeps the instruction set can only go back to a
+                // caller in the same one.
+                if (site.target != function || !block_of_key_.count(site.back) || compared >= 3
+                    || (!interworking && (site.back & 1) != (here & 1))) {
                     continue;
                 }
                 bool again = false;
@@ -1058,18 +1293,41 @@ namespace eka2l1::arm::wasmjit {
 
                 c.get(value_local);
                 if (interworking) {
-                    c.i32c(site.back | (thumb_ ? 1U : 0U));
+                    c.i32c(site.back);
                 } else {
                     c.i32c(thumb_ ? ~1U : ~3U);
                     c.o(op::I32_AND);
-                    c.i32c(site.back);
+                    c.i32c(site.back & ~1U);
                 }
                 c.o(op::I32_EQ);
                 c.if_();
-                goto_pc(site.back, executed);
+                goto_key(site.back, executed);
                 c.end();
                 compared++;
             }
+        }
+
+        // The jump's target as the block suggests it (see known_regs): when
+        // that block is in the region and the real target is the same, on
+        // inside the region.
+        void compiler::goto_predicted(const u32 value_local, const dinst &d, const int executed) {
+            u32 guess = 0;
+            bool interworking = false;
+            if (!predicted_target(d, guess, interworking)) {
+                return;
+            }
+            const u32 key = interworking ? key_of_interworking(guess) : key_of(guess, thumb_);
+            if (!block_of_key_.count(key)) {
+                return;
+            }
+
+            mat();
+            c.get(value_local);
+            c.i32c(guess);
+            c.o(op::I32_EQ);
+            c.if_();
+            goto_key(key, executed);
+            c.end();
         }
 
         // ---------------------------------------------------------------
@@ -1556,6 +1814,7 @@ namespace eka2l1::arm::wasmjit {
 
             if (to_pc) {
                 goto_return(L_XPC, false, d, k + 1);
+                goto_predicted(L_XPC, d, k + 1);
                 exit_dyn(k + 1);
                 return R_END;
             }
@@ -1806,6 +2065,7 @@ namespace eka2l1::arm::wasmjit {
                 if (rd == 15) {
                     // Bit 0 of the loaded address chooses the instruction set.
                     goto_return(L_T0, true, d, k + 1);
+                    goto_predicted(L_T0, d, k + 1);
                     store_tflag_bit0(L_T0);
                     c.get(L_T0);
                     c.i32c(~1U);
@@ -1965,20 +2225,19 @@ namespace eka2l1::arm::wasmjit {
             case IDX_BXJ: {
                 const int rm = w & 15;
                 if (rm == 15) {
-                    const u32 address = d.pc + 2 * d.size;
-                    store_tflag_const(address & 1);
-                    c.i32c(address & ~1U);
-                    c.set(L_XPC);
-                } else {
-                    get_reg(rm, d);
-                    c.set(L_T0);
-                    goto_return(L_T0, true, d, k + 1);
-                    store_tflag_bit0(L_T0);
-                    c.get(L_T0);
-                    c.i32c(~1U);
-                    c.o(op::I32_AND);
-                    c.set(L_XPC);
+                    // To ARM, two instructions on.
+                    goto_key(key_of_interworking(d.pc + 2 * d.size), k + 1);
+                    return R_END;
                 }
+                get_reg(rm, d);
+                c.set(L_T0);
+                goto_return(L_T0, true, d, k + 1);
+                goto_predicted(L_T0, d, k + 1);
+                store_tflag_bit0(L_T0);
+                c.get(L_T0);
+                c.i32c(~1U);
+                c.o(op::I32_AND);
+                c.set(L_XPC);
                 exit_dyn(k + 1);
                 return R_END;
             }
@@ -1992,6 +2251,7 @@ namespace eka2l1::arm::wasmjit {
                 c.set(L_T0);
                 c.i32c((d.pc + d.size) | (thumb_ ? 1U : 0U));
                 set_reg(14);
+                goto_predicted(L_T0, d, k + 1);
                 store_tflag_bit0(L_T0);
                 c.get(L_T0);
                 c.i32c(~1U);
@@ -2007,10 +2267,7 @@ namespace eka2l1::arm::wasmjit {
                 }
                 c.i32c(d.pc + 4);
                 set_reg(14);
-                store_tflag_const(1);
-                c.i32c(d.pc + 8 + simm24(w) + (((w >> 24) & 1) << 1));
-                c.set(L_XPC);
-                exit_dyn(k + 1);
+                goto_key(key_of(d.pc + 8 + simm24(w) + (((w >> 24) & 1) << 1), true), k + 1);
                 return R_END;
 
             default:
@@ -2273,6 +2530,13 @@ namespace eka2l1::arm::wasmjit {
                 return R_END;
 
             case IDX_T_BLX1:
+                if (prev && prev->idx == IDX_T_BL1 && prev->pc + 2 == d.pc) {
+                    // The pair as one call to a known ARM address.
+                    c.i32c((d.pc + 2) | 1);
+                    set_reg(14);
+                    goto_key(key_of(prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(d.w), false), k + 1);
+                    return R_END;
+                }
                 get_reg(14, d);
                 c.i32c(t_bl2_imm(d.w));
                 c.o(op::I32_ADD);
@@ -2342,6 +2606,8 @@ namespace eka2l1::arm::wasmjit {
         void compiler::gen_block(const int index) {
             block &b = blocks_[index];
             cur_block_ = index;
+            thumb_ = b.thumb;
+            known_ = known_regs();
             fs_ = flag_state();
             blk_def_ = 0;
             in_cond_ = 0;
@@ -2360,6 +2626,7 @@ namespace eka2l1::arm::wasmjit {
                 }
 
                 b.compiled = k + 1;
+                track(d);
                 if (r == R_END) {
                     return;
                 }
@@ -2373,8 +2640,8 @@ namespace eka2l1::arm::wasmjit {
             goto_pc(last.pc + last.size, static_cast<int>(b.count));
         }
 
-        bool compiler::build(const u32 entry_pc, region &out) {
-            if (!scan(entry_pc)) {
+        bool compiler::build(const u32 entry_key, region &out) {
+            if (!scan(entry_key)) {
                 return false;
             }
 
@@ -2400,7 +2667,7 @@ namespace eka2l1::arm::wasmjit {
             c.end();
             c.end();
 
-            const int entry = block_of_pc_[entry_pc];
+            const int entry = block_of_key_[entry_key];
             if (blocks_[entry].compiled == 0) {
                 return false;
             }
@@ -2493,17 +2760,17 @@ namespace eka2l1::arm::wasmjit {
             out.entries.clear();
             for (int i = 0; i < count; i++) {
                 if (blocks_[i].compiled) {
-                    out.entries.push_back({ blocks_[i].pc, static_cast<u32>(i) });
+                    out.entries.push_back({ key_of(blocks_[i].pc, blocks_[i].thumb), static_cast<u32>(i) });
                 }
             }
             return true;
         }
     }
 
-    bool compile_region(ARMul_State *cpu, const std::uint32_t pc, const bool thumb, const layout &where,
-        const settings &limits, const std::function<bool(std::uint32_t)> &compiled, region &out) {
-        compiler job(cpu, thumb, where, limits, compiled);
-        return job.build(pc, out);
+    bool compile_region(ARMul_State *cpu, const std::uint32_t key, const layout &where, const settings &limits,
+        const std::function<bool(std::uint32_t)> &compiled, region &out) {
+        compiler job(cpu, where, limits, compiled);
+        return job.build(key, out);
     }
 
     bool decoder_matches() {

@@ -34,7 +34,8 @@
 //   ?jit=1|0      switch the recompiler on or off: the game's ARM code is
 //                 then compiled to WebAssembly, or interpreted. Without the
 //                 parameter the emulator's own default applies; the
-//                 diagnostics say which one ran (diag/speed.js)
+//                 diagnostics say which one ran (diag/speed.js).
+//                 ?jitset=threshold:200,... sets its limits, for measurements
 //   ?room=<code>  join that multiplayer room once the game is running (see
 //                 net.js); an invite link is the game's link with this added
 //
@@ -1848,8 +1849,16 @@ async function main() {
 
   // ?jit=1 or ?jit=0 switches the recompiler; anything else leaves it as the
   // emulator starts it. A build without it answers 404, which changes nothing.
-  if (params.get('jit') === '1' || params.get('jit') === '0') {
-    await emu.request('PUT', '/v1/web/recompiler', { on: params.get('jit') === '1' });
+  // ?jitset=name:number,... sets the recompiler's limits for a measurement
+  // (web/recompiler.h in the fork names them).
+  const limits = {};
+  for (const pair of (params.get('jitset') || '').split(',')) {
+    const [name, value] = pair.split(':');
+    if (name && Number.isFinite(Number(value))) limits[name] = Number(value);
+  }
+  if (params.get('jit') === '1' || params.get('jit') === '0' || Object.keys(limits).length) {
+    const on = params.get('jit') === '1' ? { on: true } : params.get('jit') === '0' ? { on: false } : {};
+    await emu.request('PUT', '/v1/web/recompiler', { ...on, ...limits });
   }
 
   if (early) {

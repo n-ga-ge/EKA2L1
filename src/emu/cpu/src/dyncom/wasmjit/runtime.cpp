@@ -480,13 +480,12 @@ namespace eka2l1::arm::wasmjit {
         std::uint64_t insts = 0;
 
         const auto translate = [&](block_header *header, const std::uint32_t key, const std::uint32_t space) {
-            const std::uint32_t t = key & 1;
-            const auto compiled = [j, t, space](const std::uint32_t at) {
-                return j->all.count(state::wide(at | t, space)) != 0;
+            const auto compiled = [j, space](const std::uint32_t block) {
+                return j->all.count(state::wide(block, space)) != 0;
             };
 
             region r;
-            if (!compile_region(cpu, key & ~1U, t != 0, j->where, g_settings, compiled, r)) {
+            if (!compile_region(cpu, key, j->where, g_settings, compiled, r)) {
                 header->fn = HEADER_NEVER;
                 j->n.refused++;
                 return false;
@@ -500,8 +499,8 @@ namespace eka2l1::arm::wasmjit {
 
             member m{ header, key, space, r.entry_blk, slot, {} };
             for (const region::entry &e : r.entries) {
-                if (j->put(e.pc | t, space, slot, e.blk)) {
-                    m.added.push_back(state::wide(e.pc | t, space));
+                if (j->put(e.key, space, slot, e.blk)) {
+                    m.added.push_back(state::wide(e.key, space));
                 }
             }
             bytes += r.function.body.d.size();
