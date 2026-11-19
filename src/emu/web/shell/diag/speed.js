@@ -206,6 +206,25 @@ export function measure(samples) {
     };
   }
 
+  // The recompiler turns the game's code into WebAssembly, which the browser
+  // compiles; what it does not cover is interpreted. `share` is the part of
+  // the instructions that ran compiled.
+  if (b.recompiler) {
+    const compiled = difference(a.recompiler, b.recompiler, 'instructions');
+    const compileUs = difference(a.recompiler, b.recompiler, 'compileUs');
+    data.recompiler = {
+      on: b.recompiler.on === true,
+      available: b.recompiler.available !== false,
+      share: compiled === null || !(whole.instructions > 0) ? null : clamp(compiled / whole.instructions),
+      live: finite(b.recompiler.live),
+      compiled: difference(a.recompiler, b.recompiler, 'regions'),
+      compileMs: compileUs === null ? null : compileUs / 1000,
+      longestMs: Number.isFinite(b.recompiler.compileMaxUs) ? b.recompiler.compileMaxUs / 1000 : null,
+      failed: finite(b.recompiler.failed),
+      flushes: difference(a.recompiler, b.recompiler, 'flushes'),
+    };
+  }
+
   // The interpreter keeps the guest's code translated; it starts over when
   // that store is full or the code changes.
   if (b.cache) {
@@ -349,6 +368,7 @@ export default {
     const late = lateShare(data);
     const timers = data.timers;
     const cache = data.cache;
+    const recompiler = data.recompiler;
     const slow = Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.phone;
     return [rows([
       Number.isFinite(data.busy) && {
@@ -376,6 +396,15 @@ export default {
         mark: !Number.isFinite(data.mipsCode) ? null : slow ? 'warn' : 'ok',
         note: Number.isFinite(data.mipsCode) ? `${number(data.mipsCode, 0)} million per second of running the game's code, which is how fast this device runs it.`
           + (slow ? ' The real phone was faster.' : '') : null,
+      },
+      recompiler && {
+        label: 'Recompiler',
+        value: recompiler.on ? `on, ${percent(recompiler.share)} of the instructions` : recompiler.available ? 'off' : 'not available in this browser',
+        note: recompiler.on
+          ? `${number(recompiler.live)} pieces of the game's code are compiled and run without the interpreter. ${number(recompiler.compiled)} were compiled in this stretch,`
+            + ` which took ${number(recompiler.compileMs, 0)} ms (the longest one ever, ${number(recompiler.longestMs, 1)} ms).`
+            + (recompiler.failed ? ` The browser refused ${number(recompiler.failed)}.` : '')
+          : 'The game\'s code is interpreted.',
       },
       timers && Number.isFinite(timers.fired) && {
         label: 'Timers',

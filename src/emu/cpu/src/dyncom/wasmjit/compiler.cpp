@@ -401,7 +401,7 @@ namespace eka2l1::arm::wasmjit {
             bool read_code(u32 addr, u32 &out);
             void decode(u32 pc, dinst &d);
             bool scan(u32 entry_pc);
-            bool accelerated(const std::map<u32, dinst> &seen, u32 pc);
+            bool accelerated(u32 pc);
 
             // State access
             u32 pc_value(const dinst &d, bool word_aligned) const;
@@ -530,20 +530,18 @@ namespace eka2l1::arm::wasmjit {
         // Whether the interpreter attaches its bulk loop step to a block that
         // starts at `pc`: such a block stays interpreted. The interpreter's
         // analyser reads code through a path that can fault, so it is only
-        // asked about a loop the scan has already read to its end.
-        bool compiler::accelerated(const std::map<u32, dinst> &seen, const u32 pc) {
+        // asked about a loop that is readable to its end: up to 24
+        // instructions that close with a BNE back to `pc`.
+        bool compiler::accelerated(const u32 pc) {
             if (!thumb_) {
                 return false;
             }
 
             u32 at = pc;
             for (int i = 0; i < 24; i++) {
-                const auto it = seen.find(at);
-                if (it == seen.end()) {
-                    return false;
-                }
+                dinst d;
+                decode(at, d);
 
-                const dinst &d = it->second;
                 if (d.idx == IDX_T_BCOND) {
                     if (((d.w >> 8) & 15) != 1 || ((d.pc + 4 + t_bcond_imm(d.w)) & ~1U) != pc) {
                         return false;
@@ -551,7 +549,7 @@ namespace eka2l1::arm::wasmjit {
                     return interpreter_accelerates(cpu_, pc);
                 }
 
-                if (d.idx >= IDX_T_B || d.ends) {
+                if (d.idx >= IDX_T_B || classify(d, nullptr).ends) {
                     return false;
                 }
                 at += d.size;
@@ -607,7 +605,7 @@ namespace eka2l1::arm::wasmjit {
             }
 
             for (const u32 leader : leaders) {
-                if (!seen.count(leader) || accelerated(seen, leader)) {
+                if (!seen.count(leader) || accelerated(leader)) {
                     continue;
                 }
 

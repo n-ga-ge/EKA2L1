@@ -247,4 +247,33 @@ namespace eka2l1::arm {
     std::uint32_t dyncom_core::get_num_instruction_executed() {
         return ticks_executed_;
     }
+
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+    void dyncom_core::reset_state_for_test() {
+        ARMul_State &s = *state_;
+        s.Reset();
+
+        s.Reg.fill(0);
+        s.Reg_usr.fill(0);
+        s.Reg_svc.fill(0);
+        s.Reg_abort.fill(0);
+        s.Reg_undef.fill(0);
+        s.Reg_irq.fill(0);
+        s.Reg_firq.fill(0);
+        s.Spsr.fill(0);
+        s.ExtReg.fill(0);
+
+        s.Cpsr = USER32MODE;
+        s.Spsr_copy = 0;
+        s.Mode = USER32MODE;
+        s.Bank = USERBANK;
+        s.NFlag = s.ZFlag = s.CFlag = s.VFlag = s.IFFlags = 0;
+        s.TFlag = 0;
+        s.shifter_carry_out = 0;
+        s.NumInstrsToExecute = 0;
+
+        clear_instruction_cache();
+        mem_cache_.flush();
+    }
+#endif
 }

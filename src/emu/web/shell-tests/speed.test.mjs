@@ -22,8 +22,9 @@ import speed, { LIMITS, between, lateShare, measure, pace, refreshMs, tenth } fr
 //   fired, over20, lateUs   timers that came due, those more than 20 ms late,
 //                       and the sum of their lateness
 // Options: idleCounted, calls (false: a build that does not time them),
-// frameLimit.
-function stretch(seconds, each, { idleCounted = true, calls = true, frameLimit = 60 } = {}) {
+// frameLimit, recompiler ({ on, available, share }: a build with the
+// recompiler, which ran that share of the instructions as compiled code).
+function stretch(seconds, each, { idleCounted = true, calls = true, frameLimit = 60, recompiler = null } = {}) {
   const samples = [];
   const total = { idleUs: 0, pausedUs: 0, callUs: 0, instructions: 0, fired: 0, lateUs: 0, over20: 0, over100: 0, frames: 0, blocks: 0 };
   for (let i = 0; i <= seconds; i++) {
@@ -59,6 +60,8 @@ function stretch(seconds, each, { idleCounted = true, calls = true, frameLimit =
           ...(calls ? { calls: i * 1200, callUs: total.callUs } : {}),
           timers: { fired: total.fired, lateUs: total.lateUs, maxLateUs: 0, lateOver: { '1ms': total.over20, '5ms': total.over20, '20ms': total.over20, '100ms': total.over100 } },
           cache: { bytes: 5.5 * 1048576, sizeBytes: 32 * 1048576, blocks: total.blocks, flushes: 0, clears: 2 },
+          ...(recompiler ? { recompiler: { on: recompiler.on, available: recompiler.available !== false, regions: 100 + i * 2, live: 90 + i * 2,
+            compileUs: i * 3000, compileMaxUs: 4500, failed: 0, flushes: 1, instructions: total.instructions * (recompiler.share || 0) } } : {}),
           guestFps: 15,
           frameLimit,
         },
@@ -142,6 +145,28 @@ test('measure: a game held back by a fast device', () => {
   // The device sets the pace, but it is a fast one and the timers are on
   // time: nothing is wrong.
   assert.deepEqual(codes(data), []);
+});
+
+test('measure: the recompiler, on, off and not available', () => {
+  const on = measure(stretch(30, SHADOWKEY, { recompiler: { on: true, share: 0.9 } })).recompiler;
+  assert.equal(on.on, true);
+  assert.equal(on.available, true);
+  close(on.share, 0.9, 'share');
+  assert.equal(on.live, 150);
+  assert.equal(on.compiled, 60);
+  close(on.compileMs, 90);
+  close(on.longestMs, 4.5);
+
+  const off = measure(stretch(30, SHADOWKEY, { recompiler: { on: false } })).recompiler;
+  assert.equal(off.on, false);
+  assert.equal(off.available, true);
+  assert.equal(off.share, 0);
+
+  const without = measure(stretch(30, SHADOWKEY, { recompiler: { on: false, available: false } })).recompiler;
+  assert.equal(without.available, false);
+
+  // A build that has no recompiler says nothing about one.
+  assert.equal(measure(stretch(30, SHADOWKEY)).recompiler, undefined);
 });
 
 test('measure: the busiest second and the slowest are found', () => {

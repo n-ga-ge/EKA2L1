@@ -437,8 +437,10 @@ namespace eka2l1::arm::wasmjit {
 
     bool run(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
         // Compiled code is user mode, little endian code. Anything else is
-        // the interpreter's.
-        if ((cpu->Cpsr & 0x21F) != USER32MODE || !cpu->NirqSig) {
+        // the interpreter's. The mode is the interpreter's own field: a
+        // thread's status register comes from the kernel with the mode bits
+        // clear, and the interpreter never reads them.
+        if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
             return false;
         }
 

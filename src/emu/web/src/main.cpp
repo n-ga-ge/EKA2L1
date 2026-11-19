@@ -19,6 +19,7 @@
 #include <web/diag_exits.h>
 #include <web/net.h>
 #include <web/persist.h>
+#include <web/recompiler.h>
 #include <web/state.h>
 
 #include <common/fileutils.h>
@@ -427,7 +428,8 @@ int main(int argc, char **argv) {
 
         control::response written;
         if (write_piece(pending.request, written) || web::net_route(pending.request, written)
-            || web::diag_route(pending.request, written) || web::exits_route(pending.request, written)) {
+            || web::diag_route(pending.request, written) || web::exits_route(pending.request, written)
+            || web::recompiler_route(pending.request, written)) {
             deliver(id, written);
             continue;
         }
