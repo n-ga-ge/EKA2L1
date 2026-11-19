@@ -30,9 +30,11 @@ namespace eka2l1::web {
     /// Answers the two requests above. Returns false for every other request.
     bool recompiler_route(const control::request &req, control::response &res);
 
-    /// { "on", "available", ... }: the switch, whether this browser can run
-    /// compiled code at all (false also when it was never tried), and the
-    /// counters, which are totals since the page loaded:
+    /// { "on", "available", ... }: whether the recompiler runs (switched on
+    /// and not known to be unavailable), whether this browser can run compiled
+    /// code (true until the first use has shown that it cannot: a browser is
+    /// only asked when the switch is on and a game runs), and the counters,
+    /// which are totals since the page loaded:
     ///
     ///   modules, regions, regionInstructions, moduleBytes   compiled so far:
     ///                     WebAssembly modules handed to the browser, the pieces

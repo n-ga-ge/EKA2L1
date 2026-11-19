@@ -34,7 +34,7 @@ namespace eka2l1::arm {
 
 // The ARM to WebAssembly recompiler (cpu/dyncom/wasmjit/) is part of every
 // WebAssembly build of the interpreter; whether it runs is a switch at run time.
-#if defined(__EMSCRIPTEN__) && !defined(EKA2L1_DYNCOM_NO_WASMJIT)
+#if defined(__EMSCRIPTEN__)
 #define EKA2L1_DYNCOM_WASMJIT 1
 
 namespace eka2l1::arm::wasmjit {

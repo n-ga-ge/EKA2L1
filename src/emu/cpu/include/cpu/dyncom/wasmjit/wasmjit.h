@@ -73,6 +73,10 @@ namespace eka2l1::arm::wasmjit {
         // in the same sixtieth of a second, so that a burst of newly hot code
         // costs a frame a few milliseconds and not all of them.
         std::uint32_t window_us = 4000;
+        // Compile nothing for a while after translations were thrown away
+        // twice within two seconds, and for longer each time that goes on.
+        // Off in the differential test, which throws them away per case.
+        bool hold_after_flushes = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
@@ -83,12 +87,13 @@ namespace eka2l1::arm::wasmjit {
     // The switch, on from the start. It may be called from any thread and
     // takes effect when the core starts its next time slice.
     void set_enabled(bool on);
-    bool enabled();
+    bool wanted(); // what set_enabled() was last given
+    bool enabled(); // wanted, and not known to be unavailable
 
-    // False when the host cannot run generated code (no WebAssembly compiler
-    // off the main thread, a function table that cannot grow, an interpreter
-    // whose decoder this recompiler does not recognise). Known after the first
-    // time slice with the switch on.
+    // False once it is known that the host cannot run generated code (no
+    // WebAssembly compiler off the main thread, a function table that cannot
+    // grow, an interpreter whose decoder this recompiler does not recognise),
+    // which the first time slice with the switch on finds out; true before.
     bool available();
 
     struct counters {

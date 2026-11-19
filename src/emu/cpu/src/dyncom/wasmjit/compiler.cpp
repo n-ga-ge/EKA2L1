@@ -229,6 +229,10 @@ namespace eka2l1::arm::wasmjit {
             return idx == IDX_MSR || (idx >= IDX_MSR_FIRST_IMM && idx <= IDX_MSR_LAST_IMM);
         }
 
+        // Whether gen_body() has code for instructions of this kind at all
+        // (it may still refuse a form of them).
+        bool has_code_for(const int idx);
+
         bool is_multiply(const int idx) {
             return idx >= IDX_SMULL && idx <= IDX_MLA;
         }
@@ -546,7 +550,8 @@ namespace eka2l1::arm::wasmjit {
             // Unlike ARMul_State::ReadCode this raises nothing: code that is
             // not there is not compiled, and the interpreter faults on it when
             // execution really gets there.
-            return cpu_->parent()->read_code(addr, &out);
+            core *parent = cpu_->parent();
+            return parent && parent->read_code && parent->read_code(addr, &out);
         }
 
         void compiler::decode(const u32 pc, dinst &d) {
@@ -654,7 +659,8 @@ namespace eka2l1::arm::wasmjit {
                 std::memcpy(&out, p, sizeof(out));
                 return true;
             }
-            return cpu->parent()->read_32bit(address, &out);
+            core *parent = cpu->parent();
+            return parent && parent->read_32bit && parent->read_32bit(address, &out);
         }
 
         // The target of the jump `d` makes, as the registers known so far
@@ -2464,6 +2470,45 @@ namespace eka2l1::arm::wasmjit {
             return R_OK;
         }
 
+        bool has_code_for(const int idx) {
+            if (is_compare(idx) || is_dp_rd(idx) || is_multiply(idx) || is_msr(idx)) {
+                return true;
+            }
+            switch (idx) {
+            case IDX_MRS:
+            case IDX_PLD:
+            case IDX_LDR:
+            case IDX_LDRCOND:
+            case IDX_STR:
+            case IDX_LDRB:
+            case IDX_STRB:
+            case IDX_LDRH:
+            case IDX_STRH:
+            case IDX_LDRSB:
+            case IDX_LDRSH:
+            case IDX_LDM:
+            case IDX_STM:
+            case IDX_BBL:
+            case IDX_BX:
+            case IDX_BXJ:
+            case IDX_BLX_REG:
+            case IDX_BLX_IMM:
+            case IDX_CLZ:
+            case IDX_SXTB:
+            case IDX_SXTH:
+            case IDX_UXTB:
+            case IDX_UXTH:
+            case IDX_T_B:
+            case IDX_T_BCOND:
+            case IDX_T_BL1:
+            case IDX_T_BL2:
+            case IDX_T_BLX1:
+                return true;
+            default:
+                return false;
+            }
+        }
+
         result compiler::gen_body(const dinst &d, const int k) {
             const int idx = d.idx;
 
@@ -2771,6 +2816,16 @@ namespace eka2l1::arm::wasmjit {
         }
 
         bool compiler::build(const u32 entry_key, region &out) {
+            // A block that starts with an instruction of the interpreter's (a
+            // system call, a hooked address) is refused before any work is
+            // done: after a flush many of them get hot in the same frame.
+            thumb_ = entry_key & 1;
+            dinst first;
+            decode(entry_key & ~1U, first);
+            if (!has_code_for(first.idx) && standin_at(entry_key & ~1U) < 0) {
+                return false;
+            }
+
             if (!scan(entry_key)) {
                 return false;
             }

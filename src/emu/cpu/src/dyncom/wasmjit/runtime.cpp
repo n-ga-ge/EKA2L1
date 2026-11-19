@@ -119,6 +119,15 @@ namespace eka2l1::arm::wasmjit {
         using jit_fn = std::uint32_t (*)(std::uint32_t, std::uint32_t);
 
         constexpr std::uint64_t WINDOW_US = 16000;
+        constexpr std::uint64_t FLUSH_NEAR_US = 2000000;
+        constexpr std::uint64_t HOLD_FIRST_US = 250000;
+        constexpr std::uint64_t HOLD_MOST_US = 8000000;
+        constexpr std::size_t WARM_MOST = 64;
+
+        std::uint64_t clock_us() {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
         constexpr std::uint32_t MAP_BITS = 14;
         constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
         constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
@@ -157,8 +166,9 @@ namespace eka2l1::arm::wasmjit {
 
             std::uint8_t *host = tlb->lookup(address);
             if (!host) {
+                core *parent = cpu->parent();
                 std::uint8_t unused = 0;
-                if (!cpu->parent()->read_8bit(address, &unused)) {
+                if (!parent || !parent->read_8bit || !parent->read_8bit(address, &unused)) {
                     return 0;
                 }
                 host = tlb->lookup(address);
@@ -202,6 +212,15 @@ namespace eka2l1::arm::wasmjit {
         // settings::window_us of it in any stretch of WINDOW_US.
         std::uint64_t window_start = 0;
         std::uint64_t window_spent = 0;
+
+        // Translations thrown away again and again (a game with breakpoints
+        // patched into it has its code "changed" at every hit) would have
+        // everything compiled again each time, for nothing. After a flush
+        // that follows another within FLUSH_NEAR_US nothing is compiled for a
+        // while, and for twice as long each time it goes on.
+        std::uint64_t last_flush = 0;
+        std::uint64_t hold = 0;
+        std::uint64_t hold_until = 0;
         std::uint32_t slices = 0;
         std::uint64_t published_regions = ~0ULL;
         counters n;
@@ -271,6 +290,16 @@ namespace eka2l1::arm::wasmjit {
                 return;
             }
             gen = cpu->trans_gen;
+
+            const std::uint64_t now = clock_us();
+            if (g_settings.hold_after_flushes && last_flush && now - last_flush < FLUSH_NEAR_US) {
+                hold = std::min<std::uint64_t>(std::max<std::uint64_t>(hold * 2, HOLD_FIRST_US), HOLD_MOST_US);
+            } else {
+                hold = 0;
+            }
+            last_flush = now;
+            hold_until = now + hold;
+
             if (!used_slots.empty()) {
                 eka2l1_wasmjit_js_release(used_slots.data(), static_cast<int>(used_slots.size()));
                 free_slots.insert(free_slots.end(), used_slots.rbegin(), used_slots.rend());
@@ -298,6 +327,10 @@ namespace eka2l1::arm::wasmjit {
 
     void set_enabled(const bool on) {
         g_wanted.store(on, std::memory_order_relaxed);
+    }
+
+    bool wanted() {
+        return g_wanted.load(std::memory_order_relaxed);
     }
 
     bool enabled() {
@@ -450,9 +483,12 @@ namespace eka2l1::arm::wasmjit {
         if (j->gen != cpu->trans_gen) {
             return; // hot() comes to terms with the new translations first
         }
-        if (j->warm.size() < 64) {
-            j->warm.push_back({ h, cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid });
+        // Blocks of other processes wait here until their process gets a
+        // module of its own, which may be never: the oldest make room.
+        if (j->warm.size() >= WARM_MOST) {
+            j->warm.erase(j->warm.begin());
         }
+        j->warm.push_back({ h, cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid });
     }
 
     bool hot(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
@@ -470,20 +506,31 @@ namespace eka2l1::arm::wasmjit {
             return run(cpu, h, num_instrs);
         }
 
-        const auto started = std::chrono::steady_clock::now();
-        const std::uint64_t now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-            started.time_since_epoch()).count());
+        const std::uint64_t now = clock_us();
         if (now - j->window_start >= WINDOW_US) {
             j->window_start = now;
             j->window_spent = 0;
         }
-        if (j->window_spent >= g_settings.window_us) {
-            // Enough compiled for now: the game must get its frame out. The
-            // block asks again after a few more entries.
+        if (j->window_spent >= g_settings.window_us || now < j->hold_until) {
+            // Enough compiled for now (the game must get its frame out), or
+            // the translations are being thrown away faster than compiling
+            // pays. The block asks again after a few more entries.
             h->fn = g_threshold > RETRY_AFTER ? g_threshold - RETRY_AFTER : 0;
             j->n.deferred++;
             return false;
         }
+
+        // Whatever comes of it, the time is taken off this frame's allowance.
+        struct spent {
+            state *j;
+            std::uint64_t from;
+            std::uint64_t us() const {
+                return clock_us() - from;
+            }
+            ~spent() {
+                j->window_spent += us();
+            }
+        } timer{ j, now };
 
         // One module: the region of this block, then those of the blocks
         // that are on their way to being hot, each a function of its own.
@@ -557,48 +604,72 @@ namespace eka2l1::arm::wasmjit {
             return false;
         }
 
-        std::vector<std::uint32_t> slots;
-        for (const member &m : members) {
-            slots.push_back(m.slot);
-        }
-        const std::vector<std::uint8_t> module = build_module(functions, j->shared);
         const int helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer));
         const int standin_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&run_standin));
+        std::uint64_t module_bytes = 0;
 
-        if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
-                standin_helper)) {
-            // The host would not have it: none of these blocks is tried again.
-            for (const member &m : members) {
-                for (const std::uint64_t key : m.added) {
-                    j->drop(key);
-                }
-                j->free_slots.push_back(m.slot);
-                m.header->fn = HEADER_NEVER;
+        // Hands the functions `from` to `to` to the host as one module.
+        const auto load = [&](const std::size_t from, const std::size_t to) {
+            std::vector<std::uint32_t> slots;
+            for (std::size_t i = from; i < to; i++) {
+                slots.push_back(members[i].slot);
             }
+            const std::vector<module_function> part(functions.begin() + from, functions.begin() + to);
+            const std::vector<std::uint8_t> module = build_module(part, j->shared);
+            if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
+                    standin_helper)) {
+                return false;
+            }
+            module_bytes += module.size();
+            j->n.modules++;
+            return true;
+        };
+        const auto give_up = [&](const member &m) {
+            for (const std::uint64_t key : m.added) {
+                j->drop(key);
+            }
+            j->free_slots.push_back(m.slot);
+            m.header->fn = HEADER_NEVER;
             j->n.failed++;
-            return false;
-        }
-
-        for (const member &m : members) {
+        };
+        const auto link = [&](const member &m) {
             j->used_slots.push_back(m.slot);
             m.header->fn = HEADER_COMPILED | m.slot;
             m.header->blk = m.entry_blk;
+            j->n.regions++;
+            j->n.live++;
+        };
+
+        bool first_linked = first;
+        if (load(0, members.size())) {
+            for (const member &m : members) {
+                link(m);
+            }
+        } else {
+            // The host would not have the module. One function of it may be
+            // to blame, so each gets a module of its own before it is given
+            // up on; a block that is given up on is not tried again.
+            for (std::size_t i = 0; i < members.size(); i++) {
+                if (members.size() > 1 && load(i, i + 1)) {
+                    link(members[i]);
+                } else {
+                    give_up(members[i]);
+                    if (i == 0) {
+                        first_linked = false;
+                    }
+                }
+            }
         }
 
-        const std::uint64_t us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - started).count());
-        j->window_spent += us;
-        j->n.modules++;
-        j->n.regions += members.size();
-        j->n.live += members.size();
+        const std::uint64_t us = timer.us();
         j->n.region_insts += insts;
-        j->n.module_bytes += module.size();
+        j->n.module_bytes += module_bytes;
         j->n.compile_us += us;
         if (us > j->n.compile_us_max) {
             j->n.compile_us_max = us;
         }
 
-        return first ? run(cpu, h, num_instrs) : false;
+        return (first && first_linked) ? run(cpu, h, num_instrs) : false;
     }
 
     bool run(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
