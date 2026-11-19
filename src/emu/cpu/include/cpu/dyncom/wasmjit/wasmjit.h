@@ -57,7 +57,20 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t max_region_insts = 600;
         std::uint32_t max_region_blocks = 96;
         std::uint32_t max_block_insts = 96;
-        std::uint32_t slice_bytes = 48 * 1024; // module bytes compiled per time slice at most
+        // A region ends where another region's code begins, except that a
+        // function it calls is compiled into it once more, up to this many
+        // instructions of such copies: then call and return stay inside one
+        // compiled function. 0: never copy.
+        std::uint32_t max_copied_insts = 200;
+        // A module is expensive to hand to the host whatever its size, so the
+        // region of a block that got hot travels with those of the blocks
+        // that are about to: at most this many regions, and module bytes.
+        std::uint32_t batch_regions = 12;
+        std::uint32_t batch_bytes = 96 * 1024;
+        // Microseconds of compiling after which no further region is started
+        // in the same sixtieth of a second, so that a burst of newly hot code
+        // costs a frame a few milliseconds and not all of them.
+        std::uint32_t window_us = 4000;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
@@ -77,17 +90,19 @@ namespace eka2l1::arm::wasmjit {
     bool available();
 
     struct counters {
-        std::uint64_t regions = 0; // compiled since the start
+        std::uint64_t modules = 0; // handed to the host since the start
+        std::uint64_t regions = 0; // compiled since the start, one function each
         std::uint64_t region_insts = 0;
         std::uint64_t module_bytes = 0;
         std::uint64_t compile_us = 0; // translation and the host's compilation
-        std::uint64_t compile_us_max = 0; // the longest single region
+        std::uint64_t compile_us_max = 0; // the longest single module
         std::uint64_t refused = 0; // blocks nothing could be compiled for
         std::uint64_t failed = 0; // modules the host rejected
-        std::uint64_t deferred = 0; // compilations put off to a later slice
+        std::uint64_t deferred = 0; // compilations put off because enough time went into compiling just then
         std::uint64_t flushes = 0;
         std::uint64_t live = 0; // functions in the table now
         std::uint64_t calls = 0; // entries from the interpreter
+        std::uint64_t chained = 0; // steps from one compiled function straight to the next
         std::uint64_t insts = 0; // guest instructions run in compiled code
     };
 
@@ -104,9 +119,11 @@ namespace eka2l1::arm::wasmjit {
     void destroy(ARMul_State *cpu);
 
     bool hot(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs);
+    void warm(ARMul_State *cpu, block_header *h);
     bool run(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs);
 
     extern std::uint32_t g_threshold;
+    extern std::uint32_t g_warm; // entries after which a block is remembered as soon to be hot
 
     // Reserves the header of the block the interpreter is about to translate.
     inline void put_header(ARMul_State *cpu) {
@@ -131,6 +148,9 @@ namespace eka2l1::arm::wasmjit {
         }
         h->fn = f + 1;
         if (f + 1 < g_threshold) {
+            if (f + 1 == g_warm) {
+                warm(cpu, h);
+            }
             return false;
         }
         return hot(cpu, h, num_instrs);

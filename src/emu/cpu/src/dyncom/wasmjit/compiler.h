@@ -26,6 +26,7 @@
 #include "emitter.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace eka2l1::arm::wasmjit {
@@ -35,6 +36,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t cpu; // the ARMul_State, first argument of the helper
         std::uint32_t reg; // Reg[0]
         std::uint32_t nflag, zflag, cflag, vflag, tflag;
+        std::uint32_t cpsr;
         std::uint32_t num_to_execute; // NumInstrsToExecute, 64 bits
         std::uint32_t tlb; // the data TLB's first entry
         std::uint32_t page_bits;
@@ -56,8 +58,11 @@ namespace eka2l1::arm::wasmjit {
 
     // Compiles the region that starts at `pc` in the processor's current
     // address space. False when not even the first instruction can be compiled.
+    // `compiled` says whether a block that starts at an address has code
+    // already: the region then ends there and leaves to that code, so that
+    // guest code is compiled once and not again in every region that reaches it.
     bool compile_region(ARMul_State *cpu, std::uint32_t pc, bool thumb, const layout &where,
-        const settings &limits, region &out);
+        const settings &limits, const std::function<bool(std::uint32_t)> &compiled, region &out);
 
     // Whether the interpreter's decoder still numbers instructions the way
     // this recompiler assumes.

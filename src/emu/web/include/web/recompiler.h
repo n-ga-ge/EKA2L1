@@ -12,6 +12,16 @@ namespace eka2l1::web {
     //   PUT /v1/web/recompiler { "on": true | false }
     //                                     switch it; answers like GET
     //
+    // For measurements, PUT also takes "threshold" (entries of a block before
+    // its code is compiled), "regionInstructions" and "regionBlocks" (the
+    // most one compiled piece may hold), "copiedInstructions" (how much of
+    // called functions a piece may hold a copy of), "batchRegions" and
+    // "batchBytes" (the most that goes into one module), "windowUs"
+    // (microseconds of compiling allowed per sixtieth of a second) and
+    // "countExits"; with
+    // countExits on, GET ...?exits=1 adds "exits": how often compiled code
+    // went back to the interpreter, by the kind of instruction that sent it.
+    //
     // The switch takes effect when the emulated processor starts its next time
     // slice; guest code that is not compiled, and all of it while the switch
     // is off, is interpreted. Like GET /v1/web/diag this is answered on the
@@ -24,18 +34,21 @@ namespace eka2l1::web {
     /// compiled code at all (false also when it was never tried), and the
     /// counters, which are totals since the page loaded:
     ///
-    ///   regions, regionInstructions, moduleBytes   compiled so far: pieces of
-    ///                     guest code, the guest instructions in them, and the
-    ///                     bytes of WebAssembly made of them
+    ///   modules, regions, regionInstructions, moduleBytes   compiled so far:
+    ///                     WebAssembly modules handed to the browser, the pieces
+    ///                     of guest code in them (a function each), the guest
+    ///                     instructions in those, and the modules' bytes
     ///   live              compiled functions in use now
     ///   compileUs, compileMaxUs   time spent making them (translation and the
-    ///                     browser's compiler), and the longest single one
+    ///                     browser's compiler), and the longest single module
     ///   refused           blocks of guest code that could not be compiled
     ///   failed            modules the browser rejected
-    ///   deferred          compilations put off to the next time slice
+    ///   deferred          compilations put off because enough time had gone
+    ///                     into compiling in that sixtieth of a second
     ///   flushes           times everything compiled was thrown away, with
     ///                     the interpreter's translations
     ///   entries           entries into compiled code from the interpreter
+    ///   chained           steps from one compiled function straight to another
     ///   instructions      guest instructions run as compiled code; the rest
     ///                     of the speed section's `instructions` was interpreted
     control::json recompiler_state();

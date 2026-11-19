@@ -7,6 +7,9 @@
 
 #include <cpu/dyncom/wasmjit/wasmjit.h>
 
+#include <algorithm>
+#include <string>
+
 namespace eka2l1::web {
     control::json recompiler_state() {
         const arm::wasmjit::counters c = arm::wasmjit::totals();
@@ -17,6 +20,7 @@ namespace eka2l1::web {
         return control::json({
             { "on", arm::wasmjit::enabled() },
             { "available", arm::wasmjit::available() },
+            { "modules", number(c.modules) },
             { "regions", number(c.regions) },
             { "regionInstructions", number(c.region_insts) },
             { "moduleBytes", number(c.module_bytes) },
@@ -28,6 +32,7 @@ namespace eka2l1::web {
             { "deferred", number(c.deferred) },
             { "flushes", number(c.flushes) },
             { "entries", number(c.calls) },
+            { "chained", number(c.chained) },
             { "instructions", number(c.insts) },
         });
     }
@@ -40,11 +45,31 @@ namespace eka2l1::web {
         if (req.method == "PUT" || req.method == "PATCH") {
             try {
                 const control::json body = req.data();
-                if (!body["on"].is_boolean()) {
-                    res = control::response::error(400, "bad_request", "\"on\" must be true or false");
-                    return true;
+                if (body.contains("on")) {
+                    if (!body["on"].is_boolean()) {
+                        res = control::response::error(400, "bad_request", "\"on\" must be true or false");
+                        return true;
+                    }
+                    arm::wasmjit::set_enabled(body["on"].boolean());
                 }
-                arm::wasmjit::set_enabled(body["on"].boolean());
+
+                // For measurements: what the next compiled region goes by.
+                arm::wasmjit::settings &tune = arm::wasmjit::tune();
+                const auto take = [&body](const char *name, std::uint32_t &value, const double least, const double most) {
+                    if (body[name].is_number()) {
+                        value = static_cast<std::uint32_t>(std::min(most, std::max(least, body[name].number())));
+                    }
+                };
+                take("threshold", tune.threshold, 1, 1000000);
+                take("regionInstructions", tune.max_region_insts, 1, 20000);
+                take("regionBlocks", tune.max_region_blocks, 1, 2000);
+                take("windowUs", tune.window_us, 0, 1000000);
+                take("copiedInstructions", tune.max_copied_insts, 0, 20000);
+                take("batchRegions", tune.batch_regions, 1, 64);
+                take("batchBytes", tune.batch_bytes, 1, 1 << 24);
+                if (body["countExits"].is_boolean()) {
+                    tune.count_exits = body["countExits"].boolean();
+                }
             } catch (const std::exception &error) {
                 res = control::response::error(400, "bad_request", error.what());
                 return true;
@@ -54,7 +79,21 @@ namespace eka2l1::web {
             return true;
         }
 
-        res = control::response::from_json(recompiler_state());
+        control::json state = recompiler_state();
+        if (req.param("exits") == "1") {
+            // What sent compiled code back to the interpreter, by the
+            // interpreter's instruction index (and compiler.h's extra ones),
+            // counted in regions compiled while "countExits" was on.
+            control::json::object exits;
+            const std::uint32_t *counts = arm::wasmjit::exit_counts();
+            for (std::size_t i = 0; i < arm::wasmjit::EXIT_SLOTS; i++) {
+                if (counts[i]) {
+                    exits.emplace(std::to_string(i), static_cast<double>(counts[i]));
+                }
+            }
+            state["exits"] = control::json(std::move(exits));
+        }
+        res = control::response::from_json(state);
         return true;
     }
 }

@@ -41,6 +41,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 #include <emscripten.h>
@@ -111,14 +112,17 @@ EM_JS(void, eka2l1_wasmjit_js_release, (const unsigned int *slots, int count), {
 
 namespace eka2l1::arm::wasmjit {
     std::uint32_t g_threshold = settings().threshold;
+    std::uint32_t g_warm = settings().threshold / 2;
 
     namespace {
         using jit_fn = std::uint32_t (*)(std::uint32_t, std::uint32_t);
 
-        constexpr std::uint32_t MAP_BITS = 13;
+        constexpr std::uint64_t WINDOW_US = 16000;
+        constexpr std::uint32_t MAP_BITS = 14;
         constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
         constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
         constexpr int SLOT_CHUNK = 256;
+        constexpr std::uint32_t RETRY_AFTER = 8;
 
         struct map_entry {
             std::uint32_t key; // address | Thumb bit
@@ -133,7 +137,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t g_exit_counts[EXIT_SLOTS];
 
         // The counters as other threads may read them.
-        std::atomic<std::uint64_t> g_published[12];
+        std::atomic<std::uint64_t> g_published[14];
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
             return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * 0x9E3779B1U)) & (MAP_SIZE - 1);
@@ -165,26 +169,72 @@ namespace eka2l1::arm::wasmjit {
         bool shared = false;
         pthread_t owner{};
 
+        // Every block that has compiled code, by address space and address,
+        // and in front of it a direct-mapped table of the same for the
+        // lookup between two functions, which must be quick.
+        std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> all;
         std::vector<map_entry> map;
         std::vector<std::uint32_t> free_slots;
         std::vector<std::uint32_t> used_slots;
 
-        std::int64_t budget = 0;
+        // Blocks halfway to being hot, whose regions go into the next module.
+        struct warm_block {
+            block_header *header;
+            std::uint32_t key; // address | Thumb bit
+            std::uint32_t asid;
+        };
+        std::vector<warm_block> warm;
+
+        // Compiling is paid for by the frame it happens in: no more than
+        // settings::window_us of it in any stretch of WINDOW_US.
+        std::uint64_t window_start = 0;
+        std::uint64_t window_spent = 0;
         std::uint32_t slices = 0;
         std::uint64_t published_regions = ~0ULL;
         counters n;
 
         void clear_map() {
             map.assign(MAP_SIZE, { MAP_EMPTY, MAP_EMPTY, 0, 0 });
+            all.clear();
         }
 
-        void put(const std::uint32_t key, const std::uint32_t asid, const std::uint32_t fn, const std::uint32_t blk) {
+        static std::uint64_t wide(const std::uint32_t key, const std::uint32_t asid) {
+            return (static_cast<std::uint64_t>(asid) << 32) | key;
+        }
+
+        // A block that has code already keeps it: the older function is the
+        // one the host has had time to optimise.
+        bool put(const std::uint32_t key, const std::uint32_t asid, const std::uint32_t fn, const std::uint32_t blk) {
+            if (!all.emplace(wide(key, asid), std::make_pair(fn, blk)).second) {
+                return false;
+            }
             map[map_slot(key, asid)] = { key, asid, fn, blk };
+            return true;
         }
 
-        const map_entry *find(const std::uint32_t key, const std::uint32_t asid) const {
-            const map_entry &e = map[map_slot(key, asid)];
-            return (e.key == key && e.asid == asid) ? &e : nullptr;
+        void drop(const std::uint64_t wide_key) {
+            const std::uint32_t key = static_cast<std::uint32_t>(wide_key);
+            const std::uint32_t asid = static_cast<std::uint32_t>(wide_key >> 32);
+            all.erase(wide_key);
+            map_entry &e = map[map_slot(key, asid)];
+            if (e.key == key && e.asid == asid) {
+                e = { MAP_EMPTY, MAP_EMPTY, 0, 0 };
+            }
+        }
+
+        // The block's entry in the quick table, filled from the full one
+        // when it was pushed out. Null when the block has no code.
+        const map_entry *find(const std::uint32_t key, const std::uint32_t asid) {
+            map_entry &e = map[map_slot(key, asid)];
+            if (e.key == key && e.asid == asid) {
+                return &e;
+            }
+            const auto it = all.find(wide(key, asid));
+            if (it == all.end()) {
+                return nullptr;
+            }
+            e = { key, asid, it->second.first, it->second.second };
+            return &e;
         }
 
         std::uint32_t take_slot() {
@@ -214,14 +264,15 @@ namespace eka2l1::arm::wasmjit {
                 used_slots.clear();
             }
             clear_map();
+            warm.clear(); // their headers went with the translations
             n.flushes++;
             n.live = 0;
         }
 
         void publish() {
-            const std::uint64_t values[12] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
-                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts };
-            for (int i = 0; i < 12; i++) {
+            const std::uint64_t values[14] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
+                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained };
+            for (int i = 0; i < 14; i++) {
                 g_published[i].store(values[i], std::memory_order_relaxed);
             }
             published_regions = n.regions;
@@ -246,8 +297,8 @@ namespace eka2l1::arm::wasmjit {
 
     counters totals() {
         counters c;
-        std::uint64_t v[12];
-        for (int i = 0; i < 12; i++) {
+        std::uint64_t v[14];
+        for (int i = 0; i < 14; i++) {
             v[i] = g_published[i].load(std::memory_order_relaxed);
         }
         c.regions = v[0];
@@ -262,6 +313,8 @@ namespace eka2l1::arm::wasmjit {
         c.live = v[9];
         c.calls = v[10];
         c.insts = v[11];
+        c.modules = v[12];
+        c.chained = v[13];
         return c;
     }
 
@@ -298,6 +351,7 @@ namespace eka2l1::arm::wasmjit {
         j->where.cflag = address(&cpu->CFlag);
         j->where.vflag = address(&cpu->VFlag);
         j->where.tflag = address(&cpu->TFlag);
+        j->where.cpsr = address(&cpu->Cpsr);
         j->where.num_to_execute = address(&cpu->NumInstrsToExecute);
         j->where.tlb = address(&tlb->entries[0]);
         j->where.page_bits = static_cast<std::uint32_t>(tlb->page_bits);
@@ -340,7 +394,7 @@ namespace eka2l1::arm::wasmjit {
         }
 
         g_threshold = g_settings.threshold ? g_settings.threshold : 1;
-        j->budget = g_settings.slice_bytes;
+        g_warm = g_settings.batch_regions > 1 ? g_threshold / 2 : 0;
         cpu->jit = j;
     }
 
@@ -368,6 +422,16 @@ namespace eka2l1::arm::wasmjit {
         delete j;
     }
 
+    void warm(ARMul_State *cpu, block_header *h) {
+        state *j = cpu->jit;
+        if (j->gen != cpu->trans_gen) {
+            return; // hot() comes to terms with the new translations first
+        }
+        if (j->warm.size() < 64) {
+            j->warm.push_back({ h, cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid });
+        }
+    }
+
     bool hot(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
         state *j = cpu->jit;
         j->sync(cpu);
@@ -383,56 +447,134 @@ namespace eka2l1::arm::wasmjit {
             return run(cpu, h, num_instrs);
         }
 
-        if (j->budget <= 0) {
-            // Enough compiled for this time slice. The block asks again the
-            // next time it is entered.
-            h->fn = g_threshold - 1;
+        const auto started = std::chrono::steady_clock::now();
+        const std::uint64_t now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            started.time_since_epoch()).count());
+        if (now - j->window_start >= WINDOW_US) {
+            j->window_start = now;
+            j->window_spent = 0;
+        }
+        if (j->window_spent >= g_settings.window_us) {
+            // Enough compiled for now: the game must get its frame out. The
+            // block asks again after a few more entries.
+            h->fn = g_threshold > RETRY_AFTER ? g_threshold - RETRY_AFTER : 0;
             j->n.deferred++;
             return false;
         }
 
-        const auto started = std::chrono::steady_clock::now();
+        // One module: the region of this block, then those of the blocks
+        // that are on their way to being hot, each a function of its own.
+        // A region's blocks are entered in the map as soon as it is
+        // translated, so that the next region ends where this one begins.
+        struct member {
+            block_header *header;
+            std::uint32_t key;
+            std::uint32_t asid;
+            std::uint32_t entry_blk;
+            std::uint32_t slot;
+            std::vector<std::uint64_t> added; // what it put into the map
+        };
+        std::vector<member> members;
+        std::vector<module_function> functions;
+        std::size_t bytes = 0;
+        std::uint64_t insts = 0;
 
-        region r;
-        if (!compile_region(cpu, pc, thumb != 0, j->where, g_settings, r)) {
-            h->fn = HEADER_NEVER;
-            j->n.refused++;
+        const auto translate = [&](block_header *header, const std::uint32_t key, const std::uint32_t space) {
+            const std::uint32_t t = key & 1;
+            const auto compiled = [j, t, space](const std::uint32_t at) {
+                return j->all.count(state::wide(at | t, space)) != 0;
+            };
+
+            region r;
+            if (!compile_region(cpu, key & ~1U, t != 0, j->where, g_settings, compiled, r)) {
+                header->fn = HEADER_NEVER;
+                j->n.refused++;
+                return false;
+            }
+            const std::uint32_t slot = j->take_slot();
+            if (!slot) {
+                header->fn = HEADER_NEVER;
+                j->n.failed++;
+                return false;
+            }
+
+            member m{ header, key, space, r.entry_blk, slot, {} };
+            for (const region::entry &e : r.entries) {
+                if (j->put(e.pc | t, space, slot, e.blk)) {
+                    m.added.push_back(state::wide(e.pc | t, space));
+                }
+            }
+            bytes += r.function.body.d.size();
+            insts += r.insts;
+            members.push_back(std::move(m));
+            functions.push_back(std::move(r.function));
+            return true;
+        };
+
+        const bool first = translate(h, pc | thumb, asid);
+
+        // The translator reads guest code as the running process sees it, so
+        // only blocks of this address space can come along.
+        std::vector<state::warm_block> later;
+        for (const state::warm_block &w : j->warm) {
+            if (w.header == h || (w.header->fn & HEADER_COMPILED)) {
+                continue; // this one, or dealt with since
+            }
+            if (j->all.count(state::wide(w.key, w.asid))) {
+                continue; // inside a region by now; its header finds that when it is hot
+            }
+            if (w.asid != asid || members.size() >= g_settings.batch_regions || bytes >= g_settings.batch_bytes) {
+                later.push_back(w);
+                continue;
+            }
+            translate(w.header, w.key, w.asid);
+        }
+        j->warm = std::move(later);
+
+        if (members.empty()) {
             return false;
         }
 
-        const std::vector<std::uint8_t> module = build_module({ r.function }, 1, j->shared);
-        const std::uint32_t slot = j->take_slot();
+        std::vector<std::uint32_t> slots;
+        for (const member &m : members) {
+            slots.push_back(m.slot);
+        }
+        const std::vector<std::uint8_t> module = build_module(functions, 1, j->shared);
         const int helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer));
 
-        if (!slot || !eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), &slot, 1, helper)) {
-            if (slot) {
-                j->free_slots.push_back(slot);
+        if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper)) {
+            // The host would not have it: none of these blocks is tried again.
+            for (const member &m : members) {
+                for (const std::uint64_t key : m.added) {
+                    j->drop(key);
+                }
+                j->free_slots.push_back(m.slot);
+                m.header->fn = HEADER_NEVER;
             }
-            h->fn = HEADER_NEVER;
             j->n.failed++;
             return false;
         }
 
-        j->used_slots.push_back(slot);
-        for (const region::entry &e : r.entries) {
-            j->put(e.pc | thumb, asid, slot, e.blk);
+        for (const member &m : members) {
+            j->used_slots.push_back(m.slot);
+            m.header->fn = HEADER_COMPILED | m.slot;
+            m.header->blk = m.entry_blk;
         }
-        h->fn = HEADER_COMPILED | slot;
-        h->blk = r.entry_blk;
 
         const std::uint64_t us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started).count());
-        j->budget -= static_cast<std::int64_t>(module.size());
-        j->n.regions++;
-        j->n.live++;
-        j->n.region_insts += r.insts;
+        j->window_spent += us;
+        j->n.modules++;
+        j->n.regions += members.size();
+        j->n.live += members.size();
+        j->n.region_insts += insts;
         j->n.module_bytes += module.size();
         j->n.compile_us += us;
         if (us > j->n.compile_us_max) {
             j->n.compile_us_max = us;
         }
 
-        return run(cpu, h, num_instrs);
+        return first ? run(cpu, h, num_instrs) : false;
     }
 
     bool run(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
@@ -450,8 +592,9 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t n = before;
         std::uint32_t fn = h->fn & ~HEADER_COMPILED;
         std::uint32_t blk = h->blk;
+        std::uint32_t chained = 0;
 
-        for (;;) {
+        for (;; chained++) {
             const std::uint32_t after = reinterpret_cast<jit_fn>(static_cast<std::uintptr_t>(fn))(n, blk);
             if (after == n) {
                 // Nothing ran: the slice is nearly over, or the instruction
@@ -464,15 +607,16 @@ namespace eka2l1::arm::wasmjit {
             // there is one, without a detour through the interpreter.
             const std::uint32_t thumb = cpu->TFlag;
             const std::uint32_t key = (cpu->Reg[15] & (thumb ? ~1U : ~3U)) | thumb;
-            const map_entry &e = j->map[map_slot(key, asid)];
-            if (e.key != key || e.asid != asid) {
+            const map_entry *e = j->find(key, asid);
+            if (!e) {
                 break;
             }
-            fn = e.fn;
-            blk = e.blk;
+            fn = e->fn;
+            blk = e->blk;
         }
 
         j->n.calls++;
+        j->n.chained += chained;
         j->n.insts += n - before;
         num_instrs = n;
         return n != before;
