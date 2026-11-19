@@ -110,6 +110,13 @@ namespace eka2l1::webdiag {
         std::atomic<std::uint64_t> calls{ 0 };
         std::atomic<std::uint64_t> call_us{ 0 };
 
+        // What the thread that runs the guest is doing at this moment, for a
+        // sampler on another thread (POST /v1/debug/profile): inside the
+        // interpreter's main loop, and inside one of its calls out. A sample
+        // taken with the first set and the second clear saw guest code run.
+        std::atomic<std::uint32_t> interpreting{ 0 };
+        std::atomic<std::uint32_t> in_call{ 0 };
+
         // The timers (kernel/src/timing.cpp): events that came due, and how
         // long after their time the timer thread woke up for them.
         std::atomic<std::uint64_t> timers_fired{ 0 };
@@ -150,9 +157,15 @@ namespace eka2l1::webdiag {
 
     /// Lives for one call of the interpreter out to the emulator.
     struct speed_call_scope {
-        const std::uint64_t started_us = speed_clock_us();
+        std::uint64_t started_us = 0;
 
-        speed_call_scope() = default;
+        speed_call_scope() {
+            // The flag first: reading the clock takes long enough for a
+            // sampler to see, and it is not the guest's code that runs then.
+            speed.in_call.fetch_add(1, std::memory_order_relaxed);
+            started_us = speed_clock_us();
+        }
+
         speed_call_scope(const speed_call_scope &) = delete;
         speed_call_scope &operator=(const speed_call_scope &) = delete;
 
@@ -161,6 +174,7 @@ namespace eka2l1::webdiag {
 
             speed.call_us.fetch_add(now > started_us ? now - started_us : 0, std::memory_order_relaxed);
             speed.calls.fetch_add(1, std::memory_order_relaxed);
+            speed.in_call.fetch_sub(1, std::memory_order_relaxed);
         }
     };
 }
