@@ -110,6 +110,9 @@ namespace eka2l1::epoc::bt::web {
     /// How long a call for a port without a listener waits for one before it
     /// is refused (stack::handle_connect).
     static constexpr std::int64_t LISTEN_GRACE_US = 1500 * 1000;
+    /// How long a call takes to arrive when the two have to make a link again
+    /// after one of them dropped it (stack::handle_connect).
+    static constexpr std::int64_t LINK_SETUP_US = 300 * 1000;
     static constexpr std::size_t MAX_WAITING_CALLS = 8;
     /// How long a change in whether the guest waits for a connection must last
     /// before the others are told (stack::listening_changed).
@@ -193,6 +196,7 @@ namespace eka2l1::epoc::bt::web {
         bool announced = false; ///< We have its address and name.
         bool linked = false; ///< A connection was made with it, and no side dropped the link since.
         bool listens = false; ///< Its guest waits to accept a game's connection (FRAME_FLAG_LISTENS).
+        bool link_dropped = false; ///< One of the two dropped the link at some time in this run of its guest.
         std::uint32_t epoch = 0;
         device_address address{};
         std::string name;
@@ -315,13 +319,15 @@ namespace eka2l1::epoc::bt::web {
         std::vector<timer> timers_;
         int timer_event_ = -1;
 
-        /// A call for a port that nobody listens on yet.
+        /// A call that has not reached a listener: the link for it is still
+        /// being made (`setting_up`), or nobody listens on its port yet.
         struct waiting_call {
             int peer;
             std::uint32_t conn;
             std::uint16_t protocol;
             std::uint16_t port;
             std::uint64_t timer;
+            bool setting_up = false;
         };
 
         std::vector<waiting_call> waiting_calls_;
@@ -365,6 +371,7 @@ namespace eka2l1::epoc::bt::web {
         void refuse_call(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
             const std::uint8_t reason);
         void admit_call(const std::shared_ptr<listener> &lis, const int src, const std::uint32_t conn);
+        void call_arrived(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port);
         void admit_waiting_calls(const std::uint16_t protocol, const std::uint16_t port);
         void end_waiting_calls(const int peer);
         bool end_waiting_call(const int peer, const std::uint32_t conn);
