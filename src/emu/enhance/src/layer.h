@@ -183,6 +183,7 @@ namespace eka2l1::enhance {
         bool wanted();
         void attach(bool on);
         bool ensure_resources(drivers::graphics_driver *driver);
+        bool make_resources(drivers::graphics_driver *driver);
         void drop_textures(drivers::graphics_command_builder *builder);
         void prepare_textures(drivers::graphics_command_builder &builder, const frame &f, bool linear,
             std::vector<drivers::handle> &handles, std::vector<drivers::handle> &tables);

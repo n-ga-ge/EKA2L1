@@ -741,10 +741,15 @@ void main() {
         }
 
         // Tried once: a shader that does not compile will not on the next
-        // picture. Until it worked, the guest is not stopped from drawing.
-        resources_failed_ = true;
-        broken_ = true;
+        // picture. Only a failure says "broken": while the shaders are being
+        // made (the first picture after the layer was switched on, a good
+        // part of a second) another thread that asks must not be told so.
+        resources_failed_ = !make_resources(driver);
+        broken_ = resources_failed_;
+        return !resources_failed_;
+    }
 
+    bool layer::make_resources(drivers::graphics_driver *driver) {
         if (driver->get_current_api() != drivers::graphic_api::opengl) {
             LOG_ERROR(SERVICE_WINDOW, "The enhancement layer needs the OpenGL graphics backend");
             return false;
@@ -822,13 +827,7 @@ void main() {
         vertex_buffer_ = drivers::create_buffer(driver, nullptr, VERTEX_SIZE * QUAD_VERTICES,
             static_cast<drivers::buffer_upload_hint>(drivers::buffer_upload_dynamic | drivers::buffer_upload_draw));
 
-        if (!input_layout_ || !vertex_buffer_) {
-            return false;
-        }
-
-        resources_failed_ = false;
-        broken_ = false;
-        return true;
+        return input_layout_ && vertex_buffer_;
     }
 
     void layer::drop_textures(drivers::graphics_command_builder *builder) {
