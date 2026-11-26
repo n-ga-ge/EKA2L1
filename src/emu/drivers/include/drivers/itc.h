@@ -258,7 +258,7 @@ namespace eka2l1::drivers {
         }
 
         void reset_list() {
-            delete list_.base_;
+            delete[] list_.base_;
 
             list_.size_ = 0;
             list_.base_ = nullptr;
@@ -282,7 +282,9 @@ namespace eka2l1::drivers {
             }
 
             if (list_.base_ == nullptr) {
+                // Taken over as it is: it must not be deleted below.
                 list_ = another;
+                return true;
             } else {
                 if (another.size_ + list_.size_ > list_.max_cap_) {
                     // No room: as before when the two exceed what a list used to

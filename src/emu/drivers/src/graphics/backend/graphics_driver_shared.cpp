@@ -287,8 +287,8 @@ namespace eka2l1::drivers {
         // BGR/BGRA memory. Unpack the source straight to RGBA8 here to match
         // the RGBA8 texture the create path now allocates. Packed tightly, so
         // the texture row length is just dim.x.
-        // Only the graphics thread uploads, so one buffer serves every upload.
-        static std::vector<std::uint8_t> expanded_rgba;
+        // Kept between uploads, one for each thread that uploads (the graphics thread).
+        static thread_local std::vector<std::uint8_t> expanded_rgba;
 #if EKA2L1_PLATFORM(WEB)
         // 12bpp pixels are stored in 16-bit words.
         const bool expand_12bpp = (bmp->bpp == 12);

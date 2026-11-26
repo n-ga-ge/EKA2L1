@@ -28,6 +28,10 @@
 //   value instead of believing the call.
 // - Only the graphics thread touches the context, and so the record.
 // - A new context forgets everything (forget(), called by the web context).
+//   A context the browser takes away and gives back is not one: it comes back
+//   with nothing in it (no texture, no program), the driver cannot go on with
+//   it, and the page asks for a reload. The record is as stale then as every
+//   handle the driver holds.
 //
 // With EKA2L1_WEB_GL_STATE_CHECK defined, every answer from the record is
 // compared with the browser's, and a difference is logged: a build for

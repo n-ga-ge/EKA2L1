@@ -173,15 +173,22 @@ namespace eka2l1::epoc {
         }
         resting_.clear();
 
+        // What is given up now waits for the next flush, within the same limits: a game
+        // that closes gives up everything at once, and no flush may come after.
+        std::uint64_t resting_pixels = 0;
+
         const std::lock_guard<std::mutex> lock(retired_->mutex);
         for (const auto handle : retired_->handles) {
             const auto known = acquired_.find(handle);
+            const std::uint64_t pixels = (known != acquired_.end()) ? pixel_count(known->second.size) : 0;
 
-            if ((known == acquired_.end()) || (pixel_count(known->second.size) > MAX_SPARE_PIXELS)) {
+            if ((known == acquired_.end()) || (resting_.size() >= MAX_SPARE_TEXTURES)
+                || (resting_pixels + pixels > MAX_SPARE_PIXELS)) {
                 builder.destroy_bitmap(handle);
                 acquired_.erase(handle);
             } else {
                 resting_.push_back(handle);
+                resting_pixels += pixels;
             }
         }
         retired_->handles.clear();

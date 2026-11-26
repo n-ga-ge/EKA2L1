@@ -137,7 +137,8 @@ namespace eka2l1::epoc {
 
         void clean(drivers::graphics_driver *drv);
 
-        // The texture is destroyed by the next flush_retired() after the last reference drops.
+        // The texture is given up at the next flush_retired() after the last reference drops:
+        // destroyed, or kept to be handed out again if acquire_texture() made it.
         std::shared_ptr<drivers::handle> retain_texture(const drivers::handle texture);
         // Append destruction after all draws recorded for this screen update.
         void flush_retired(drivers::graphics_command_builder &builder);

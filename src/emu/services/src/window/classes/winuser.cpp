@@ -34,6 +34,7 @@
 #include <kernel/timing.h>
 
 #include <common/log.h>
+#include <common/platform.h>
 #include <common/time.h>
 #include <common/vecx.h>
 #include <config/config.h>
@@ -1410,6 +1411,11 @@ namespace eka2l1::epoc {
         builder.set_feature(drivers::graphics_feature::clipping, false);
         builder.set_feature(drivers::graphics_feature::stencil_test, false);
         builder.set_feature(drivers::graphics_feature::blend, false);
+#if EKA2L1_PLATFORM(WEB)
+        // A spare texture holds its last picture, and a clear leaves alone what the
+        // colour mask protects; a new texture was empty whatever the mask.
+        builder.set_color_mask(0xF);
+#endif
         builder.clear(eka2l1::vecx<float, 6>({ 0, 0, 0, 0, 1, 0 }), drivers::draw_buffer_bit_color_buffer);
 
         auto merged = std::make_unique<gdi_store_command_segment>();
