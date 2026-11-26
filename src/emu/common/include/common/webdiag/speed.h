@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -23,18 +24,25 @@ namespace eka2l1::webdiag {
     }
 
     /// What one reading of speed_clock_us() costs, in nanoseconds: measured
-    /// once, over enough readings to see past a coarse clock.
+    /// once, in batches long enough to see past a coarse clock, and the
+    /// cheapest batch taken, since the thread can be stopped in any of them
+    /// (one measurement in a single batch said 66 microseconds).
     inline std::uint64_t speed_clock_cost_ns() {
         static const std::uint64_t cost = [] {
-            constexpr int READINGS = 4000;
-            const auto from = std::chrono::steady_clock::now();
+            constexpr int BATCHES = 24;
+            constexpr int READINGS = 400;
+            std::uint64_t least = ~0ULL;
             std::uint64_t sink = 0;
-            for (int i = 0; i < READINGS; i++) {
-                sink += speed_clock_us();
+            for (int batch = 0; batch < BATCHES; batch++) {
+                const auto from = std::chrono::steady_clock::now();
+                for (int i = 0; i < READINGS; i++) {
+                    sink += speed_clock_us();
+                }
+                const auto to = std::chrono::steady_clock::now();
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
+                least = std::min<std::uint64_t>(least, static_cast<std::uint64_t>(ns > 0 ? ns : 0) / READINGS);
             }
-            const auto to = std::chrono::steady_clock::now();
-            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
-            return static_cast<std::uint64_t>(ns > 0 ? ns : 0) / READINGS + (sink == 0 ? 1 : 0);
+            return least + (sink == 0 ? 1 : 0);
         }();
         return cost;
     }
