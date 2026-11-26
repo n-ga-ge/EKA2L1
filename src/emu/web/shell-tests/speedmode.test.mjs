@@ -51,6 +51,8 @@ test('on by itself only for an allowed game, on a graphics card, when the device
   assert.deepEqual(speedModeWanted({ allowed: true, pace: 'device' }), { on: true, why: 'pace' });
   assert.deepEqual(speedModeWanted({ allowed: true, pace: null, codes: ['cpu-bound'] }), { on: true, why: 'pace' });
   assert.deepEqual(speedModeWanted({ allowed: true, pace: 'game', codes: ['device-slow'] }), { on: true, why: 'device-slow' });
+  // A slow device is held back too: the test's word still needs no second look.
+  assert.deepEqual(speedModeWanted({ allowed: true, pace: 'device', codes: ['cpu-bound', 'device-slow'] }), { on: true, why: 'device-slow' });
   assert.deepEqual(speedModeWanted({ allowed: true, pace: 'game' }), { on: false, why: 'fast-enough' });
   assert.deepEqual(speedModeWanted({ allowed: true, pace: null, codes: ['audio-underruns'] }), { on: false, why: 'fast-enough' });
   // Never on software rendering, however slow the device is.

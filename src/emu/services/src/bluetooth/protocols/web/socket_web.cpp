@@ -214,6 +214,7 @@ namespace eka2l1::epoc::bt::web {
             acceptor_->accept_target_ = nullptr;
             if (acceptor_->listener_) {
                 acceptor_->listener_->accepting = false;
+                stack_->listening_changed();
             }
             stack_->complete(acceptor_->accept_info_, epoc::error_cancel);
             acceptor_ = nullptr;
@@ -348,6 +349,7 @@ namespace eka2l1::epoc::bt::web {
         accept_target_ = target;
         target->acceptor_ = this;
         listener_->accepting = true;
+        stack_->listening_changed();
 
         // Completes at once when a connection is waiting; otherwise when one comes.
         serve_accept();
@@ -361,6 +363,7 @@ namespace eka2l1::epoc::bt::web {
         const std::shared_ptr<channel> chan = listener_->queue.front();
         listener_->queue.pop_front();
         listener_->accepting = false;
+        stack_->listening_changed();
 
         endpoint *target = accept_target_;
         accept_target_ = nullptr;
@@ -396,6 +399,7 @@ namespace eka2l1::epoc::bt::web {
 
         if (listener_) {
             listener_->accepting = false;
+            stack_->listening_changed();
         }
 
         stack_->complete(accept_info_, epoc::error_cancel);

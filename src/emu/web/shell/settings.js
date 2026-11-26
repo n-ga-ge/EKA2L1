@@ -11,8 +11,11 @@ const DEFAULTS = {
   display: {
     // 'nearest', 'linear', or the name of an upscale shader.
     filter: 'nearest',
-    // 'auto' matches the size the picture is shown at; a number is that many
-    // times the guest's own resolution.
+    // 'auto' matches the size the picture is shown at, and is what the page
+    // may lower by itself on a slow device (adapt.js; nothing the page chose
+    // by itself is ever stored here); 'full' is the same, never lowered;
+    // 'fit' the largest whole multiple; a number is that many times the
+    // guest's own resolution.
     resolution: 'auto',
     // What fills the space beside the picture on a wide screen: 'none',
     // 'stretch' or 'ambient' (beta).

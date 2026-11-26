@@ -11,11 +11,12 @@
 //   byte 1  version 1       byte 3  flags
 //
 //   1 ANNOUNCE  u32 epoch, u8 addr[6], u8 nameLen, name (UTF-8, at most 64 bytes)
+//               flags: bit2 LISTENS (the sender's guest waits to accept a game's connection)
 //   2 CONNECT   u32 conn, u16 proto (0x0100 L2CAP, 0x0003 RFCOMM), u16 port,
 //               u8 dstAddr[6], u32 window (0)
-//               flags: bit2 CONFIRMS (the caller will confirm an ACCEPT)
+//               flags: bit3 CONFIRMS (the caller will confirm an ACCEPT)
 //   3 ACCEPT    u32 conn, u32 window (0)
-//               flags: bit2 CONFIRMS (the callee waits for the CONFIRM)
+//               flags: bit3 CONFIRMS (the callee waits for the CONFIRM)
 //   4 REFUSE    u32 conn, u8 reason
 //   5 DATA      u32 conn, u16 seq, payload (at most 16 KiB)
 //               flags: bit0 FROM_INITIATOR, bit1 MORE (the packet continues)
@@ -87,7 +88,15 @@ namespace eka2l1::epoc::bt::web {
 
         FRAME_FLAG_FROM_INITIATOR = 1 << 0,
         FRAME_FLAG_MORE = 1 << 1,
-        FRAME_FLAG_CONFIRMS = 1 << 2
+        /// On ANNOUNCE: the sender's guest has an accept pending on a port
+        /// that is not service discovery's. That is a game waiting for a
+        /// connection: one that hosts and has room, or for a moment one that
+        /// waits to be called back by its host. It is what the player is
+        /// shown when a game asks which device to connect to.
+        FRAME_FLAG_LISTENS = 1 << 2,
+        /// On CONNECT: the caller confirms an ACCEPT with FRAME_CONFIRM before
+        /// the connection is the listener's. On ACCEPT: confirm this one.
+        FRAME_FLAG_CONFIRMS = 1 << 3
     };
 
     enum refuse_reason : std::uint8_t {
@@ -134,6 +143,9 @@ namespace eka2l1::epoc::bt::web {
     static constexpr std::int64_t CONFIRM_TIMEOUT_US = 5 * 1000 * 1000;
     static constexpr std::size_t MAX_WAITING_CALLS = 8;
     static constexpr std::size_t MAX_DETACHING_CONNECTIONS = 64;
+    /// How long a change in whether the guest waits for a connection must last
+    /// before the others are told (stack::listening_changed).
+    static constexpr std::int64_t LISTENING_NEWS_US = 300 * 1000;
     static constexpr std::size_t MAX_EVENTS = 32;
     static constexpr std::size_t MAX_TRACE = 4096;
     static constexpr std::size_t TRACE_HEAD = 40;
@@ -214,6 +226,7 @@ namespace eka2l1::epoc::bt::web {
         int id = 0;
         bool announced = false; ///< We have its address and name.
         bool linked = false; ///< A connection was made with it, and no side dropped the link since.
+        bool listens = false; ///< Its guest waits to accept a game's connection (FRAME_FLAG_LISTENS).
         bool link_dropped = false; ///< One of the two dropped the link at some time in this run of its guest.
         std::uint64_t link_timer = 0; ///< Runs while a call of ours is bringing the link up.
         /// The connections of a link drop by the peer whose last frame has not come: which side opened each, and its number.
@@ -230,6 +243,7 @@ namespace eka2l1::epoc::bt::web {
             std::string address;
             std::string name;
             bool linked; ///< A connection was made with it and the link was not dropped since.
+            bool listens; ///< Its guest waits to accept a game's connection.
         };
 
         struct listener_entry {
@@ -352,6 +366,10 @@ namespace eka2l1::epoc::bt::web {
         };
 
         std::vector<waiting_call> waiting_calls_;
+        bool announced_listening_ = false; ///< What the last ANNOUNCE to everybody said of listening().
+        bool listening_last_ = false; ///< listening() as last seen, and since when.
+        std::chrono::steady_clock::time_point listening_since_{};
+        std::uint64_t listening_timer_ = 0; ///< Runs while a change of listening() waits to be announced.
 
         std::deque<diagnostics::event> events_;
         std::vector<diagnostics::call> calls_; ///< A ring of MAX_TRACE entries.
@@ -370,6 +388,8 @@ namespace eka2l1::epoc::bt::web {
         std::string announced_name() const;
         void remember_given_name(const std::u16string &name);
         void send_announce(const int dst);
+        bool listening() const;
+        void listening_news();
         void send_control(const int dst, const std::uint8_t type, const std::uint8_t flags, const std::uint32_t conn,
             const std::uint8_t *body, const std::size_t body_size);
         void send_close(const channel &chan, const close_reason reason);
@@ -400,7 +420,7 @@ namespace eka2l1::epoc::bt::web {
         void end_waiting_calls(const int peer);
         bool end_waiting_call(const int peer, const std::uint32_t conn);
 
-        void handle_announce(const int src, const std::uint8_t *body, const std::size_t size);
+        void handle_announce(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
         void handle_connect(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
         void handle_accept(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
         void handle_confirm(const int src, const std::uint8_t *body, const std::size_t size);
@@ -520,6 +540,11 @@ namespace eka2l1::epoc::bt::web {
 
         /// The holder is finished with the channel. Tells the peer if it was open.
         void release(const std::shared_ptr<channel> &chan, const close_reason reason);
+
+        /// A listener appeared or went, or an accept on one began or ended:
+        /// the others are told whether this guest waits for a connection
+        /// (FRAME_FLAG_LISTENS), a moment later and only when that changed.
+        void listening_changed();
 
         /// The guest's KLMDisconnectACL: drop the link with the device at
         /// `addr`, as a phone drops the radio link under every L2CAP and RFCOMM

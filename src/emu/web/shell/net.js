@@ -17,6 +17,12 @@
 //   _eka2l1_web_net_receive(src, ptr, len)  one frame from a member
 //   Module.eka2l1OnNetSend(dst, bytes)      one frame to a member (0 = all)
 // A build without them is detected (supported()) and keeps working.
+//
+// One thing goes through the control API instead, because a person answers it:
+// a game may ask the phone which device to connect to, and with more than one
+// other player in the room the emulator puts that to the page (the event
+// "net-choice", then GET and POST /v1/net/choice). The Session keeps the
+// question in `choice` and takes the answer with choose() or cancelChoice().
 
 import { siteConfig } from './catalog.js';
 
@@ -501,6 +507,37 @@ export class RelayTransport {
   }
 }
 
+// --- choosing a device ---------------------------------------------------------------
+
+// What a player is shown when a game asks which device to connect to: the
+// emulator's answer to GET /v1/net/choice, { request, devices: [{ peer, name,
+// listening }] }, with the names the members have in the room (`peers`, a Map
+// of id to name). Null when no request waits. A device the room does not
+// know (it left a moment ago, or has not been announced by the relay yet) is
+// left out: it could not be shown under a name.
+//
+//   { request, devices: [{ id, name, listening }] }   lowest id first
+export function readChoice(answer, peers) {
+  if (!answer || typeof answer !== 'object') return null;
+  const request = Number.isInteger(answer.request) && answer.request > 0 ? answer.request : 0;
+  if (!request) return null;
+  const devices = [];
+  for (const device of Array.isArray(answer.devices) ? answer.devices : []) {
+    const id = device && memberId(device.peer);
+    if (!id || !peers.has(id) || devices.some((known) => known.id === id)) continue;
+    devices.push({ id, name: shortText(peers.get(id), NAME_LENGTH) || `Player ${id}`, listening: device.listening === true });
+  }
+  devices.sort((a, b) => a.id - b.id);
+  return { request, devices };
+}
+
+// Whether two such questions would be shown the same way.
+export function sameChoice(a, b) {
+  if (!a || !b) return a === b;
+  return a.request === b.request && a.devices.length === b.devices.length
+    && a.devices.every((device, index) => device.id === b.devices[index].id && device.name === b.devices[index].name && device.listening === b.devices[index].listening);
+}
+
 // --- the session ---------------------------------------------------------------------
 
 // Whether this build of the emulator can be linked to a room.
@@ -525,10 +562,20 @@ function utf8Prefix(text, limit) {
 // 'idle' (not in a room), 'connecting', 'open' or 'retrying'; `onChange` is
 // called whenever anything the page shows has changed.
 export class Session {
-  // `makeTransport()` returns a new Transport; it may be async.
-  constructor(module, makeTransport) {
+  // `makeTransport()` returns a new Transport; it may be async. `request` is
+  // the emulator's control API (EKA2L1.request), for the one thing that goes
+  // through it: the device a game asks the player to choose. Given it, the
+  // Session tells the emulator that this page asks its player; without it
+  // the emulator never waits and answers such a game by itself.
+  constructor(module, makeTransport, request = null) {
     this.module = module;
     this.makeTransport = makeTransport;
+    this.request = request;
+    this.choice = null; // { request, devices } while a game waits for the player to choose a device
+    this.onChoice = null; // called when `choice` changed; without it the Session answers by itself
+    this.choiceTurn = 0; // counts the readings of the choice, to drop stale ones
+    // A build without the request refuses; then nothing ever waits.
+    if (request) Promise.resolve().then(() => request('PATCH', '/v1/net/choice', { ask: true })).catch(() => {});
     this.transport = null;
     this.onChange = null;
     this.scratch = 0; // a buffer in wasm memory that frames pass through
@@ -563,6 +610,9 @@ export class Session {
 
   changed() {
     if (this.onChange) this.onChange();
+    // Who can be chosen follows the room, and a question may have waited
+    // through a moment without one.
+    if (this.request) this.refreshChoice().catch((error) => console.warn(error));
   }
 
   // Makes a room for `game` and enters it. A code that is taken is replaced
@@ -735,6 +785,67 @@ export class Session {
     this.peers.set(id, name);
     if (!known && this.linked) this.module._eka2l1_web_net_peer(id, 1);
     this.changed();
+  }
+
+  // --- the device a game asks for ---
+  //
+  // The game's request waits inside the emulator, so nothing here may lose
+  // the question: it is read again on every "net-choice" event, whenever the
+  // room changes, and by whoever shows it for as long as it is shown.
+
+  // Reads the waiting question from the emulator. Call on the "net-choice"
+  // event. Returns `choice`.
+  async refreshChoice() {
+    if (!this.request) return this.choice;
+    const turn = ++this.choiceTurn;
+    let answer = null;
+    try {
+      const res = await this.request('GET', '/v1/net/choice');
+      if (res.ok) answer = res.json();
+    } catch {
+      answer = null; // a build without the request: nothing ever waits
+    }
+    if (turn !== this.choiceTurn) return this.choice;
+    this.setChoice(readChoice(answer, this.peers));
+    return this.choice;
+  }
+
+  setChoice(next) {
+    if (sameChoice(this.choice, next)) return;
+    this.choice = next;
+    if (this.onChoice) this.onChoice(next);
+    // Nobody to ask: what every game got before there was a chooser.
+    else if (next && next.devices.length) this.choose(next.devices[0].id);
+  }
+
+  // The player's answer: the member `id`. Resolves to whether the game got it.
+  choose(id) {
+    return this.answerChoice({ peer: id });
+  }
+
+  // The player's Cancel: the game is told what a phone tells it then.
+  cancelChoice() {
+    return this.answerChoice({ cancel: true });
+  }
+
+  async answerChoice(answer) {
+    const choice = this.choice;
+    if (!choice || !this.request) return false;
+    const turn = ++this.choiceTurn;
+    let res = null;
+    try {
+      res = await this.request('POST', '/v1/net/choice', { request: choice.request, ...answer });
+    } catch {
+      res = null;
+    }
+    if (res && res.ok) {
+      // The answer carries what waits now: usually nothing.
+      if (turn === this.choiceTurn) this.setChoice(readChoice(res.json(), this.peers));
+      return true;
+    }
+    // The member left, the game gave up, or the game was restarted: show what is true now.
+    await this.refreshChoice();
+    return false;
   }
 
   onLeave(id) {

@@ -383,10 +383,63 @@ namespace eka2l1::epoc::bt::web {
         return link::get().send(dst, frame.data(), frame.size());
     }
 
+    bool stack::listening() const {
+        // An accept that is pending, not a listener alone: a game that has
+        // all its players often keeps its listening sockets, and a joiner
+        // that was called back keeps the ones it was called on. Service
+        // discovery's port is the phone's own (the guest's SDP server), there
+        // whether or not a game waits for anybody.
+        return std::any_of(listeners_.begin(), listeners_.end(), [](const std::shared_ptr<listener> &lis) {
+            return lis->accepting && !((lis->protocol == L2CAP_PROTOCOL_ID) && (lis->port == 1));
+        });
+    }
+
+    void stack::listening_changed() {
+        const bool now = listening();
+        if (now != listening_last_) {
+            listening_last_ = now;
+            listening_since_ = std::chrono::steady_clock::now();
+        }
+
+        // A game that accepts in a loop has no accept pending for a moment
+        // each time a connection comes. Only what lasts is news.
+        if (listening_timer_ || !link_up() || !kern_ || kern_->wipeout_in_progress() || (now == announced_listening_)) {
+            return;
+        }
+
+        listening_timer_ = start_timer(LISTENING_NEWS_US, [this]() { listening_news(); });
+    }
+
+    void stack::listening_news() {
+        listening_timer_ = 0;
+
+        if (!link_up() || (listening() != listening_last_) || (listening_last_ == announced_listening_)) {
+            return;
+        }
+
+        // It changed again while the timer ran: not news before that has lasted too.
+        const std::int64_t lasted = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - listening_since_).count();
+
+        if (lasted < LISTENING_NEWS_US) {
+            listening_timer_ = start_timer(LISTENING_NEWS_US - lasted, [this]() { listening_news(); });
+            return;
+        }
+
+        send_announce(0);
+    }
+
     void stack::send_announce(const int dst) {
         const std::string name = announced_name();
 
-        std::vector<std::uint8_t> frame = new_frame(FRAME_ANNOUNCE, 0, 12 + name.size());
+        // What it says of listening is the latest, to one member as to all;
+        // only what all were told counts as announced.
+        const bool listens = listening();
+        if (dst == 0) {
+            announced_listening_ = listens;
+        }
+
+        std::vector<std::uint8_t> frame = new_frame(FRAME_ANNOUNCE, listens ? FRAME_FLAG_LISTENS : 0, 12 + name.size());
         put32(frame, epoch_);
         frame.insert(frame.end(), address_.addr_, address_.addr_ + ADDRESS_SIZE);
         frame.push_back(static_cast<std::uint8_t>(name.size()));
@@ -603,6 +656,7 @@ namespace eka2l1::epoc::bt::web {
 
         error = epoc::error_none;
         note("listen", protocol, port, 0, error);
+        listening_changed();
 
         // Calls that came before this listener (handle_connect) go to it, a
         // moment from now: whoever listens holds the listener by then.
@@ -648,6 +702,7 @@ namespace eka2l1::epoc::bt::web {
         }
 
         note("unlisten", lis->protocol, lis->port, 0, epoc::error_none);
+        listening_changed();
     }
 
     std::shared_ptr<channel> stack::connect(const device_address &addr, const std::uint16_t protocol,
@@ -951,6 +1006,7 @@ namespace eka2l1::epoc::bt::web {
         for (auto &peer : peers_) {
             peer.announced = false;
             peer.linked = false;
+            peer.listens = false;
             peer.link_dropped = false;
         }
 
@@ -1050,7 +1106,7 @@ namespace eka2l1::epoc::bt::web {
 
         switch (type) {
         case FRAME_ANNOUNCE:
-            handle_announce(src, body, body_size);
+            handle_announce(src, flags, body, body_size);
             break;
 
         case FRAME_CONNECT:
@@ -1086,7 +1142,7 @@ namespace eka2l1::epoc::bt::web {
         }
     }
 
-    void stack::handle_announce(const int src, const std::uint8_t *body, const std::size_t size) {
+    void stack::handle_announce(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size) {
         if ((size < 11) || (body[10] > link::MAX_NAME_SIZE) || (size < 11u + body[10])) {
             totals_.bad_frames++;
             return;
@@ -1111,6 +1167,7 @@ namespace eka2l1::epoc::bt::web {
         const bool first = !peer.announced;
 
         peer.announced = true;
+        peer.listens = (flags & FRAME_FLAG_LISTENS) != 0;
         peer.epoch = epoch;
         std::memcpy(peer.address.addr_, body + 4, ADDRESS_SIZE);
         peer.address.padding_ = 0;
@@ -1678,7 +1735,7 @@ namespace eka2l1::epoc::bt::web {
 
         for (const auto &peer : peers_) {
             out.peers.push_back({ peer.id, peer.announced, peer.announced ? address_to_string(peer.address) : std::string(),
-                peer.name, peer.linked });
+                peer.name, peer.linked, peer.listens });
         }
 
         for (const auto &lis : listeners_) {
