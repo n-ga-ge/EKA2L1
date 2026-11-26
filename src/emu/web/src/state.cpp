@@ -213,7 +213,9 @@ namespace eka2l1::web {
         exits_watch(the_sys);
 
         // Multiplayer: an N-Gage game looks at the phone's Bluetooth switch
-        // before it hosts or joins.
+        // before it hosts or joins. (A phone with S60 3rd Edition keeps the
+        // switch in the central repository: services/src/init.cpp sets it when
+        // that repository is loaded.)
         if (the_sys->get_kernel_system()->is_eka1()) {
             epoc::bt::web::switch_bluetooth_on(the_sys->get_io_system());
         }

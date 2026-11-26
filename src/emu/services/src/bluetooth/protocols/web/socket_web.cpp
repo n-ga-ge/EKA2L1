@@ -7,6 +7,9 @@
 #include <services/bluetooth/protocols/web/socket_web.h>
 
 #include <common/log.h>
+#include <kernel/kernel.h>
+#include <kernel/process.h>
+#include <kernel/thread.h>
 #include <utils/err.h>
 
 #include <algorithm>
@@ -28,6 +31,39 @@ namespace eka2l1::epoc::bt::web {
             SELECT_WRITE = 2,
             SELECT_EXCEPT = 4
         };
+
+        /**
+         * @brief Whether a phone with Bluetooth on already uses this L2CAP port itself.
+         *
+         * On a phone from Symbian OS 9 on, port 1 is its service discovery
+         * server's and port 3 is RFCOMM's from the moment Bluetooth is on. A
+         * program that looks for a free port by binding 1, 3, 5, ... until one
+         * is not in use (the N-Gage 2.0 runtime's Bluetooth library does) counts
+         * on that. Here RFCOMM does not run over L2CAP, and the discovery server
+         * is the phone's own program, started only when the first service is
+         * registered: without this the game got port 1, and the discovery
+         * server, started a moment later for the game's own record, could not
+         * listen and ended (KErrInUse), so the game never hosted.
+         *
+         * Devices before EKA2 are left as they were: their games were all
+         * tried as it is.
+         */
+        bool phone_holds_port(kernel::thread *requester, const std::uint16_t protocol, const std::uint16_t port) {
+            static constexpr std::uint16_t SDP_PORT = 1;
+            static constexpr std::uint16_t RFCOMM_PORT = 3;
+            static constexpr std::uint32_t SDP_SERVER_UID = 0x10009220;
+
+            if ((protocol != L2CAP_PROTOCOL_ID) || !requester || requester->get_kernel_object_owner()->is_eka1()) {
+                return false;
+            }
+
+            if (port == RFCOMM_PORT) {
+                return true;
+            }
+
+            kernel::process *asking = requester->owning_process();
+            return (port == SDP_PORT) && (!asking || (asking->get_uid() != SDP_SERVER_UID));
+        }
 
         constexpr std::uint32_t K_UNDEFINED_PROTOCOL_OPTION_LEVEL = 0xFFFFFFFE;
 
@@ -195,6 +231,12 @@ namespace eka2l1::epoc::bt::web {
                 info.complete(epoc::error_eof);
                 return false;
             }
+        }
+
+        if (phone_holds_port(info.requester, protocol_id_, wanted)) {
+            stack_->note("bind", protocol_id_, wanted, 0, epoc::error_in_use);
+            info.complete(epoc::error_in_use);
+            return false;
         }
 
         give_back_port();
