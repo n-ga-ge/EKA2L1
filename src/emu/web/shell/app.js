@@ -454,7 +454,7 @@ function wireSetup() {
     const link = shareLink();
     if (link) {
       const next = new URL(link);
-      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room', 'standins']) {
+      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room', 'standins', 'jit']) {
         if (params.has(key)) next.searchParams.set(key, params.get(key));
       }
       history.replaceState(null, '', next);
