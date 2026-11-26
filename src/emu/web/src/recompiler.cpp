@@ -79,7 +79,17 @@ namespace eka2l1::web {
                 } else if (body["link"].is_number()) {
                     tune.link = body["link"].number() != 0;
                 }
-                take("registers", tune.registers, 0, 2);
+                take("registers", tune.registers, 0, 3);
+                if (body["exclusive"].is_boolean()) {
+                    tune.exclusive = body["exclusive"].boolean();
+                } else if (body["exclusive"].is_number()) {
+                    tune.exclusive = body["exclusive"].number() != 0;
+                }
+                if (body["splitTransfers"].is_boolean()) {
+                    tune.split_transfers = body["splitTransfers"].boolean();
+                } else if (body["splitTransfers"].is_number()) {
+                    tune.split_transfers = body["splitTransfers"].number() != 0;
+                }
                 if (body["systemCalls"].is_boolean()) {
                     tune.system_calls = body["systemCalls"].boolean();
                 } else if (body["systemCalls"].is_number()) {

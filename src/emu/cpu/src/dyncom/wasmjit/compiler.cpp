@@ -91,6 +91,12 @@ namespace eka2l1::arm::wasmjit {
         enum : int {
             IDX_BLX_IMM = 35,
             IDX_PLD = 37,
+            IDX_STREX = 53,
+            IDX_STREXB = 54,
+            IDX_LDREX = 105,
+            IDX_LDREXB = 109,
+            IDX_LDREXH = 188,
+            IDX_STREXH = 189,
             IDX_SXTB = 42,
             IDX_UXTB = 43,
             IDX_SXTH = 44,
@@ -388,6 +394,8 @@ namespace eka2l1::arm::wasmjit {
         constexpr u32 FUNC_STANDIN = 1;
         constexpr u32 FUNC_HELPER_WRITE = 2; // and of one that is written
         constexpr u32 FUNC_SYSTEM_CALL = 3; // a system call: (cpu, number, executed) -> room left
+        constexpr u32 FUNC_EXCLUSIVE_READ = 4; // LDREX: (cpu | size, address) -> value
+        constexpr u32 FUNC_EXCLUSIVE_WRITE = 5; // STREX: (cpu | size, address, value) -> status
 
         enum : std::uint8_t {
             F_N = 1,
@@ -480,6 +488,7 @@ namespace eka2l1::arm::wasmjit {
 
             code_writer c;
             int link_label_ = 0;
+            u32 mode_ = 2; // where the registers are (settings::registers), for this region
             int exit_label_ = 0;
             int head_label_ = 0;
             int cur_block_ = 0;
@@ -551,6 +560,7 @@ namespace eka2l1::arm::wasmjit {
             int standin_at(u32 pc);
             void gen_standin(const block &b, int standin);
             result gen_system_call(const dinst &d, int k);
+            result gen_exclusive(const dinst &d);
             void gen_block(int index);
         };
 
@@ -965,7 +975,7 @@ namespace eka2l1::arm::wasmjit {
                 c.i32c(pc_value(d, word_aligned));
                 return;
             }
-            if (limits_.registers == 2) {
+            if (mode_ == 2) {
                 // The block's first read of a register it has not written:
                 // from the state. Inside a conditional instruction that is
                 // not "the block has it" for what follows.
@@ -991,7 +1001,7 @@ namespace eka2l1::arm::wasmjit {
         // the function is left.
         void compiler::set_reg(const int r) {
             c.set(L_R0 + r);
-            if (limits_.registers != 1) {
+            if (mode_ != 1) {
                 push_state(c);
                 c.get(L_R0 + r);
                 c.i32_store(4 * r);
@@ -2267,20 +2277,11 @@ namespace eka2l1::arm::wasmjit {
             }
             c.set(L_A);
 
-            // All words in one page take one TLB lookup. A transfer over a
-            // page boundary is rare enough for the interpreter.
-            c.get(L_A);
-            c.i32c(page - 1);
-            c.o(op::I32_AND);
-            c.i32c(page - 4 * count);
-            c.o(op::I32_GT_U);
-            c.if_();
-            exit_at(k, d.pc, EXIT_PAGE_CROSS);
-            c.end();
-
-            push_host_ptr(!load, k, d);
-            c.set(L_P);
-
+            // The code after the page lookup, for words in one page (`split`
+            // false: L_P is the host address of the first) or in two
+            // (`split`: L_T2 and L_T1 are what to add to a guest address in
+            // the first page and in the second, and L_T0 is where the second
+            // begins).
             const auto write_base = [&]() {
                 if (writeback) {
                     get_reg(rn, d);
@@ -2289,51 +2290,143 @@ namespace eka2l1::arm::wasmjit {
                     set_reg(rn);
                 }
             };
-
-            u32 slot = 0;
-            if (!load) {
-                // The base is stored with the value it had before the write
-                // back, so the stores come first.
-                for (int i = 0; i < 16; i++) {
-                    if (list & (1U << i)) {
-                        c.get(L_P);
-                        if (i == 15) {
-                            c.i32c(d.pc + 8);
-                        } else {
-                            get_reg(i, d);
+            const auto push_word = [&](const bool split, const u32 slot) {
+                if (!split) {
+                    c.get(L_P);
+                    return;
+                }
+                // The word's guest address, and the page's offset for it.
+                c.get(L_A);
+                if (slot) {
+                    c.i32c(4 * slot);
+                    c.o(op::I32_ADD);
+                }
+                c.get(L_T1);
+                c.get(L_T2);
+                c.get(L_A);
+                if (slot) {
+                    c.i32c(4 * slot);
+                    c.o(op::I32_ADD);
+                }
+                c.get(L_T0);
+                c.o(op::I32_GE_U);
+                c.select();
+                c.o(op::I32_ADD);
+            };
+            const auto words = [&](const bool split) {
+                u32 slot = 0;
+                if (!load) {
+                    // The base is stored with the value it had before the
+                    // write back, so the stores come first.
+                    for (int i = 0; i < 16; i++) {
+                        if (list & (1U << i)) {
+                            push_word(split, slot);
+                            if (i == 15) {
+                                c.i32c(d.pc + 8);
+                            } else {
+                                get_reg(i, d);
+                            }
+                            c.i32_store(split ? 0 : 4 * slot, 0);
+                            slot++;
                         }
-                        c.i32_store(4 * slot, 0);
+                    }
+                    write_base();
+                    return R_OK;
+                }
+
+                // A loaded base replaces the written back one.
+                write_base();
+                for (int i = 0; i < 15; i++) {
+                    if (list & (1U << i)) {
+                        push_word(split, slot);
+                        c.i32_load(split ? 0 : 4 * slot, 0);
+                        set_reg(i);
                         slot++;
                     }
                 }
-                write_base();
+                if (list & 0x8000) {
+                    push_word(split, slot);
+                    c.i32_load(split ? 0 : 4 * slot, 0);
+                    c.set(L_XPC);
+                    c.get(L_XPC);
+                    c.set(L_T0);
+                    goto_return(L_T0, true, d, k + 1);
+                    store_tflag_bit0(L_T0);
+                    c.get(L_T0);
+                    c.i32c(~1U);
+                    c.o(op::I32_AND);
+                    c.set(L_XPC);
+                    exit_dyn(k + 1);
+                    return R_END;
+                }
                 return R_OK;
+            };
+
+            // All words in one page take one page lookup. Over a page
+            // boundary each page is looked up first, before anything is
+            // done, so that a page the memory system refuses leaves the
+            // instruction to the interpreter with nothing done.
+            if (!limits_.split_transfers) {
+                c.get(L_A);
+                c.i32c(page - 1);
+                c.o(op::I32_AND);
+                c.i32c(page - 4 * count);
+                c.o(op::I32_GT_U);
+                c.if_();
+                exit_at(k, d.pc, EXIT_PAGE_CROSS);
+                c.end();
+                push_host_ptr(!load, k, d);
+                c.set(L_P);
+                return words(false);
             }
 
-            // A loaded base replaces the written back one.
-            write_base();
-            for (int i = 0; i < 15; i++) {
-                if (list & (1U << i)) {
-                    c.get(L_P);
-                    c.i32_load(4 * slot, 0);
-                    set_reg(i);
-                    slot++;
+            if (list & 0x8000) {
+                mat(); // both ways out leave the flags where the exit wants them
+            }
+            // The two pages' way first, which the common way does not wait
+            // for: it is generated as if conditional (the registers it
+            // writes are not taken for the block's), then jumps past the
+            // common way, which the code after it is generated for.
+            const int after = c.block();
+            c.get(L_A);
+            c.i32c(page - 1);
+            c.o(op::I32_AND);
+            c.i32c(page - 4 * count);
+            c.o(op::I32_GT_U);
+            c.if_();
+            in_cond_++;
+            {
+                count_exit(EXIT_PAGE_CROSS);
+                push_host_ptr(!load, k, d);
+                c.get(L_A);
+                c.o(op::I32_SUB);
+                c.set(L_T2);
+                c.get(L_A);
+                c.set(L_T1); // the first page's address, kept
+                c.get(L_A);
+                c.i32c(~(page - 1));
+                c.o(op::I32_AND);
+                c.i32c(page);
+                c.o(op::I32_ADD);
+                c.tee(L_T0);
+                c.set(L_A);
+                push_host_ptr(!load, k, d);
+                c.get(L_T0);
+                c.o(op::I32_SUB);
+                c.get(L_T1);
+                c.set(L_A);
+                c.set(L_T1);
+                if (words(true) != R_END) {
+                    c.br_label(after);
                 }
             }
-            if (list & 0x8000) {
-                c.get(L_P);
-                c.i32_load(4 * slot, 0);
-                c.set(L_T0);
-                goto_return(L_T0, true, d, k + 1);
-                store_tflag_bit0(L_T0);
-                c.get(L_T0);
-                c.i32c(~1U);
-                c.o(op::I32_AND);
-                c.set(L_XPC);
-                exit_dyn(k + 1);
-                return R_END;
-            }
-            return R_OK;
+            in_cond_--;
+            c.end();
+            push_host_ptr(!load, k, d);
+            c.set(L_P);
+            const result r = words(false);
+            c.end();
+            return r;
         }
 
         result compiler::gen_branch(const dinst &d, const int k) {
@@ -2578,6 +2671,12 @@ namespace eka2l1::arm::wasmjit {
             switch (idx) {
             case IDX_MRS:
             case IDX_PLD:
+            case IDX_LDREX:
+            case IDX_LDREXB:
+            case IDX_LDREXH:
+            case IDX_STREX:
+            case IDX_STREXB:
+            case IDX_STREXH:
             case IDX_LDR:
             case IDX_LDRCOND:
             case IDX_STR:
@@ -2641,6 +2740,13 @@ namespace eka2l1::arm::wasmjit {
             case IDX_LDM:
             case IDX_STM:
                 return gen_multiple(d, k);
+            case IDX_LDREX:
+            case IDX_LDREXB:
+            case IDX_LDREXH:
+            case IDX_STREX:
+            case IDX_STREXB:
+            case IDX_STREXH:
+                return gen_exclusive(d);
             case IDX_BBL:
             case IDX_BX:
             case IDX_BXJ:
@@ -2788,7 +2894,7 @@ namespace eka2l1::arm::wasmjit {
         // LR itself, which is the caller of the library stub the call is in,
         // and that caller is often in this region.
         result compiler::gen_system_call(const dinst &d, const int k) {
-            if ((d.w >> 28) < 14 || !limits_.system_calls || limits_.registers != 2) {
+            if ((d.w >> 28) < 14 || !limits_.system_calls || mode_ == 1) {
                 return R_UNSUP;
             }
             const u32 number = d.w & 0xFFFFFF;
@@ -2853,6 +2959,17 @@ namespace eka2l1::arm::wasmjit {
             fs_ = flag_state();
             blk_loaded_ = 0;
             blk_def_ = 0;
+            if (mode_ == 0) {
+                // The registers live in locals: all of them come back from
+                // the state, which the call may have changed (so the
+                // function loads them all at entry too).
+                regs_read_ = 0x7FFFU;
+                for (int r = 0; r < 15; r++) {
+                    push_state(c);
+                    c.i32_load(4 * r);
+                    c.set(L_R0 + r);
+                }
+            }
 
             // On where the call left the program counter and the Thumb flag.
             push_state(c);
@@ -2867,6 +2984,57 @@ namespace eka2l1::arm::wasmjit {
             c.set(L_XPC);
             c.br_label(exit_label_);
             return R_END;
+        }
+
+        // LDREX and STREX of a byte, a halfword or a word: the call the
+        // interpreter makes to the exclusive monitor, made from compiled code
+        // (runtime.cpp: exclusive_read, exclusive_write). The flags and the
+        // instruction's address go to the state first, as they are there for
+        // the interpreter's call.
+        result compiler::gen_exclusive(const dinst &d) {
+            const u32 w = d.w;
+            const int rn = (w >> 16) & 15;
+            const int rd = (w >> 12) & 15;
+            const int rm = w & 15;
+            const bool store = d.idx == IDX_STREX || d.idx == IDX_STREXB || d.idx == IDX_STREXH;
+            const u32 size_code = (d.idx == IDX_LDREXB || d.idx == IDX_STREXB) ? 0 : (d.idx == IDX_LDREXH || d.idx == IDX_STREXH) ? 1 : 2;
+            if (!limits_.exclusive || thumb_ || rn == 15 || rd == 15 || (store && rm == 15)) {
+                return R_UNSUP;
+            }
+
+            const flag_state saved = fs_;
+            mat();
+            fs_ = saved;
+            fl_used_ |= F_N | F_Z | F_C | F_V;
+            push_state(c);
+            c.get(L_FN);
+            c.i32c(31);
+            c.o(op::I32_SHR_U);
+            c.i32_store(at_.nflag - at_.reg);
+            push_state(c);
+            c.get(L_FZ);
+            c.o(op::I32_EQZ);
+            c.i32_store(at_.zflag - at_.reg);
+            push_state(c);
+            c.get(L_FC);
+            c.i32_store(at_.cflag - at_.reg);
+            push_state(c);
+            c.get(L_FV);
+            c.i32_store(at_.vflag - at_.reg);
+            push_state(c);
+            c.i32c(d.pc);
+            c.i32_store(4 * 15);
+
+            c.i32c(at_.cpu | size_code);
+            get_reg(rn, d);
+            if (store) {
+                get_reg(rm, d);
+                c.call(FUNC_EXCLUSIVE_WRITE);
+            } else {
+                c.call(FUNC_EXCLUSIVE_READ);
+            }
+            set_reg(rd);
+            return R_OK;
         }
 
         // The stand-in the interpreter would put in front of a block that
@@ -2914,7 +3082,7 @@ namespace eka2l1::arm::wasmjit {
 
             // A stand-in reads and writes the state: every register goes
             // there first (and is therefore loaded at entry, see build()).
-            has_standin_ = limits_.registers == 1;
+            has_standin_ = mode_ == 1;
             // The routine's code is what the function relies on too: a
             // change to it must throw the function away (forget_code).
             for (const standin::stretch &part : standin::routine_at(found).code) {
@@ -2924,7 +3092,7 @@ namespace eka2l1::arm::wasmjit {
                 const u32 from = (b.pc & ~1U) + static_cast<u32>(part.offset);
                 standin_spans_.emplace_back(from, from + part.length);
             }
-            for (int r = 0; limits_.registers == 1 && r < 15; r++) {
+            for (int r = 0; mode_ == 1 && r < 15; r++) {
                 push_state(c);
                 c.get(L_R0 + r);
                 c.i32_store(4 * r);
@@ -3053,6 +3221,28 @@ namespace eka2l1::arm::wasmjit {
 
             const int count = static_cast<int>(blocks_.size());
 
+            // settings::registers 3: registers in locals for the whole
+            // function (0) where the region has a loop, so that going round
+            // it loads nothing; in the state, per block (2), where it does
+            // not, so that a function entered for a few blocks loads only
+            // what those read.
+            mode_ = limits_.registers;
+            if (mode_ == 3) {
+                mode_ = 2;
+                for (int i = 0; i < count && mode_ == 2; i++) {
+                    const block &b = blocks_[i];
+                    if (!b.count) {
+                        continue;
+                    }
+                    const dinst &last = insts_[b.first + b.count - 1];
+                    const flow f = classify(last, b.count > 1 ? &insts_[b.first + b.count - 2] : nullptr);
+                    const auto to = f.has_target ? block_of_key_.find(f.target) : block_of_key_.end();
+                    if (to != block_of_key_.end() && to->second <= i) {
+                        mode_ = 0;
+                    }
+                }
+            }
+
             // The blocks' code, with the dispatcher in front.
             link_label_ = c.block();
             exit_label_ = c.block();
@@ -3109,7 +3299,7 @@ namespace eka2l1::arm::wasmjit {
 
             // A register that is written on some path only must hold its
             // old value on the others, since the exit stores it either way.
-            const u32 regs_loaded = limits_.registers == 2 ? 0 : has_standin_ ? 0x7FFFU : limits_.registers == 1 ? (regs_read_ | regs_written_) : regs_read_;
+            const u32 regs_loaded = mode_ == 2 ? 0 : has_standin_ ? 0x7FFFU : mode_ == 1 ? (regs_read_ | regs_written_) : regs_read_;
             for (int r = 0; r < 15; r++) {
                 if (regs_loaded & (1U << r)) {
                     push_state(pre);
@@ -3146,7 +3336,7 @@ namespace eka2l1::arm::wasmjit {
             // And after it.
             code_writer post;
             for (int r = 0; r < 15; r++) {
-                if (limits_.registers == 1 && (regs_written_ & (1U << r))) {
+                if (mode_ == 1 && (regs_written_ & (1U << r))) {
                     push_state(post);
                     post.get(L_R0 + r);
                     post.i32_store(4 * r);
@@ -3333,6 +3523,8 @@ namespace eka2l1::arm::wasmjit {
             { 0xE1D000B0, IDX_LDRH }, { 0xE1C000B0, IDX_STRH }, { 0xE1D000D0, IDX_LDRSB }, { 0xE1D000F0, IDX_LDRSH },
             { 0xE8BD0001, IDX_LDM }, { 0xE92D0001, IDX_STM }, { 0xEA000000, IDX_BBL }, { 0xE12FFF1E, IDX_BX },
             { 0xE12FFF3E, IDX_BLX_REG }, { 0xFA000000, IDX_BLX_IMM }, { 0xEF000000, IDX_SWI }, { 0xE16F0F10, IDX_CLZ },
+            { 0xE1910F9F, IDX_LDREX }, { 0xE1D10F9F, IDX_LDREXB }, { 0xE1F10F9F, IDX_LDREXH },
+            { 0xE1810F92, IDX_STREX }, { 0xE1C10F92, IDX_STREXB }, { 0xE1E10F92, IDX_STREXH },
             { 0xE6AF0070, IDX_SXTB }, { 0xE6EF0070, IDX_UXTB }, { 0xE6BF0070, IDX_SXTH }, { 0xE6FF0070, IDX_UXTH },
             { 0xE10F0000, IDX_MRS }, { 0xE129F000, IDX_MSR }, { 0xF5D0F000, IDX_PLD }
         };

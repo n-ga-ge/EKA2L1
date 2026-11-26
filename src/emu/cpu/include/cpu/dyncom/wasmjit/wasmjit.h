@@ -97,6 +97,7 @@ namespace eka2l1::arm::wasmjit {
         //   2  in the state: a block loads a register the first time it
         //      reads it and writes every new value through, and nothing is
         //      carried in locals from one block to the next
+        //   3  per region: 0 for a region with a loop in it, 2 otherwise
         std::uint32_t registers = 2;
         // The processor state is addressed by a constant, not through a
         // local that holds its address.
@@ -105,6 +106,11 @@ namespace eka2l1::arm::wasmjit {
         // the interpreter makes, and compiled code goes on where the call
         // left the program counter (with settings::registers 2 only).
         bool system_calls = true;
+        // A block transfer over a page boundary is compiled (both pages
+        // looked up first), not left to the interpreter.
+        bool split_transfers = true;
+        // LDREX and STREX are compiled, as calls of the exclusive monitor.
+        bool exclusive = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 

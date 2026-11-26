@@ -93,7 +93,7 @@ EM_JS(int, eka2l1_wasmjit_js_valid, (const unsigned char *bytes, int size), {
 });
 
 // Compiles the module and puts its functions "f0".. into the given slots.
-EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin, int helper_write, int system_call), {
+EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin, int helper_write, int system_call, int exclusive_read, int exclusive_write), {
     try {
         bytes >>>= 0;
         slots >>>= 0;
@@ -101,7 +101,7 @@ EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const 
         var copy = new Uint8Array(size);
         copy.set(new Uint8Array(wasmMemory.buffer, bytes, size));
         var module = new WebAssembly.Module(copy);
-        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "t": wasmTable, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin), "h2": wasmTable.get(helper_write), "h3": wasmTable.get(system_call) } });
+        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "t": wasmTable, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin), "h2": wasmTable.get(helper_write), "h3": wasmTable.get(system_call), "h4": wasmTable.get(exclusive_read), "h5": wasmTable.get(exclusive_write) } });
         var list = new Uint32Array(wasmMemory.buffer, slots, count);
         for (var i = 0; i < count; i++) {
             wasmTable.set(list[i], instance.exports["f" + i]);
@@ -787,6 +787,41 @@ namespace eka2l1::arm::wasmjit {
         }
     }
 
+    namespace {
+        // LDREX and STREX from compiled code (compiler.cpp, gen_exclusive):
+        // the interpreter's calls of the exclusive monitor. The access's
+        // size is in the low bits of the state's address (0: a byte, 1: a
+        // halfword, 2: a word).
+        std::uint32_t exclusive_read(const std::uint32_t tagged, const std::uint32_t address) {
+            ARMul_State *cpu = state_of(tagged);
+            switch (tagged & 3) {
+            case 0:
+                return cpu->exmonitor()->exclusive_read8(cpu->parent(), address);
+            case 1:
+                return cpu->exmonitor()->exclusive_read16(cpu->parent(), address);
+            default:
+                return cpu->exmonitor()->exclusive_read32(cpu->parent(), address);
+            }
+        }
+
+        std::uint32_t exclusive_write(const std::uint32_t tagged, const std::uint32_t address, const std::uint32_t value) {
+            ARMul_State *cpu = state_of(tagged);
+            bool done = false;
+            switch (tagged & 3) {
+            case 0:
+                done = cpu->exmonitor()->exclusive_write8(cpu->parent(), address, static_cast<std::uint8_t>(value));
+                break;
+            case 1:
+                done = cpu->exmonitor()->exclusive_write16(cpu->parent(), address, static_cast<std::uint16_t>(value));
+                break;
+            default:
+                done = cpu->exmonitor()->exclusive_write32(cpu->parent(), address, value);
+                break;
+            }
+            return done ? 0 : 1;
+        }
+    }
+
     void page_added(ARMul_State *cpu, const std::uint32_t address) {
         learn_page(cpu, address);
     }
@@ -958,6 +993,8 @@ namespace eka2l1::arm::wasmjit {
         const int standin_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&run_standin));
         const int helper_write = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer_write));
         const int system_call_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&system_call));
+        const int exclusive_read_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&exclusive_read));
+        const int exclusive_write_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&exclusive_write));
         std::uint64_t module_bytes = 0;
 
         // Hands the functions `from` to `to` to the host as one module.
@@ -969,7 +1006,7 @@ namespace eka2l1::arm::wasmjit {
             const std::vector<module_function> part(functions.begin() + from, functions.begin() + to);
             const std::vector<std::uint8_t> module = build_module(part, j->shared, j->where.map != 0);
             if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
-                    standin_helper, helper_write, system_call_helper)) {
+                    standin_helper, helper_write, system_call_helper, exclusive_read_helper, exclusive_write_helper)) {
                 return false;
             }
             module_bytes += module.size();
