@@ -103,7 +103,8 @@ namespace eka2l1::epoc {
          * than through the screen's framebuffer. The picture is then the
          * screen texture itself.
          *
-         * \returns True when it drew the screen texture.
+         * \returns True when the screen texture is its picture now, which is
+         *          then not read back into the guest's screen buffer.
          */
         virtual bool compose_redrawn(screen *scr, drivers::graphics_driver *driver) {
             return false;
