@@ -188,11 +188,29 @@ shows what the emulator makes of them:
 | `link` | `up`, `self` (our id in the room, 0 while down), `name` (the device name the page gave), `thread` (whether the link's thread was started: it is not until the link first comes up), `dropped` (frames thrown away because the emulator fell more than 8 MB behind; every connection is reset when that happens). |
 | `attached` | Whether a guest is running and has a Bluetooth stack. Without one the lists below are empty and `address` is null. |
 | `address` | The device's Bluetooth address, `aa:bb:cc:dd:ee:ff`. A new one for every start of the emulator. |
-| `peers[]` | `id`, and `address` and `name` once that member's emulator has announced itself (null before); `linked`: a connection was made with it and neither guest has dropped the link since (`KLMDisconnectACL`). |
+| `peers[]` | `id`, and `address` and `name` once that member's emulator has announced itself (null before); `linked`: a connection was made with it and neither guest has dropped the link since (`KLMDisconnectACL`); `listening`: its guest has an accept pending on a port that is not service discovery's, as it last announced (a game that waits for a connection). |
 | `listeners[]` | `protocol` (`l2cap` or `rfcomm`), `port`, `queued` (connections not yet accepted by the guest), `accepting` (the guest has an accept pending). L2CAP port 1 is the guest's own service discovery server. |
 | `connections[]` | `peer`, `id` and `initiator` (which together name a connection), `protocol`, `port`, `state` (`connecting`, `queued`, `open`, `closed`), `txBytes`, `rxBytes`, `rxQueued` (received and not yet read by the guest). |
 | `totals` | `framesIn`, `framesOut` (since the page loaded), and for the running guest `badFrames`, `seqErrors`, `connectsIn`, `connectsOut`, `refused`, `inquiries`, `selections`, `sdpQueries`. |
-| `events[]` | The last 32 operations: `ms` (since the guest started), `op` (`bind`, `listen`, `unlisten`, `accept`, `incoming`, `connect`, `send`, `shutdown`, `close`, `inquiry`, `select`, `sdp-connect`, `sdp-query`, `set-name`, `acl-disconnect` (the guest dropped the link to a device; `peer` 0 for an address nobody has), `acl-down` (the other guest dropped it), `call-waits` (a call for a port nobody listens on yet: it waits up to 1.5 s for a listener), `link-setup` (a call from a device with which a link was dropped: it arrives 0.3 s later, or never if its caller gives up in that time), `link-up`, `link-down`, `peer-join`, `peer-announce`, `peer-leave`, `overflow`), `protocol`, `port`, `peer` and `result`, a Symbian error code (0 is success, -36 a lost connection or a dropped link, -34 nobody to connect to, -25 the other side closed, -1 no link to drop). |
+| `events[]` | The last 32 operations: `ms` (since the guest started), `op` (`bind`, `listen`, `unlisten`, `accept`, `incoming`, `connect`, `send`, `shutdown`, `close`, `inquiry`, `select` (the answer to the guest's "choose a device": `peer` is the device, or 0 with -1 when nobody was there, with -3 when the player cancelled and with -13 when the guest that asked had ended), `select-asks` (that question was put to the player on the page), `sdp-connect`, `sdp-query`, `set-name`, `acl-disconnect` (the guest dropped the link to a device; `peer` 0 for an address nobody has), `acl-down` (the other guest dropped it), `call-waits` (a call for a port nobody listens on yet: it waits up to 1.5 s for a listener), `link-setup` (a call from a device with which a link was dropped: it arrives 0.3 s later, or never if its caller gives up in that time), `link-up`, `link-down`, `peer-join`, `peer-announce`, `peer-leave`, `overflow`), `protocol`, `port`, `peer` and `result`, a Symbian error code (0 is success, -36 a lost connection or a dropped link, -34 nobody to connect to, -25 the other side closed, -1 no link to drop). |
+
+`/v1/net/choice` (web frontend only) is the device a guest asks the player to
+choose. A game may ask the phone which Bluetooth device to connect to (the
+device selection notifier, `0x100069D1`). With one other member in the room
+that member is the answer. With more, and a page that has said that it asks
+its player, the guest's request waits, the page gets the event `net-choice`
+(also when the request stops waiting), reads the question and answers it:
+
+| Request | Meaning |
+|---|---|
+| `GET` | `{ "asks", "request", "devices": [{ "peer", "address", "name", "listening" }] }`: whether the page said that it asks, the number of the waiting request (0: none waits) and the members that can be chosen now, lowest id first. `name` is the device's Bluetooth name as its game set it, `listening` as in `peers[]` above. |
+| `PATCH { "ask": bool }` | The page has a chooser (or no longer). Until a page says so no request ever waits: the answer is the member with the lowest id. Answers like `GET`. |
+| `POST { "request": n, "peer": id }` | The player chose that member: the guest's request completes with its address and name. Answers like `GET`; 409 `stale` when request `n` no longer waits, 404 `no_peer` when that member is not there (the request waits on). |
+| `POST { "request": n, "cancel": true }` | The player cancelled: the guest gets `KErrCancel` (-3), as from the phone's own list. |
+
+One request waits at a time; a second gets `KErrInUse` (-14). A guest that
+cancels its request takes the question back, and so does the end of the
+guest; a request whose thread has ended is found out at the next `GET`.
 
 `GET /v1/net/trace` is the guest's last 4096 socket calls on its Bluetooth
 sockets, with the events above among them, oldest first, as text. The

@@ -14,6 +14,12 @@
 #include <services/bluetooth/protocols/btmidman_inet.h>
 #include <services/notifier/plugin.h>
 
+#include <common/platform.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <services/bluetooth/protocols/web/stack.h>
+#endif
+
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -35,6 +41,15 @@ namespace eka2l1::epoc::notifier {
 
         std::shared_ptr<request_state> request_state_;
         static void finish_request(const std::shared_ptr<request_state> &state, std::uint64_t generation);
+
+#if EKA2L1_PLATFORM(WEB)
+        /// Whether the request that waits for the player still has its asker.
+        static bool choice_wanted(const std::shared_ptr<request_state> &state, std::uint64_t generation);
+
+        /// The player chose a member of the room on the page, or cancelled (null).
+        static void finish_choice(const std::shared_ptr<request_state> &state, std::uint64_t generation,
+            const epoc::bt::web::peer_info *chosen);
+#endif
 
     public:
         explicit bluetooth_device_selection_plugin(kernel_system *kern)
