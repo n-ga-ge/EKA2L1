@@ -22,6 +22,7 @@
 #include <cpu/dyncom/arm_dyncom_trans.h>
 #include <cpu/dyncom/armstate.h>
 #include <cpu/dyncom/armsupp.h>
+#include <cpu/dyncom/standin.h>
 #include <cpu/dyncom/vfp/vfp.h>
 #include <cstdio>
 #include <cstdlib>
@@ -298,17 +299,21 @@ static constexpr unsigned int CMP_B_COND_THUMB_IDX = 207;
 // Synthetic instruction emitted in front of a hooked address (ARMul_State::
 // hook_addrs). It calls the core's hook handler and then falls through to the
 // real instruction, unless the handler moved PC.
+//
+// The same instruction carries a stand-in (cpu/dyncom/standin.h): host code
+// that does the work of the guest routine starting here. It is emitted in
+// front of a block whose first address is such a routine's; the handler calls
+// the stand-in, and either goes on where the routine would have (the stand-in
+// did the work and says how many instructions that was) or falls through to
+// the routine's own code (it declined, having changed nothing).
 static constexpr unsigned int HOOK_IDX = 208;
 
 struct hook_inst {
     std::uint32_t addr;
+    std::int32_t standin; // Index of the stand-in, or -1 for a hook.
 };
 
-static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
-    if (cpu->hook_addrs.empty() || !std::binary_search(cpu->hook_addrs.begin(), cpu->hook_addrs.end(), addr & ~1U)) {
-        return false;
-    }
-
+static void emit_hook_inst(ARMul_State *cpu, const std::uint32_t addr, const std::int32_t standin) {
     const std::size_t alloc_size = sizeof(arm_inst) + sizeof(hook_inst);
     arm_inst *base = reinterpret_cast<arm_inst *>(&cpu->trans_cache_buf[cpu->trans_cache_buf_top]);
     cpu->trans_cache_buf_top += ((alloc_size + 7) >> 3) << 3;
@@ -316,6 +321,35 @@ static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
     base->cond = ConditionCode::AL;
     base->br = TransExtData::NON_BRANCH;
     reinterpret_cast<hook_inst *>(base->component)->addr = addr;
+    reinterpret_cast<hook_inst *>(base->component)->standin = standin;
+}
+
+static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
+    if (cpu->hook_addrs.empty() || !std::binary_search(cpu->hook_addrs.begin(), cpu->hook_addrs.end(), addr & ~1U)) {
+        return false;
+    }
+
+    emit_hook_inst(cpu, addr, -1);
+    return true;
+}
+
+// For the first address of a block only: a routine is entered by a branch, so
+// its first instruction always starts one. A routine with a hook anywhere in
+// the code its stand-in replaces is left to its own code, or the hook would
+// never be reached.
+static bool emit_standin_if_known(ARMul_State *cpu, const std::uint32_t addr) {
+    const int standin = eka2l1::arm::standin::find(cpu, addr);
+    if (standin < 0) {
+        return false;
+    }
+
+    for (const std::uint32_t hooked : cpu->hook_addrs) {
+        if (eka2l1::arm::standin::covers(standin, addr & ~1U, hooked)) {
+            return false;
+        }
+    }
+
+    emit_hook_inst(cpu, addr, standin);
     return true;
 }
 
@@ -1937,6 +1971,10 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
             prev_base = nullptr;
         }
 
+        if (size == 0) {
+            emit_standin_if_known(cpu, phys_addr);
+        }
+
         unsigned int inst_size = InterpreterTranslateInstruction(cpu, phys_addr, inst_base);
 
         if (!inst_base) {
@@ -2840,6 +2878,25 @@ LOOP_ACCEL_INST : {
 }
 HOOK_INST : {
     const std::uint32_t pc = cpu->Reg[15];
+    const std::int32_t standin = reinterpret_cast<const hook_inst *>(inst_base->component)->standin;
+
+    if (standin >= 0) {
+        // The flags are in the state's own fields here, which is where a
+        // stand-in reads and leaves them.
+        const std::uint32_t stood_in_for = eka2l1::arm::standin::run(standin, cpu, pc);
+
+        if (stood_in_for) {
+            num_instrs += stood_in_for - 1;
+            goto DISPATCH;
+        }
+
+        // The routine's own code runs. This instruction is not one of the
+        // guest's and is not counted as one.
+        INC_PC(sizeof(hook_inst));
+        inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
+        num_instrs--;
+        GOTO_NEXT_INST;
+    }
 
     SAVE_NZCVT;
     cpu->RaiseHook(pc);

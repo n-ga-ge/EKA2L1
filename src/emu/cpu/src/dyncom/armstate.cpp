@@ -206,7 +206,7 @@ void ARMul_State::RaiseHook(const std::uint32_t addr) {
 
 void ARMul_State::RaiseSystemCall(std::uint32_t val) {
 #if EKA2L1_PLATFORM(WEB)
-    const eka2l1::webdiag::speed_call_scope timed;
+    const eka2l1::webdiag::speed_system_call_scope timed(val);
 #endif
     core->system_call_handler(val);
 }

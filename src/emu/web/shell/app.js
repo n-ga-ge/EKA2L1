@@ -31,6 +31,9 @@
 //   ?memory=<MB>  the heap's ceiling, 1024 (default) to 2048; an N-Gage 2.0
 //                 game gets 2048 without asking, which its phone needs
 //   ?diag=1|0     show or hide the performance overlay (see diag/hud.js)
+//   ?standins=0   run every guest routine as the guest's own code: none is
+//                 replaced by host code (for telling a fault of a stand-in
+//                 from one of the game, and for measuring what they gain)
 //   ?room=<code>  join that multiplayer room once the game is running (see
 //                 net.js); an invite link is the game's link with this added
 //
@@ -446,7 +449,7 @@ function wireSetup() {
     const link = shareLink();
     if (link) {
       const next = new URL(link);
-      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room']) {
+      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room', 'standins']) {
         if (params.has(key)) next.searchParams.set(key, params.get(key));
       }
       history.replaceState(null, '', next);
@@ -1840,6 +1843,12 @@ async function main() {
   // ?log=<filter> turns emulator logging up, e.g. ?log=*:info or ?log=*:trace.
   if (params.get('log')) {
     await emu.call('PATCH', '/v1/config', { logFilter: params.get('log') });
+  }
+
+  // ?standins=0 switches the host stand-ins for guest routines off, before
+  // anything of the guest runs.
+  if (params.get('standins') === '0') {
+    await emu.call('PATCH', '/v1/debug/standins', { enabled: false });
   }
 
   if (early) {
