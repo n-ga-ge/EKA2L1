@@ -13,9 +13,10 @@
 // only saves the work, and the picture stays what it was.
 //
 // This module decides when the page switches that on by itself. It decides
-// nothing else and touches nothing: app.js asks it every few seconds, with
-// what the diagnostics know, and acts on the answer (applyEnhance). A general
-// "slow device" mode can ask the same question, or take the answer over.
+// nothing else and touches nothing. It is one of the two steps the page
+// takes for a slow device: adapt.js asks it, in its turn, with what the
+// diagnostics know, and app.js acts on the answer (lookAtDevice,
+// applyEnhance).
 //
 // It is on by itself only when all of this holds:
 //   - the catalogue allows it for the game ("enhance": { "speed": true }:
@@ -25,7 +26,8 @@
 //     triangles would be drawn by the same processor that is too slow;
 //   - the device sets the game's pace: the diagnostics' speed section says so
 //     for a stretch long enough to count, or has the finding `cpu-bound`, or
-//     the device test (when the visitor ran it) found `device-slow`;
+//     the device test found `device-slow` (the visitor's own run of it, or
+//     the short one of the page's start: adapt.js);
 //   - the emulator knows this copy of the game and its layer can draw.
 // Once on it stays on for the session: with the mode on the device may well
 // keep up, which is the point, and is no reason to switch it off again.
@@ -76,8 +78,10 @@ export function speedModeFacts(enhance, support, collected) {
 export function speedModeWanted({ allowed = false, software = false, pace = null, codes = [] } = {}) {
   if (!allowed) return { on: false, why: 'not-allowed' };
   if (software) return { on: false, why: 'software' };
-  if (pace === 'device' || codes.includes('cpu-bound')) return { on: true, why: 'pace' };
+  // The device test's word first: it needs no second look (speedModeStep),
+  // whatever the pace says beside it.
   if (codes.includes('device-slow')) return { on: true, why: 'device-slow' };
+  if (pace === 'device' || codes.includes('cpu-bound')) return { on: true, why: 'pace' };
   return { on: false, why: 'fast-enough' };
 }
 
