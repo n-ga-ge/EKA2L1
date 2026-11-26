@@ -64,6 +64,12 @@ export const ADAPT = {
   // Looks skipped after a step: at one every ten seconds, the half minute the
   // diagnostics measure over.
   restChecks: 3,
+  // The share of the time the game must stand still for its picture before
+  // the picture counts as what holds it back, on a graphics card (the
+  // picture section's WAIT_WARN). Its graphics thread busy a third of the
+  // time is no such sign by itself: it has a core of its own (seen with the
+  // emulation slowed eight times, where the game waited 1% of the time).
+  pictureWaits: 0.25,
   // The canvas of the `canvas` step, in multiples of the game's picture, by
   // the filter that enlarges it. See canvasMultiple().
   canvas: { nearest: 1, linear: 2, other: 3 },
@@ -160,14 +166,16 @@ export function loweredSize({ on, resolution, filter, screen, scale, layer = 0 }
 //              game's 3D is drawn at now by the graphics card (0: it is not;
 //              1: the speed mode; a number)
 //   lowerable  whether the picture step would make the canvas smaller now
-// Resolves to { measured, software, pace, codes, canvasOpen, canvasCosts,
-// speedOpen, speed }.
+// Resolves to { measured, software, pace, codes, waits, canvasOpen,
+// canvasCosts, speedOpen, speed }.
 export function adaptFacts({ adapt, enhance, support, collected, display, lowerable }) {
   const device = own(adapt, 'device');
   const plain = PLAIN_FILTERS.includes(own(display, 'filter') || 'nearest');
   const speed = speedModeFacts(enhance, support, collected);
   const sections = own(collected, 'sections');
   const section = Array.isArray(sections) ? sections.find((entry) => own(entry, 'id') === 'speed') : null;
+  const picture = Array.isArray(sections) ? sections.find((entry) => own(entry, 'id') === 'graphics') : null;
+  const waitShare = own(own(picture, 'data'), 'waitShare');
   return {
     // Long enough a stretch of play for the diagnostics' word on the picture
     // to count (as for the pace: speedmode.js).
@@ -175,6 +183,8 @@ export function adaptFacts({ adapt, enhance, support, collected, display, lowera
     software: speed.software,
     pace: speed.pace,
     codes: speed.codes,
+    // Whether the game stood still for its picture long enough to count.
+    waits: Number.isFinite(waitShare) && waitShare >= ADAPT.pictureWaits,
     // A step is open while the setting it moves is on its default.
     canvasOpen: own(display, 'resolution') === 'auto' && lowerable === true && own(own(adapt, 'canvas'), 'on') !== true,
     // Whether the canvas can be what the graphics thread's time goes to.
@@ -192,9 +202,10 @@ export function adaptFacts({ adapt, enhance, support, collected, display, lowera
 // Should the picture step be taken? { on, why }: 'software' when the
 // diagnostics found software rendering that the renderer's name did not give
 // away, 'graphics' when they found that the picture holds the game back
-// (`graphics-bound`: the graphics thread is busy a fifth of the time or
-// more, or the game stands still for it a quarter of the time, at under 25
-// frames a second). Not while the game keeps a pace of its own: a game at
+// (`graphics-bound`, at under 25 frames a second, and the game standing
+// still for its picture a quarter of the time or more: a graphics thread
+// that is merely busy has a core of its own on a device with a graphics
+// card). Not while the game keeps a pace of its own: a game at
 // its cap of 20 frames a second gains nothing from a cheaper picture, however
 // much the picture costs. And not while the time is the game's 3D drawn by
 // the graphics card (adaptFacts: canvasCosts).
@@ -202,7 +213,7 @@ function canvasWanted(facts) {
   if (!facts.canvasOpen) return { on: false, why: null };
   if (facts.software) return { on: true, why: 'software' };
   const ownPace = facts.pace === 'game' || facts.codes.includes('game-limited');
-  if (facts.measured && facts.codes.includes('graphics-bound') && !ownPace && facts.canvasCosts !== false) return { on: true, why: 'graphics' };
+  if (facts.measured && facts.codes.includes('graphics-bound') && facts.waits && !ownPace && facts.canvasCosts !== false) return { on: true, why: 'graphics' };
   return { on: false, why: null };
 }
 

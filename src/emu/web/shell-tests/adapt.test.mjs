@@ -19,9 +19,11 @@ const screen = { width: 176, height: 208 };
 const allowed = { engine: 'xforge', speed: true, state: 'ready', answer: { active: true, scale: 0 } };
 
 // What Diagnostics.collect() gives, as far as the decision reads it.
-const collected = ({ pace = null, seconds = 30, codes = [] } = {}) => ({
+// `waitShare` is the picture section's: how long the game stood still for
+// its picture, which counts with graphics-bound.
+const collected = ({ pace = null, seconds = 30, codes = [], waitShare = codes.includes('graphics-bound') ? 0.4 : 0.02 } = {}) => ({
   findings: codes.map((code) => ({ code, level: 'warn' })),
-  sections: [{ id: 'speed', data: { pace, seconds } }],
+  sections: [{ id: 'speed', data: { pace, seconds } }, { id: 'graphics', data: { waitShare } }],
 });
 
 // The looks app.js takes, one after the other, with the same facts.
@@ -160,6 +162,14 @@ test('a look in between that says otherwise starts the count again', () => {
   assert.deepEqual(looks(start, bound3d('sharp_bilinear', 2), 10).took.filter(Boolean), []);
   assert.deepEqual(looks(start, bound3d('fsr_sharp', 1), 10).took.filter(Boolean), ['canvas']);
   assert.deepEqual(looks(start, bound3d('nearest', 0), 10).took.filter(Boolean), ['canvas']);
+  // The graphics thread busy, the game hardly waiting for it: it has a core
+  // of its own, and a smaller canvas would gain nothing (the emulation
+  // slowed eight times on the reference laptop: busy 31%, waiting 1%).
+  const busyOnly = adaptFacts({ adapt: start, enhance: null, support: gpu, collected: collected({ pace: 'device', codes: ['graphics-bound'], waitShare: 0.01 }), display, lowerable: true });
+  assert.equal(busyOnly.waits, false);
+  assert.deepEqual(looks(start, busyOnly, 10).took.filter(Boolean), []);
+  const noPicture = adaptFacts({ adapt: start, enhance: null, support: gpu, collected: { findings: [{ code: 'graphics-bound' }], sections: [{ id: 'speed', data: { pace: 'device', seconds: 30 } }] }, display, lowerable: true });
+  assert.deepEqual(looks(start, noPicture, 10).took.filter(Boolean), []);
   // A stretch too short to count is no look at all.
   const short = adaptFacts({ adapt: start, enhance: null, support: gpu, collected: collected({ pace: 'device', seconds: SPEED_MODE.measuredS - 1, codes: ['graphics-bound'] }), display, lowerable: true });
   assert.equal(short.measured, false);
