@@ -29,6 +29,10 @@
 #include <common/webdiag/speed.h>
 #endif
 
+#if EKA2L1_DYNCOM_WASMJIT
+#include <cpu/dyncom/wasmjit/wasmjit.h>
+#endif
+
 namespace eka2l1::arm {
     dyncom_core::dyncom_core(arm::exclusive_monitor *monitor, const std::size_t page_bits)
         : monitor_(monitor)
@@ -42,6 +46,9 @@ namespace eka2l1::arm {
     }
 
     dyncom_core::~dyncom_core() {
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::destroy(state_.get());
+#endif
     }
 
     void dyncom_core::run(const std::uint32_t instruction_count) {
@@ -49,10 +56,16 @@ namespace eka2l1::arm {
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = instruction_count;
 
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::slice_begin(state_.get());
+#endif
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
 #endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::slice_end(state_.get());
+#endif
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.interpreting.store(0, std::memory_order_relaxed);
         webdiag::speed.cache_bytes.store(state_->trans_cache_buf_top, std::memory_order_relaxed);
@@ -68,6 +81,10 @@ namespace eka2l1::arm {
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = 1;
 
+#if EKA2L1_DYNCOM_WASMJIT
+        // A single step is the interpreter's.
+        state_->jit = nullptr;
+#endif
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
 #endif
@@ -240,4 +257,33 @@ namespace eka2l1::arm {
     std::uint32_t dyncom_core::get_num_instruction_executed() {
         return ticks_executed_;
     }
+
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+    void dyncom_core::reset_state_for_test() {
+        ARMul_State &s = *state_;
+        s.Reset();
+
+        s.Reg.fill(0);
+        s.Reg_usr.fill(0);
+        s.Reg_svc.fill(0);
+        s.Reg_abort.fill(0);
+        s.Reg_undef.fill(0);
+        s.Reg_irq.fill(0);
+        s.Reg_firq.fill(0);
+        s.Spsr.fill(0);
+        s.ExtReg.fill(0);
+
+        s.Cpsr = USER32MODE;
+        s.Spsr_copy = 0;
+        s.Mode = USER32MODE;
+        s.Bank = USERBANK;
+        s.NFlag = s.ZFlag = s.CFlag = s.VFlag = s.IFFlags = 0;
+        s.TFlag = 0;
+        s.shifter_carry_out = 0;
+        s.NumInstrsToExecute = 0;
+
+        clear_instruction_cache();
+        mem_cache_.flush();
+    }
+#endif
 }

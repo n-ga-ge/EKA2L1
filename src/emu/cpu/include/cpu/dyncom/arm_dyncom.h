@@ -99,5 +99,11 @@ namespace eka2l1::arm {
         bool should_clear_old_memory_map() const override {
             return false;
         }
+
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+        // Test-only: every register, bank, flag and coprocessor as in a new core
+        // in user mode, so that a test case cannot see what an earlier one did.
+        void reset_state_for_test();
+#endif
     };
 }

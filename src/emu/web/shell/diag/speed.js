@@ -63,6 +63,11 @@ export const LIMITS = {
   // machine busy with other work it did 90 to 92, which holds a game back as
   // well. Pinned to one core it does 102, and nothing is said.
   fast: 100,
+  // The same with the recompiler on, which runs a game's code several times
+  // as fast as the interpreter: the reference laptop does 320 to 600 million
+  // a second in six games (docs/emulator-port.md, "Performance"), and under
+  // a quota of 30% of a core well under half of that.
+  fastCompiled: 250,
   // The refreshes a second the emulator's frame limit stands for when it is
   // not known, and when it is switched off (the emulator then uses 240).
   refresh: 60,
@@ -223,6 +228,25 @@ export function measure(samples) {
     };
   }
 
+  // The recompiler turns the game's code into WebAssembly, which the browser
+  // compiles; what it does not cover is interpreted. `share` is the part of
+  // the instructions that ran compiled.
+  if (b.recompiler) {
+    const compiled = difference(a.recompiler, b.recompiler, 'instructions');
+    const compileUs = difference(a.recompiler, b.recompiler, 'compileUs');
+    data.recompiler = {
+      on: b.recompiler.on === true,
+      available: b.recompiler.available !== false,
+      share: compiled === null || !(whole.instructions > 0) ? null : clamp(compiled / whole.instructions),
+      live: finite(b.recompiler.live),
+      compiled: difference(a.recompiler, b.recompiler, 'regions'),
+      compileMs: compileUs === null ? null : compileUs / 1000,
+      longestMs: Number.isFinite(b.recompiler.compileMaxUs) ? b.recompiler.compileMaxUs / 1000 : null,
+      failed: finite(b.recompiler.failed),
+      flushes: difference(a.recompiler, b.recompiler, 'flushes'),
+    };
+  }
+
   // The interpreter keeps the guest's code translated; it starts over when
   // that store is full or the code changes.
   if (b.cache) {
@@ -283,6 +307,14 @@ export function pace(data) {
   return null;
 }
 
+// Below how many million instructions per second of running the game's code
+// a device that sets the pace is said to hold the game back, and what a fast
+// computer does: both depend on whether the code was compiled or interpreted.
+export function fastLimit(data) {
+  const compiled = data && data.recompiler && data.recompiler.on && data.recompiler.share >= 0.5;
+  return compiled ? { below: LIMITS.fastCompiled, reference: 400 } : { below: LIMITS.fast, reference: LIMITS.fast + 20 };
+}
+
 const fpsText = (data) => (data.fps && Number.isFinite(data.fps.average) ? `${number(data.fps.average, 1)} frames per second` : null);
 
 export default {
@@ -330,13 +362,14 @@ export default {
 
     // The device sets the pace and is faster than the phone was, but well
     // behind a fast computer: the game runs, slower than it can.
-    if (who === 'device' && Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.fast) {
+    const fast = fastLimit(data);
+    if (who === 'device' && Number.isFinite(data.mipsCode) && data.mipsCode < fast.below) {
       return [{
         code: 'cpu-bound',
         level: 'warn',
         title: 'This device holds the game back.',
         detail: `The emulated phone's processor was busy ${percent(data.busy)} of the last ${Math.round(data.seconds)} seconds, so the game runs as fast as this device lets it.`
-          + ` The device ran the game's code at ${number(data.mipsCode, 0)} million instructions a second; a fast computer does more than ${LIMITS.fast + 20}.`
+          + ` The device ran the game's code at ${number(data.mipsCode, 0)} million instructions a second; a fast computer does more than ${fast.reference}.`
           + (shown ? ` The game showed ${shown}.` : '') + (lateText ? ` ${lateText[0].toUpperCase()}${lateText.slice(1)}.` : ''),
         advice: 'Close other programs and browser tabs, plug the device in and switch off its power saving, then try again. On a faster device this game runs faster.',
       }];
@@ -377,6 +410,7 @@ export default {
     const late = lateShare(data);
     const timers = data.timers;
     const cache = data.cache;
+    const recompiler = data.recompiler;
     const standins = data.standins;
     const slow = Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.phone;
     return [rows([
@@ -406,6 +440,15 @@ export default {
         mark: !Number.isFinite(data.mipsCode) ? null : slow ? 'warn' : 'ok',
         note: Number.isFinite(data.mipsCode) ? `${number(data.mipsCode, 0)} million per second of running the game's code, which is how fast this device runs it.`
           + (slow ? ' The real phone was faster.' : '') : null,
+      },
+      recompiler && {
+        label: 'Recompiler',
+        value: recompiler.on ? `on, ${percent(recompiler.share)} of the instructions` : recompiler.available ? 'off' : 'not available in this browser',
+        note: recompiler.on
+          ? `${number(recompiler.live)} pieces of the game's code are compiled and run without the interpreter. ${number(recompiler.compiled)} were compiled in this stretch,`
+            + ` which took ${number(recompiler.compileMs, 0)} ms (the longest one ever, ${number(recompiler.longestMs, 1)} ms).`
+            + (recompiler.failed ? ` The browser refused ${number(recompiler.failed)}.` : '')
+          : 'The game\'s code is interpreted.',
       },
       timers && Number.isFinite(timers.fired) && {
         label: 'Timers',

@@ -1,0 +1,348 @@
+/*
+ * Copyright (c) 2026 EKA2L1 Team.
+ *
+ * This file is part of EKA2L1 project.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// A writer for WebAssembly's binary format: just the instructions and the
+// sections the recompiler needs. It knows nothing about ARM.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace eka2l1::arm::wasmjit {
+    class byte_writer {
+    public:
+        std::vector<std::uint8_t> d;
+
+        void u8(const std::uint8_t v) {
+            d.push_back(v);
+        }
+
+        void uleb(std::uint32_t v) {
+            do {
+                std::uint8_t b = v & 0x7F;
+                v >>= 7;
+                if (v) {
+                    b |= 0x80;
+                }
+                d.push_back(b);
+            } while (v);
+        }
+
+        void sleb(std::int64_t v) {
+            for (;;) {
+                const std::uint8_t b = v & 0x7F;
+                v >>= 7; // arithmetic
+                if ((v == 0 && !(b & 0x40)) || (v == -1 && (b & 0x40))) {
+                    d.push_back(b);
+                    return;
+                }
+                d.push_back(b | 0x80);
+            }
+        }
+
+        void name(const std::string &s) {
+            uleb(static_cast<std::uint32_t>(s.size()));
+            d.insert(d.end(), s.begin(), s.end());
+        }
+
+        void append(const byte_writer &o) {
+            d.insert(d.end(), o.d.begin(), o.d.end());
+        }
+
+        void section(const std::uint8_t id, const byte_writer &content) {
+            u8(id);
+            uleb(static_cast<std::uint32_t>(content.d.size()));
+            append(content);
+        }
+    };
+
+    enum : std::uint8_t {
+        T_I32 = 0x7F,
+        T_I64 = 0x7E,
+        T_VOID = 0x40
+    };
+
+    // One function body's instructions. `depth` counts the open blocks, so a
+    // label is the depth at which its block was opened and a branch to it is
+    // `depth - label - 1` levels out.
+    class code_writer : public byte_writer {
+    public:
+        int depth = 0;
+
+        // Control
+        int block(const std::uint8_t type = T_VOID) {
+            u8(0x02);
+            u8(type);
+            return depth++;
+        }
+        int loop(const std::uint8_t type = T_VOID) {
+            u8(0x03);
+            u8(type);
+            return depth++;
+        }
+        int if_(const std::uint8_t type = T_VOID) {
+            u8(0x04);
+            u8(type);
+            return depth++;
+        }
+        void else_() {
+            u8(0x05);
+        }
+        void end() {
+            u8(0x0B);
+            depth--;
+        }
+        void br_label(const int label) {
+            u8(0x0C);
+            uleb(static_cast<std::uint32_t>(depth - label - 1));
+        }
+        void br_if_label(const int label) {
+            u8(0x0D);
+            uleb(static_cast<std::uint32_t>(depth - label - 1));
+        }
+        void ret() {
+            u8(0x0F);
+        }
+        void call(const std::uint32_t func) {
+            u8(0x10);
+            uleb(func);
+        }
+        void unreachable() {
+            u8(0x00);
+        }
+        void drop() {
+            u8(0x1A);
+        }
+        void select() {
+            u8(0x1B);
+        }
+
+        // Locals
+        void get(const std::uint32_t local) {
+            u8(0x20);
+            uleb(local);
+        }
+        void set(const std::uint32_t local) {
+            u8(0x21);
+            uleb(local);
+        }
+        void tee(const std::uint32_t local) {
+            u8(0x22);
+            uleb(local);
+        }
+
+        // Memory. The address operand is on the stack; `offset` is added to it.
+        void mem(const std::uint8_t op, const std::uint32_t align_log2, const std::uint32_t offset) {
+            u8(op);
+            uleb(align_log2);
+            uleb(offset);
+        }
+        void i32_load(const std::uint32_t offset, const std::uint32_t align = 2) {
+            mem(0x28, align, offset);
+        }
+        void i64_load(const std::uint32_t offset, const std::uint32_t align = 3) {
+            mem(0x29, align, offset);
+        }
+        void i32_load8_s(const std::uint32_t offset) {
+            mem(0x2C, 0, offset);
+        }
+        void i32_load8_u(const std::uint32_t offset) {
+            mem(0x2D, 0, offset);
+        }
+        void i32_load16_s(const std::uint32_t offset) {
+            mem(0x2E, 0, offset);
+        }
+        void i32_load16_u(const std::uint32_t offset) {
+            mem(0x2F, 0, offset);
+        }
+        void i32_store(const std::uint32_t offset, const std::uint32_t align = 2) {
+            mem(0x36, align, offset);
+        }
+        void i32_store8(const std::uint32_t offset) {
+            mem(0x3A, 0, offset);
+        }
+        void i32_store16(const std::uint32_t offset) {
+            mem(0x3B, 0, offset);
+        }
+
+        // Constants
+        void i32c(const std::uint32_t v) {
+            u8(0x41);
+            sleb(static_cast<std::int32_t>(v));
+        }
+        void i64c(const std::uint64_t v) {
+            u8(0x42);
+            sleb(static_cast<std::int64_t>(v));
+        }
+
+        // Plain operators, by opcode.
+        enum op : std::uint8_t {
+            I32_EQZ = 0x45,
+            I32_EQ = 0x46,
+            I32_NE = 0x47,
+            I32_LT_S = 0x48,
+            I32_LT_U = 0x49,
+            I32_GT_S = 0x4A,
+            I32_GT_U = 0x4B,
+            I32_LE_S = 0x4C,
+            I32_LE_U = 0x4D,
+            I32_GE_S = 0x4E,
+            I32_GE_U = 0x4F,
+            I64_EQZ = 0x50,
+            I64_GT_S = 0x55,
+            I64_GT_U = 0x56,
+            I64_GE_S = 0x59,
+            I32_CLZ = 0x67,
+            I32_ADD = 0x6A,
+            I32_SUB = 0x6B,
+            I32_MUL = 0x6C,
+            I32_AND = 0x71,
+            I32_OR = 0x72,
+            I32_XOR = 0x73,
+            I32_SHL = 0x74,
+            I32_SHR_S = 0x75,
+            I32_SHR_U = 0x76,
+            I32_ROTL = 0x77,
+            I32_ROTR = 0x78,
+            I64_ADD = 0x7C,
+            I64_SUB = 0x7D,
+            I64_MUL = 0x7E,
+            I64_AND = 0x83,
+            I64_OR = 0x84,
+            I64_SHL = 0x86,
+            I64_SHR_S = 0x87,
+            I64_SHR_U = 0x88,
+            I32_WRAP_I64 = 0xA7,
+            I64_EXTEND_I32_S = 0xAC,
+            I64_EXTEND_I32_U = 0xAD,
+            I32_EXTEND8_S = 0xC0,
+            I32_EXTEND16_S = 0xC1
+        };
+
+        void o(const std::uint8_t opcode) {
+            u8(opcode);
+        }
+    };
+
+    struct module_function {
+        // Locals after the parameters: how many i32, then how many i64.
+        std::uint32_t i32_locals = 0;
+        std::uint32_t i64_locals = 0;
+        byte_writer body; // without the final `end`
+    };
+
+    // A module of functions of the type (i32, i32) -> i32. It imports a
+    // memory as "e"."m" and two functions: "e"."h0" of that same type and
+    // "e"."h1" of the type (i32, i32, i32) -> i32. Its own functions are
+    // exported as "f0", "f1", ... Function index space: h0, h1, then the
+    // functions.
+    constexpr std::uint32_t MODULE_IMPORTS = 2;
+
+    inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs, const bool shared_memory) {
+        const std::uint32_t import_count = MODULE_IMPORTS;
+
+        byte_writer out;
+        for (const std::uint8_t b : { 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 }) {
+            out.u8(b);
+        }
+
+        {
+            byte_writer s; // types
+            s.uleb(2);
+            for (const std::uint32_t params : { 2U, 3U }) {
+                s.u8(0x60);
+                s.uleb(params);
+                for (std::uint32_t i = 0; i < params; i++) {
+                    s.u8(T_I32);
+                }
+                s.uleb(1);
+                s.u8(T_I32);
+            }
+            out.section(1, s);
+        }
+        {
+            byte_writer s; // imports
+            s.uleb(1 + import_count);
+            s.name("e");
+            s.name("m");
+            s.u8(0x02);
+            if (shared_memory) {
+                // A shared memory must state a maximum, and the imported one's
+                // may not exceed it: 65536 pages is all of a 32-bit memory.
+                s.u8(0x03);
+                s.uleb(0);
+                s.uleb(65536);
+            } else {
+                s.u8(0x00);
+                s.uleb(0);
+            }
+            for (std::uint32_t i = 0; i < import_count; i++) {
+                s.name("e");
+                s.name("h" + std::to_string(i));
+                s.u8(0x00);
+                s.uleb(i); // h0 has type 0, h1 type 1
+            }
+            out.section(2, s);
+        }
+        {
+            byte_writer s; // functions
+            s.uleb(static_cast<std::uint32_t>(funcs.size()));
+            for (std::size_t i = 0; i < funcs.size(); i++) {
+                s.uleb(0);
+            }
+            out.section(3, s);
+        }
+        {
+            byte_writer s; // exports
+            s.uleb(static_cast<std::uint32_t>(funcs.size()));
+            for (std::size_t i = 0; i < funcs.size(); i++) {
+                s.name("f" + std::to_string(i));
+                s.u8(0x00);
+                s.uleb(import_count + static_cast<std::uint32_t>(i));
+            }
+            out.section(7, s);
+        }
+        {
+            byte_writer s; // code
+            s.uleb(static_cast<std::uint32_t>(funcs.size()));
+            for (const module_function &f : funcs) {
+                byte_writer body;
+                const std::uint32_t groups = (f.i32_locals ? 1 : 0) + (f.i64_locals ? 1 : 0);
+                body.uleb(groups);
+                if (f.i32_locals) {
+                    body.uleb(f.i32_locals);
+                    body.u8(T_I32);
+                }
+                if (f.i64_locals) {
+                    body.uleb(f.i64_locals);
+                    body.u8(T_I64);
+                }
+                body.append(f.body);
+                body.u8(0x0B);
+                s.uleb(static_cast<std::uint32_t>(body.d.size()));
+                s.append(body);
+            }
+            out.section(10, s);
+        }
+
+        return out.d;
+    }
+}

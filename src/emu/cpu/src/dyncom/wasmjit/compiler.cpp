@@ -1,0 +1,3017 @@
+/*
+ * Copyright (c) 2026 EKA2L1 Team.
+ *
+ * This file is part of EKA2L1 project.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// From guest code to one WebAssembly function.
+//
+// Every instruction does here what its handler in arm_dyncom_interpreter.cpp
+// does, quirks included: the interpreter is the reference, and
+// tools/wasm-spike/difftest holds the two against each other. An instruction
+// is classified by the interpreter's own decoder (decode_arm_instruction, and
+// TranslateThumbInstruction for Thumb), so both always agree on what a word
+// is; only the fields are read here again.
+//
+// The shape of a function, for a region of N blocks sorted by address:
+//
+//   (func (param $n i32) (param $blk i32) (result i32)
+//     read the slice's budget; load the registers and flags the region reads
+//     block $exit
+//       loop $head
+//         block $bN-1 ... block $b1 block $b0
+//           br_table $b0 $b1 ... (local.get $blk)
+//         end                       ;; $b0
+//         code of block 0
+//         end                       ;; $b1
+//         code of block 1
+//         ...
+//       end
+//     end
+//     store Reg[15] and the flags; return $n)
+//
+// A branch to a later block is a `br` to that block's label. A branch to an
+// earlier block (or to itself) sets $blk and goes round $head; before it does,
+// it reads the slice's budget again, which is also how a stop asked for by
+// another thread is seen. $n is the number of guest instructions run in the
+// slice, as the interpreter counts them; a block starts by checking that the
+// budget has room for all of it, and leaves to the interpreter when not, so a
+// slice ends at the same instruction as it does interpreted. Registers live in locals and every
+// write also goes to the state, so the state is right at each exit and only
+// Reg[15] and the flags are stored there.
+//
+// Flags: N and Z are two locals (N is the sign of one, Z is set when the other
+// is zero), so setting them costs nothing. C and V are computed when something
+// reads them or the block ends; until then the code generator only remembers,
+// per block, which instruction they come from and keeps that instruction's
+// operands in locals. A compare followed by a conditional instruction in the
+// same block therefore becomes one comparison.
+
+#include "compiler.h"
+
+#if EKA2L1_DYNCOM_WASMJIT
+
+#include <cpu/arm_interface.h>
+#include <cpu/dyncom/arm_dyncom_dec.h>
+#include <cpu/dyncom/arm_dyncom_thumb.h>
+#include <cpu/dyncom/standin.h>
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+namespace eka2l1::arm::wasmjit {
+    namespace {
+        using u32 = std::uint32_t;
+
+        // Indices the interpreter's decoder gives (the order of its table).
+        enum : int {
+            IDX_BLX_IMM = 35,
+            IDX_PLD = 37,
+            IDX_SXTB = 42,
+            IDX_UXTB = 43,
+            IDX_SXTH = 44,
+            IDX_UXTH = 46,
+            IDX_CPY = 48,
+            IDX_BXJ = 95,
+            IDX_CLZ = 96,
+            IDX_BX = 98,
+            IDX_BLX_REG = 100,
+            IDX_CMP = 130,
+            IDX_TST = 131,
+            IDX_TEQ = 132,
+            IDX_CMN = 133,
+            IDX_SMULL = 134,
+            IDX_UMULL = 135,
+            IDX_UMLAL = 136,
+            IDX_SMLAL = 137,
+            IDX_MUL = 138,
+            IDX_MLA = 139,
+            IDX_MRS = 142,
+            IDX_MSR = 143,
+            IDX_AND = 144,
+            IDX_BIC = 145,
+            IDX_EOR = 147,
+            IDX_ADD = 148,
+            IDX_RSB = 149,
+            IDX_RSC = 150,
+            IDX_SBC = 151,
+            IDX_ADC = 152,
+            IDX_SUB = 153,
+            IDX_ORR = 154,
+            IDX_MVN = 155,
+            IDX_MOV = 156,
+            IDX_LDRSH = 159,
+            IDX_STM = 160,
+            IDX_LDM = 161,
+            IDX_LDRSB = 162,
+            IDX_LDRH = 164,
+            IDX_STRH = 165,
+            IDX_MSR_FIRST_IMM = 173, // five more rows of the decoder's table, all MSR
+            IDX_MSR_LAST_IMM = 177,
+            IDX_LDRB = 178,
+            IDX_STRB = 179,
+            IDX_LDR = 180,
+            IDX_LDRCOND = 181,
+            IDX_STR = 182,
+            IDX_SWI = 195,
+            IDX_BBL = 196,
+
+            // Thumb branches, which the interpreter translates by hand.
+            IDX_T_B = EXIT_THUMB_BRANCH,
+            IDX_T_BCOND,
+            IDX_T_BL1,
+            IDX_T_BL2,
+            IDX_T_BLX1,
+            IDX_NONE = EXIT_UNDECODED
+        };
+
+        struct dinst {
+            u32 pc;
+            u32 w; // the ARM word, a Thumb instruction's ARM equivalent, or a raw Thumb branch
+            std::uint16_t idx;
+            std::uint8_t size;
+            bool thumb; // the instruction set it is decoded in
+            bool adr; // Thumb "ADD Rd, PC, #imm": reads the word-aligned PC
+            bool ends; // the scan ended a block here
+        };
+
+        struct flow {
+            bool ends = false;
+            bool has_target = false; // a known target in the same instruction set
+            bool falls = false; // may go on at the next instruction
+            bool call = false; // execution is likely to come back to the next instruction
+            u32 target = 0; // a block key: the address, with bit 0 set for Thumb
+        };
+
+        // A block's key: its address and, in bit 0, its instruction set. A
+        // region may hold both; ARM code that calls Thumb code and gets
+        // called back is the ordinary case on this phone.
+        u32 key_of(const u32 pc, const bool thumb) {
+            return thumb ? ((pc & ~1U) | 1U) : (pc & ~3U);
+        }
+
+        // Where a jump to `address` goes when its bit 0 chooses the
+        // instruction set (BX and what loads R15), as a key.
+        u32 key_of_interworking(const u32 address) {
+            return key_of(address, address & 1);
+        }
+
+        u32 rotr32(const u32 v, u32 n) {
+            n &= 31;
+            return n ? ((v >> n) | (v << (32 - n))) : v;
+        }
+
+        u32 simm24(const u32 w) {
+            return (w & 0x800000) ? ((0xFF000000U | (w & 0xFFFFFF)) << 2) : ((w & 0x7FFFFF) << 2);
+        }
+
+        u32 t_b_imm(const u32 t) {
+            return ((t & 0x3FF) << 1) | ((t & 0x400) ? 0xFFFFF800U : 0);
+        }
+
+        u32 t_bcond_imm(const u32 t) {
+            return ((t & 0x7F) << 1) | ((t & 0x80) ? 0xFFFFFF00U : 0);
+        }
+
+        u32 t_bl1_imm(const u32 t) {
+            return ((t & 0x7FF) << 12) | ((t & 0x400) ? 0xFF800000U : 0);
+        }
+
+        u32 t_bl2_imm(const u32 t) {
+            return (t & 0x7FF) << 1;
+        }
+
+        bool is_compare(const int idx) {
+            return idx == IDX_CMP || idx == IDX_CMN || idx == IDX_TST || idx == IDX_TEQ;
+        }
+
+        // Data processing with a destination register.
+        bool is_dp_rd(const int idx) {
+            switch (idx) {
+            case IDX_AND:
+            case IDX_BIC:
+            case IDX_EOR:
+            case IDX_ADD:
+            case IDX_RSB:
+            case IDX_RSC:
+            case IDX_SBC:
+            case IDX_ADC:
+            case IDX_SUB:
+            case IDX_ORR:
+            case IDX_MVN:
+            case IDX_MOV:
+            case IDX_CPY:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        bool is_msr(const int idx) {
+            return idx == IDX_MSR || (idx >= IDX_MSR_FIRST_IMM && idx <= IDX_MSR_LAST_IMM);
+        }
+
+        // Whether gen_body() has code for instructions of this kind at all
+        // (it may still refuse a form of them).
+        bool has_code_for(const int idx);
+
+        bool is_multiply(const int idx) {
+            return idx >= IDX_SMULL && idx <= IDX_MLA;
+        }
+
+        flow classify(const dinst &d, const dinst *prev) {
+            flow f;
+            const u32 w = d.w;
+            const bool conditional = (w >> 28) < 14;
+            const bool pair = prev && prev->idx == IDX_T_BL1 && prev->pc + 2 == d.pc;
+
+            switch (d.idx) {
+            case IDX_T_B:
+                f.ends = f.has_target = true;
+                f.target = key_of(d.pc + 4 + t_b_imm(w), true);
+                break;
+            case IDX_T_BCOND:
+                f.ends = f.has_target = f.falls = true;
+                f.target = key_of(d.pc + 4 + t_bcond_imm(w), true);
+                break;
+            case IDX_T_BL2:
+                f.ends = f.call = true;
+                if (pair) {
+                    f.has_target = true;
+                    f.target = key_of(prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(w), true);
+                }
+                break;
+            case IDX_T_BLX1:
+                f.ends = f.call = true;
+                if (pair) {
+                    f.has_target = true;
+                    f.target = key_of(prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(w), false);
+                }
+                break;
+            case IDX_BLX_IMM:
+                f.ends = f.call = true;
+                if (!d.thumb) {
+                    f.has_target = true;
+                    f.target = key_of(d.pc + 8 + simm24(w) + (((w >> 24) & 1) << 1), true);
+                }
+                break;
+            case IDX_NONE:
+                f.ends = true;
+                break;
+            case IDX_BBL:
+                f.ends = true;
+                if (!d.thumb) {
+                    f.has_target = true;
+                    f.target = key_of(d.pc + 8 + simm24(w), false);
+                }
+                f.falls = conditional;
+                f.call = (w >> 24) & 1;
+                break;
+            case IDX_BX:
+            case IDX_BXJ:
+                f.ends = true;
+                f.falls = conditional;
+                if ((w & 15) == 15) {
+                    // "bx pc": to ARM, two instructions on.
+                    f.has_target = true;
+                    f.target = key_of_interworking(d.pc + 2 * d.size);
+                }
+                break;
+            case IDX_BLX_REG:
+                f.ends = f.call = true;
+                f.falls = conditional;
+                break;
+            case IDX_SWI:
+                f.ends = f.falls = true;
+                break;
+            case IDX_LDM:
+                if (w & 0x8000) {
+                    f.ends = true;
+                    f.falls = conditional;
+                }
+                break;
+            case IDX_LDR:
+            case IDX_LDRCOND:
+                if (((w >> 12) & 15) == 15) {
+                    f.ends = true;
+                    f.falls = conditional;
+                }
+                break;
+            default:
+                if (is_dp_rd(d.idx) && ((w >> 12) & 15) == 15) {
+                    f.ends = true;
+                    f.falls = conditional;
+                }
+                break;
+            }
+
+            return f;
+        }
+
+        // What registers hold as far as the block so far can tell: a constant
+        // moved in, an address computed from R15, a word loaded from a place
+        // known that way (read when the region is compiled). It is a guess,
+        // made for one purpose: the target of a jump through a register or
+        // through memory, which import stubs and calls between ARM and Thumb
+        // are made of. The compiled jump compares the real target with the
+        // guess, so a wrong guess costs a comparison and nothing else.
+        struct known_regs {
+            u32 valid = 0;
+            u32 value[16] = {};
+
+            bool has(const int r) const {
+                return (valid >> r) & 1;
+            }
+        };
+
+        enum result {
+            R_OK,
+            R_UNSUP, // not compiled: the interpreter takes this instruction
+            R_END, // control left the block
+            R_END_FALLS // control left the block or goes on at the next instruction
+        };
+
+        // Locals. The two parameters come first.
+        enum : u32 {
+            L_N = 0,
+            L_BLK = 1,
+            L_R0 = 2, // .. r14
+            L_FN = L_R0 + 15, // N is its sign bit
+            L_FZ, // Z is set when it is zero
+            L_FC, // 0 or 1
+            L_FV, // 0 or 1
+            L_FA, // operands and result of the instruction C and V are owed from
+            L_FB,
+            L_FR,
+            L_FS, // the value a shifter's carry is a bit of
+            L_XPC, // Reg[15] at the exit
+            L_A, // a guest address
+            L_P, // a TLB entry's offset, then a host address
+            L_T0,
+            L_T1,
+            L_T2,
+            L_STATE, // the address of Reg[0]: the state's fields are short offsets from it
+            L_REM, // instructions the slice still has room for
+            L_REM0, // what that was when the function was entered
+            L_I32_END,
+            L_L0 = L_I32_END, // i64
+            L_I64_END
+        };
+
+        // The module's functions: the two imported helpers (the one that
+        // finds a page, the one that runs a stand-in), then the regions.
+        constexpr u32 FUNC_HELPER = 0;
+        constexpr u32 FUNC_STANDIN = 1;
+
+        enum : std::uint8_t {
+            F_N = 1,
+            F_Z = 2,
+            F_C = 4,
+            F_V = 8
+        };
+
+        // Where C and V are, while a block is generated.
+        struct flag_state {
+            enum : std::uint8_t {
+                MAT, // in L_FC / L_FV
+                SUB, // of L_FA - L_FB = L_FR
+                ADD, // of L_FA + L_FB (+ carry) = L_FR; C only without carry in
+                BIT // C: bit `cbit` of L_FS
+            };
+            std::uint8_t c = MAT;
+            std::uint8_t cbit = 0;
+            std::uint8_t v = MAT;
+            bool cmp = false; // N, Z, C and V are all those of L_FA - L_FB
+        };
+
+        struct shifter_carry {
+            enum kind {
+                SAME, // the C flag is left alone
+                CONST,
+                BIT, // bit `v` of L_FS
+                LOCAL // local `v`
+            };
+            kind k = SAME;
+            u32 v = 0;
+        };
+
+        using op = code_writer;
+
+        class compiler {
+        public:
+            compiler(ARMul_State *cpu, const layout &where, const settings &limits,
+                const std::function<bool(u32)> &compiled)
+                : cpu_(cpu)
+                , at_(where)
+                , limits_(limits)
+                , compiled_(compiled) {
+            }
+
+            bool build(u32 entry_key, region &out);
+
+        private:
+            struct block {
+                u32 pc = 0;
+                bool thumb = false;
+                std::size_t first = 0;
+                std::size_t count = 0;
+                int label = 0;
+                std::size_t compiled = 0; // instructions that got code
+                bool standin = false; // a stand-in is called in front of it
+            };
+
+            struct snapshot {
+                std::size_t size;
+                int depth;
+                flag_state fs;
+                u32 regs_read;
+                u32 blk_def;
+                std::uint8_t fl_used;
+                std::uint8_t fl_set;
+                int in_cond;
+            };
+
+            ARMul_State *cpu_;
+            bool thumb_ = false; // the instruction set of the block being read or generated
+            known_regs known_;
+            const layout &at_;
+            const settings &limits_;
+            const std::function<bool(u32)> &compiled_;
+
+            std::vector<dinst> insts_;
+            std::vector<block> blocks_;
+            std::unordered_map<u32, int> block_of_key_;
+            u32 max_pass_ = 0;
+
+            // The calls to a known address: where to, and where the callee
+            // comes back to, both as keys.
+            struct call_site {
+                u32 target;
+                u32 back;
+            };
+            std::vector<call_site> calls_;
+
+            code_writer c;
+            int exit_label_ = 0;
+            int head_label_ = 0;
+            int cur_block_ = 0;
+
+            flag_state fs_;
+            u32 regs_read_ = 0; // registers whose value at entry the code may read
+            u32 blk_def_ = 0; // registers the block has written on every path so far
+            std::uint8_t fl_used_ = 0;
+            std::uint8_t fl_set_ = 0;
+            int in_cond_ = 0;
+
+            // Scan
+            bool read_code(u32 addr, u32 &out);
+            void decode(u32 pc, dinst &d);
+            bool scan(u32 entry_key);
+            bool accelerated(u32 pc);
+            bool predicted_target(const dinst &d, u32 &value, bool &interworking);
+            void track(const dinst &d);
+
+            // State access
+            u32 pc_value(const dinst &d, bool word_aligned) const;
+            void get_reg(int r, const dinst &d, bool word_aligned = false);
+            void set_reg(int r);
+            void store_tflag_const(u32 v);
+            void store_tflag_bit0(u32 local);
+
+            // Flags
+            void push_c();
+            void push_v();
+            void mat_c();
+            void mat_v();
+            void mat();
+            void set_nz(u32 local);
+            void push_cond(u32 cond);
+
+            // Leaving
+            void add_n(int executed);
+            void count_exit(u32 slot);
+            void exit_at(int k, u32 pc, u32 slot);
+            void exit_dyn(int executed);
+            void goto_key(u32 key, int executed);
+            void goto_pc(u32 target, int executed);
+            void goto_return(u32 value_local, bool interworking, const dinst &d, int executed);
+            void goto_predicted(u32 value_local, const dinst &d, int executed);
+
+            // Instructions
+            snapshot save() const;
+            void restore(const snapshot &s);
+            bool sets_flags(const dinst &d) const;
+            bool carry_into_capture(const dinst &d) const;
+            bool push_shifter(const dinst &d, bool want_carry, shifter_carry &sc);
+            void push_host_ptr(bool write, int k, const dinst &d);
+            result gen_inst(const dinst &d, int k, const dinst *prev);
+            result gen_body(const dinst &d, int k);
+            result gen_dp(const dinst &d, int k);
+            result gen_multiply(const dinst &d);
+            result gen_single(const dinst &d, int k);
+            result gen_multiple(const dinst &d, int k);
+            result gen_branch(const dinst &d, int k);
+            result gen_extend(const dinst &d);
+            result gen_status(const dinst &d, int k);
+            void push_cpsr();
+            int standin_at(u32 pc);
+            void gen_standin(const block &b, int standin);
+            void gen_block(int index);
+        };
+
+        // ---------------------------------------------------------------
+        // Scan: which instructions, and which of them start a block
+        // ---------------------------------------------------------------
+
+        bool compiler::read_code(const u32 addr, u32 &out) {
+            if (const std::uint8_t *p = cpu_->mem_cache_->lookup(addr)) {
+                std::memcpy(&out, p, sizeof(out));
+                return true;
+            }
+
+            // Unlike ARMul_State::ReadCode this raises nothing: code that is
+            // not there is not compiled, and the interpreter faults on it when
+            // execution really gets there.
+            core *parent = cpu_->parent();
+            return parent && parent->read_code && parent->read_code(addr, &out);
+        }
+
+        void compiler::decode(const u32 pc, dinst &d) {
+            d.pc = pc;
+            d.w = 0;
+            d.idx = IDX_NONE;
+            d.size = thumb_ ? 2 : 4;
+            d.thumb = thumb_;
+            d.adr = false;
+            d.ends = false;
+
+            // The interpreter puts a hook instruction in front of a hooked
+            // address. Such an address ends compiled code, so the hook runs
+            // there as it always did.
+            if (!cpu_->hook_addrs.empty() && std::binary_search(cpu_->hook_addrs.begin(), cpu_->hook_addrs.end(), pc & ~1U)) {
+                return;
+            }
+
+            u32 word = 0;
+            if (!read_code(pc & ~3U, word)) {
+                return;
+            }
+
+            if (thumb_) {
+                const u32 t = GetThumbInstruction(word, pc);
+                u32 arm = 0;
+                u32 size = 0;
+                const ThumbDecodeStatus status = TranslateThumbInstruction(pc, word, &arm, &size);
+
+                if (status == ThumbDecodeStatus::BRANCH) {
+                    d.w = t;
+                    switch ((t & 0xF800) >> 11) {
+                    case 26:
+                    case 27:
+                        d.idx = IDX_T_BCOND;
+                        break;
+                    case 28:
+                        d.idx = IDX_T_B;
+                        break;
+                    case 29:
+                        d.idx = IDX_T_BLX1;
+                        break;
+                    case 30:
+                        d.idx = IDX_T_BL1;
+                        break;
+                    case 31:
+                        d.idx = IDX_T_BL2;
+                        break;
+                    default:
+                        break;
+                    }
+                    return;
+                }
+
+                if (status == ThumbDecodeStatus::UNDEFINED) {
+                    return;
+                }
+
+                d.w = arm;
+                d.adr = ((t & 0xF800) >> 11) == 20;
+            } else {
+                d.w = word;
+            }
+
+            int idx = 0;
+            if (decode_arm_instruction(d.w, &idx) == ARMDecodeStatus::SUCCESS) {
+                d.idx = static_cast<std::uint16_t>(idx);
+            }
+        }
+
+        // Whether the interpreter attaches its bulk loop step to a block that
+        // starts at `pc`: such a block stays interpreted. The interpreter's
+        // analyser reads code through a path that can fault, so it is only
+        // asked about a loop that is readable to its end: up to 24
+        // instructions that close with a BNE back to `pc`.
+        bool compiler::accelerated(const u32 pc) {
+            if (!thumb_) {
+                return false;
+            }
+
+            u32 at = pc;
+            for (int i = 0; i < 24; i++) {
+                dinst d;
+                decode(at, d);
+
+                if (d.idx == IDX_T_BCOND) {
+                    if (((d.w >> 8) & 15) != 1 || ((d.pc + 4 + t_bcond_imm(d.w)) & ~1U) != pc) {
+                        return false;
+                    }
+                    return interpreter_accelerates(cpu_, pc);
+                }
+
+                if (d.idx >= IDX_T_B || classify(d, nullptr).ends) {
+                    return false;
+                }
+                at += d.size;
+            }
+
+            return false;
+        }
+
+        // The word at a guest address, when it can be read without a fault.
+        static bool peek32(ARMul_State *cpu, const u32 address, u32 &out) {
+            if (const std::uint8_t *p = cpu->mem_cache_->lookup(address)) {
+                std::memcpy(&out, p, sizeof(out));
+                return true;
+            }
+            core *parent = cpu->parent();
+            return parent && parent->read_32bit && parent->read_32bit(address, &out);
+        }
+
+        // The target of the jump `d` makes, as the registers known so far
+        // suggest it.
+        bool compiler::predicted_target(const dinst &d, u32 &value, bool &interworking) {
+            const u32 w = d.w;
+            const int rm = w & 15;
+
+            switch (d.idx) {
+            case IDX_BX:
+            case IDX_BXJ:
+            case IDX_BLX_REG:
+                interworking = true;
+                if (rm == 15 || !known_.has(rm)) {
+                    return false;
+                }
+                value = known_.value[rm];
+                return true;
+
+            case IDX_CPY:
+            case IDX_MOV:
+                // mov pc, rm
+                interworking = false;
+                if (((w >> 12) & 15) != 15 || (w & (1U << 25)) || ((w >> 4) & 0xFF) != 0 || rm == 15 || !known_.has(rm)) {
+                    return false;
+                }
+                value = known_.value[rm];
+                return true;
+
+            case IDX_LDR:
+            case IDX_LDRCOND: {
+                // ldr pc, [rn, #imm]
+                interworking = true;
+                const int rn = (w >> 16) & 15;
+                if (((w >> 12) & 15) != 15 || ((w >> 24) & 15) != 5 || ((w >> 21) & 1)) {
+                    return false;
+                }
+                u32 base = 0;
+                if (rn == 15) {
+                    base = pc_value(d, true);
+                } else if (known_.has(rn)) {
+                    base = known_.value[rn];
+                } else {
+                    return false;
+                }
+                const u32 address = ((w >> 23) & 1) ? base + (w & 0xFFF) : base - (w & 0xFFF);
+                return peek32(cpu_, address, value);
+            }
+
+            default:
+                return false;
+            }
+        }
+
+        // Takes `d` into account in what the registers are known to hold.
+        void compiler::track(const dinst &d) {
+            const u32 w = d.w;
+            const int idx = d.idx;
+            const int rd = (w >> 12) & 15;
+            const int rn = (w >> 16) & 15;
+            const int rm = w & 15;
+            const bool always = (w >> 28) >= 14;
+
+            u32 written = 0xFFFF; // an instruction this does not know writes anything
+            bool learnt = false;
+            u32 value = 0;
+            int into = rd;
+
+            if (idx >= IDX_T_B) {
+                written = (idx == IDX_T_B || idx == IDX_T_BCOND) ? 0 : (1U << 14);
+            } else if (is_compare(idx) || is_msr(idx) || idx == IDX_PLD) {
+                written = 0;
+            } else if (is_dp_rd(idx)) {
+                written = 1U << rd;
+                const bool plain_register = !(w & (1U << 25)) && ((w >> 4) & 0xFF) == 0;
+                if (always && (idx == IDX_MOV || idx == IDX_CPY)) {
+                    if (w & (1U << 25)) {
+                        value = rotr32(w & 0xFF, ((w >> 8) & 15) * 2);
+                        learnt = true;
+                    } else if (plain_register && rm == 15) {
+                        value = pc_value(d, false);
+                        learnt = true;
+                    } else if (plain_register && known_.has(rm)) {
+                        value = known_.value[rm];
+                        learnt = true;
+                    }
+                } else if (always && idx == IDX_ADD && rn == 15 && (w & (1U << 25))) {
+                    // An address made from R15.
+                    value = pc_value(d, !d.thumb || d.adr) + rotr32(w & 0xFF, ((w >> 8) & 15) * 2);
+                    learnt = true;
+                }
+            } else if (is_multiply(idx)) {
+                written = (1U << rn) | ((idx == IDX_MUL || idx == IDX_MLA) ? 0 : (1U << rd));
+            } else if (idx == IDX_LDR || idx == IDX_LDRCOND || idx == IDX_LDRB || idx == IDX_STR || idx == IDX_STRB) {
+                const bool load = idx != IDX_STR && idx != IDX_STRB;
+                const bool offset_only = (((w >> 24) & 15) == 5 || ((w >> 24) & 15) == 7) && !((w >> 21) & 1);
+                written = (load ? (1U << rd) : 0) | (offset_only ? 0 : (1U << rn));
+                if (always && (idx == IDX_LDR) && ((w >> 24) & 15) == 5 && !((w >> 21) & 1) && (rn == 15 || known_.has(rn))) {
+                    const u32 base = rn == 15 ? pc_value(d, true) : known_.value[rn];
+                    learnt = peek32(cpu_, ((w >> 23) & 1) ? base + (w & 0xFFF) : base - (w & 0xFFF), value);
+                }
+            } else if (idx == IDX_LDRH || idx == IDX_STRH || idx == IDX_LDRSB || idx == IDX_LDRSH) {
+                const bool offset_only = ((w >> 24) & 15) == 1 && !((w >> 21) & 1);
+                written = (idx != IDX_STRH ? (1U << rd) : 0) | (offset_only ? 0 : (1U << rn));
+            } else if (idx == IDX_LDM || idx == IDX_STM) {
+                written = (idx == IDX_LDM ? (w & 0xFFFF) : 0) | (((w >> 21) & 1) ? (1U << rn) : 0);
+            } else if (idx == IDX_BBL || idx == IDX_BLX_REG || idx == IDX_BLX_IMM) {
+                written = 1U << 14;
+            } else if (idx == IDX_BX || idx == IDX_BXJ) {
+                written = 0;
+            } else if (idx == IDX_MRS || idx == IDX_CLZ || idx == IDX_SXTB || idx == IDX_SXTH || idx == IDX_UXTB || idx == IDX_UXTH) {
+                written = 1U << rd;
+            }
+
+            known_.valid &= ~written;
+            if (learnt && into != 15) {
+                known_.valid |= 1U << into;
+                known_.value[into] = value;
+            }
+        }
+
+        bool compiler::scan(const u32 entry_key) {
+            // A place to go on at. `copy`: reached through a call, so its code
+            // is taken even where another region has it already.
+            struct item {
+                u32 key;
+                bool copy;
+            };
+
+            std::map<u32, dinst> seen; // by key: an address may be read in both instruction sets
+            std::set<u32> leaders;
+            std::deque<item> work{ { entry_key, false } };
+            u32 copied = 0;
+
+            while (!work.empty() && seen.size() < limits_.max_region_insts && leaders.size() < limits_.max_region_blocks) {
+                const item from = work.front();
+                work.pop_front();
+
+                const bool copy = from.copy && copied < limits_.max_copied_insts;
+                if (from.key != entry_key && !copy && compiled_(from.key)) {
+                    // Somebody else's block: a branch there leaves the region.
+                    continue;
+                }
+
+                if (!leaders.insert(from.key).second || seen.count(from.key)) {
+                    // Known already; if it was inside a run of instructions,
+                    // being a leader now splits that run.
+                    continue;
+                }
+
+                thumb_ = from.key & 1;
+                known_ = known_regs();
+                u32 pc = from.key & ~1U;
+                const dinst *prev = nullptr;
+
+                for (u32 walked = 0; walked < limits_.max_block_insts; walked++) {
+                    const u32 key = key_of(pc, thumb_);
+                    if (seen.count(key)) {
+                        leaders.insert(key);
+                        break;
+                    }
+                    // A run of instructions is taken to its end even where
+                    // another region begins in the middle of it. Regions
+                    // begin wherever the interpreter happened to start a
+                    // block (a time slice that ended inside a loop will do),
+                    // and a loop cut in two there would leave compiled code
+                    // and come back once per turn.
+                    if (seen.size() >= limits_.max_region_insts) {
+                        break;
+                    }
+
+                    dinst d;
+                    decode(pc, d);
+                    flow f = classify(d, prev);
+                    d.ends = f.ends;
+                    dinst &kept = (seen[key] = d);
+                    if (from.copy) {
+                        copied++;
+                    }
+
+                    if (f.ends) {
+                        // A jump through a register or a word in memory goes,
+                        // by the look of the block, to this address.
+                        u32 guess = 0;
+                        bool interworking = false;
+                        if (!f.has_target && predicted_target(d, guess, interworking)) {
+                            f.has_target = true;
+                            f.target = interworking ? key_of_interworking(guess) : key_of(guess, thumb_);
+                        }
+
+                        // "mov lr, pc" in front of a jump is how ARM code
+                        // without BLX calls through a register.
+                        if (!thumb_ && !f.call && prev && prev->w == 0xE1A0E00FU && prev->pc + 4 == pc) {
+                            f.call = true;
+                        }
+
+                        const u32 next = key_of(pc + d.size, thumb_);
+                        if (f.has_target) {
+                            work.push_back({ f.target, from.copy || f.call });
+                            if (f.call) {
+                                if (calls_.size() < 256) {
+                                    calls_.push_back({ f.target, next });
+                                }
+                            } else if (!f.falls) {
+                                // A block that calls go to and that jumps on
+                                // (an import stub): whoever called it comes
+                                // back from where it jumps to.
+                                for (std::size_t q = 0, count = calls_.size(); q < count && calls_.size() < 256; q++) {
+                                    if (calls_[q].target == from.key) {
+                                        calls_.push_back({ f.target, calls_[q].back });
+                                    }
+                                }
+                            }
+                        }
+                        if (f.falls || f.call) {
+                            work.push_back({ next, from.copy });
+                        }
+                        break;
+                    }
+
+                    track(d);
+                    prev = &kept;
+                    pc += d.size;
+                }
+            }
+
+            for (const u32 leader : leaders) {
+                thumb_ = leader & 1;
+                if (!seen.count(leader) || accelerated(leader & ~1U)) {
+                    continue;
+                }
+
+                block b;
+                b.pc = leader & ~1U;
+                b.thumb = thumb_;
+                b.first = insts_.size();
+
+                u32 key = leader;
+                for (;;) {
+                    const auto it = seen.find(key);
+                    if (it == seen.end()) {
+                        break;
+                    }
+                    insts_.push_back(it->second);
+                    b.count++;
+                    if (it->second.ends) {
+                        break;
+                    }
+                    key = key_of(it->second.pc + it->second.size, thumb_);
+                    if (leaders.count(key)) {
+                        break;
+                    }
+                }
+
+                block_of_key_[leader] = static_cast<int>(blocks_.size());
+                max_pass_ += static_cast<u32>(b.count);
+                blocks_.push_back(b);
+            }
+
+            return block_of_key_.count(entry_key) != 0;
+        }
+
+        // ---------------------------------------------------------------
+        // State access
+        // ---------------------------------------------------------------
+
+        // What reading R15 gives: CHECK_READ_REG15 and CHECK_READ_REG15_WA.
+        u32 compiler::pc_value(const dinst &d, const bool word_aligned) const {
+            return (word_aligned ? (d.pc & ~3U) : (d.pc & ~1U)) + 2 * d.size;
+        }
+
+        void compiler::get_reg(const int r, const dinst &d, const bool word_aligned) {
+            if (r == 15) {
+                c.i32c(pc_value(d, word_aligned));
+                return;
+            }
+            if (!(blk_def_ & (1U << r))) {
+                regs_read_ |= 1U << r;
+            }
+            c.get(L_R0 + r);
+        }
+
+        // Pops the value: into the register's local and into the state.
+        void compiler::set_reg(const int r) {
+            c.set(L_R0 + r);
+            c.get(L_STATE);
+            c.get(L_R0 + r);
+            c.i32_store(4 * r);
+            if (!in_cond_) {
+                blk_def_ |= 1U << r;
+            }
+        }
+
+        void compiler::store_tflag_const(const u32 v) {
+            c.get(L_STATE);
+            c.i32c(v);
+            c.i32_store(at_.tflag - at_.reg);
+        }
+
+        void compiler::store_tflag_bit0(const u32 local) {
+            c.get(L_STATE);
+            c.get(local);
+            c.i32c(1);
+            c.o(op::I32_AND);
+            c.i32_store(at_.tflag - at_.reg);
+        }
+
+        // ---------------------------------------------------------------
+        // Flags
+        // ---------------------------------------------------------------
+
+        void compiler::push_c() {
+            switch (fs_.c) {
+            case flag_state::SUB:
+                c.get(L_FA);
+                c.get(L_FB);
+                c.o(op::I32_GE_U);
+                break;
+            case flag_state::ADD:
+                c.get(L_FR);
+                c.get(L_FA);
+                c.o(op::I32_LT_U);
+                break;
+            case flag_state::BIT:
+                c.get(L_FS);
+                if (fs_.cbit) {
+                    c.i32c(fs_.cbit);
+                    c.o(op::I32_SHR_U);
+                }
+                c.i32c(1);
+                c.o(op::I32_AND);
+                break;
+            default:
+                fl_used_ |= F_C;
+                c.get(L_FC);
+                break;
+            }
+        }
+
+        void compiler::push_v() {
+            switch (fs_.v) {
+            case flag_state::SUB:
+                c.get(L_FA);
+                c.get(L_FB);
+                c.o(op::I32_XOR);
+                c.get(L_FA);
+                c.get(L_FR);
+                c.o(op::I32_XOR);
+                c.o(op::I32_AND);
+                c.i32c(31);
+                c.o(op::I32_SHR_U);
+                break;
+            case flag_state::ADD:
+                c.get(L_FA);
+                c.get(L_FR);
+                c.o(op::I32_XOR);
+                c.get(L_FB);
+                c.get(L_FR);
+                c.o(op::I32_XOR);
+                c.o(op::I32_AND);
+                c.i32c(31);
+                c.o(op::I32_SHR_U);
+                break;
+            default:
+                fl_used_ |= F_V;
+                c.get(L_FV);
+                break;
+            }
+        }
+
+        void compiler::mat_c() {
+            if (fs_.c != flag_state::MAT) {
+                push_c();
+                c.set(L_FC);
+                fs_.c = flag_state::MAT;
+            }
+        }
+
+        void compiler::mat_v() {
+            if (fs_.v != flag_state::MAT) {
+                push_v();
+                c.set(L_FV);
+                fs_.v = flag_state::MAT;
+            }
+        }
+
+        void compiler::mat() {
+            mat_c();
+            mat_v();
+        }
+
+        void compiler::set_nz(const u32 local) {
+            c.get(local);
+            c.tee(L_FN);
+            c.set(L_FZ);
+            fl_set_ |= F_N | F_Z;
+        }
+
+        // Pushes a value that is non-zero when the condition holds.
+        void compiler::push_cond(const u32 cond) {
+            const bool cmp = fs_.cmp;
+            const auto compare = [&](const std::uint8_t opcode) {
+                c.get(L_FA);
+                c.get(L_FB);
+                c.o(opcode);
+            };
+            const auto n_is_v = [&](const bool equal) {
+                fl_used_ |= F_N;
+                c.get(L_FN);
+                c.i32c(31);
+                c.o(op::I32_SHR_U);
+                push_v();
+                c.o(equal ? op::I32_EQ : op::I32_NE);
+            };
+            const auto z_clear = [&]() {
+                fl_used_ |= F_Z;
+                c.get(L_FZ);
+                c.i32c(0);
+                c.o(op::I32_NE);
+            };
+            const auto z_set = [&]() {
+                fl_used_ |= F_Z;
+                c.get(L_FZ);
+                c.o(op::I32_EQZ);
+            };
+
+            switch (cond) {
+            case 0: // EQ
+                z_set();
+                break;
+            case 1: // NE
+                z_clear();
+                break;
+            case 2: // CS
+                push_c();
+                break;
+            case 3: // CC
+                push_c();
+                c.o(op::I32_EQZ);
+                break;
+            case 4: // MI
+                fl_used_ |= F_N;
+                c.get(L_FN);
+                c.i32c(0);
+                c.o(op::I32_LT_S);
+                break;
+            case 5: // PL
+                fl_used_ |= F_N;
+                c.get(L_FN);
+                c.i32c(0);
+                c.o(op::I32_GE_S);
+                break;
+            case 6: // VS
+                push_v();
+                break;
+            case 7: // VC
+                push_v();
+                c.o(op::I32_EQZ);
+                break;
+            case 8: // HI
+                if (cmp) {
+                    compare(op::I32_GT_U);
+                } else {
+                    push_c();
+                    z_clear();
+                    c.o(op::I32_AND);
+                }
+                break;
+            case 9: // LS
+                if (cmp) {
+                    compare(op::I32_LE_U);
+                } else {
+                    push_c();
+                    c.o(op::I32_EQZ);
+                    z_set();
+                    c.o(op::I32_OR);
+                }
+                break;
+            case 10: // GE
+                if (cmp) {
+                    compare(op::I32_GE_S);
+                } else {
+                    n_is_v(true);
+                }
+                break;
+            case 11: // LT
+                if (cmp) {
+                    compare(op::I32_LT_S);
+                } else {
+                    n_is_v(false);
+                }
+                break;
+            case 12: // GT
+                if (cmp) {
+                    compare(op::I32_GT_S);
+                } else {
+                    n_is_v(true);
+                    z_clear();
+                    c.o(op::I32_AND);
+                }
+                break;
+            default: // LE
+                if (cmp) {
+                    compare(op::I32_LE_S);
+                } else {
+                    n_is_v(false);
+                    z_set();
+                    c.o(op::I32_OR);
+                }
+                break;
+            }
+        }
+
+        // ---------------------------------------------------------------
+        // Leaving a block
+        // ---------------------------------------------------------------
+
+        // A block takes its whole length off the budget where it starts.
+        // Where it is left after `executed` instructions instead, the rest
+        // goes back.
+        void compiler::add_n(const int executed) {
+            const int unused = static_cast<int>(blocks_[cur_block_].count) - executed;
+            if (unused) {
+                c.get(L_REM);
+                c.i32c(static_cast<u32>(unused));
+                c.o(op::I32_ADD);
+                c.set(L_REM);
+            }
+        }
+
+        void compiler::count_exit(const u32 slot) {
+            if (limits_.count_exits && slot < EXIT_SLOTS) {
+                const u32 addr = at_.exit_counts + 4 * slot;
+                c.i32c(0);
+                c.i32c(0);
+                c.i32_load(addr);
+                c.i32c(1);
+                c.o(op::I32_ADD);
+                c.i32_store(addr);
+            }
+        }
+
+        // Back to the interpreter in front of the block's instruction k, with
+        // nothing of that instruction done.
+        void compiler::exit_at(const int k, const u32 pc, const u32 slot) {
+            const flag_state saved = fs_;
+            mat();
+            fs_ = saved;
+
+            count_exit(slot);
+            add_n(k);
+            c.i32c(pc);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+        }
+
+        // Out with the new Reg[15] in L_XPC.
+        void compiler::exit_dyn(const int executed) {
+            mat();
+            add_n(executed);
+            c.br_label(exit_label_);
+        }
+
+        // On to the block with this key, inside the region when it is there.
+        void compiler::goto_key(const u32 key, const int executed) {
+            mat();
+            add_n(executed);
+
+            // The state's Thumb flag is that of the running block at all
+            // times, so that every way out finds it right.
+            const bool to_thumb = key & 1;
+            if (to_thumb != thumb_) {
+                store_tflag_const(to_thumb ? 1 : 0);
+            }
+
+            const auto it = block_of_key_.find(key);
+            if (it == block_of_key_.end()) {
+                c.i32c(key & ~1U);
+                c.set(L_XPC);
+                c.br_label(exit_label_);
+                return;
+            }
+
+            const int to = it->second;
+            if (to > cur_block_) {
+                c.br_label(blocks_[to].label);
+                return;
+            }
+
+            // Backwards, round the loop, unless the processor was told to
+            // stop meanwhile: another thread does that by setting the budget
+            // in the state to zero.
+            c.get(L_STATE);
+            c.i64_load(at_.num_to_execute - at_.reg);
+            c.o(op::I64_EQZ);
+            c.if_();
+            c.i32c(key & ~1U);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+            c.end();
+
+            c.i32c(static_cast<u32>(to));
+            c.set(L_BLK);
+            c.br_label(head_label_);
+        }
+
+        // The same for an address in the running block's instruction set.
+        void compiler::goto_pc(const u32 target, const int executed) {
+            goto_key(key_of(target, thumb_), executed);
+        }
+
+        // A jump to an address in a register or from the stack is, more often
+        // than not, a function going back to its caller. Where the region has
+        // the function and callers of it, the address is compared with their
+        // return addresses first, and a match goes on inside the region
+        // instead of leaving it. `value_local` holds the address as the
+        // instruction got it; an interworking jump takes the instruction set
+        // from its bit 0, so only an address that stays in this one matches.
+        void compiler::goto_return(const u32 value_local, const bool interworking, const dinst &d, const int executed) {
+            // The function this instruction is in starts, as far as anyone
+            // can tell, at the nearest call target at or below it.
+            const u32 here = key_of(d.pc, thumb_);
+            u32 function = 0;
+            bool found = false;
+            for (const call_site &site : calls_) {
+                if ((site.target & 1) == (here & 1) && site.target <= here && (!found || site.target > function)
+                    && block_of_key_.count(site.target)) {
+                    function = site.target;
+                    found = true;
+                }
+            }
+            if (!found) {
+                return;
+            }
+
+            mat();
+            int compared = 0;
+            for (const call_site &site : calls_) {
+                // A jump that keeps the instruction set can only go back to a
+                // caller in the same one.
+                if (site.target != function || !block_of_key_.count(site.back) || compared >= 3
+                    || (!interworking && (site.back & 1) != (here & 1))) {
+                    continue;
+                }
+                bool again = false;
+                for (const call_site &before : calls_) {
+                    if (&before == &site) {
+                        break;
+                    }
+                    again = again || (before.target == function && before.back == site.back);
+                }
+                if (again) {
+                    continue;
+                }
+
+                c.get(value_local);
+                if (interworking) {
+                    c.i32c(site.back);
+                } else {
+                    c.i32c(thumb_ ? ~1U : ~3U);
+                    c.o(op::I32_AND);
+                    c.i32c(site.back & ~1U);
+                }
+                c.o(op::I32_EQ);
+                c.if_();
+                goto_key(site.back, executed);
+                c.end();
+                compared++;
+            }
+        }
+
+        // The jump's target as the block suggests it (see known_regs): when
+        // that block is in the region and the real target is the same, on
+        // inside the region.
+        void compiler::goto_predicted(const u32 value_local, const dinst &d, const int executed) {
+            u32 guess = 0;
+            bool interworking = false;
+            if (!predicted_target(d, guess, interworking)) {
+                return;
+            }
+            const u32 key = interworking ? key_of_interworking(guess) : key_of(guess, thumb_);
+            if (!block_of_key_.count(key)) {
+                return;
+            }
+
+            mat();
+            c.get(value_local);
+            c.i32c(guess);
+            c.o(op::I32_EQ);
+            c.if_();
+            goto_key(key, executed);
+            c.end();
+        }
+
+        // ---------------------------------------------------------------
+        // Instructions
+        // ---------------------------------------------------------------
+
+        compiler::snapshot compiler::save() const {
+            return { c.d.size(), c.depth, fs_, regs_read_, blk_def_, fl_used_, fl_set_, in_cond_ };
+        }
+
+        void compiler::restore(const snapshot &s) {
+            c.d.resize(s.size);
+            c.depth = s.depth;
+            fs_ = s.fs;
+            regs_read_ = s.regs_read;
+            blk_def_ = s.blk_def;
+            fl_used_ = s.fl_used;
+            fl_set_ = s.fl_set;
+            in_cond_ = s.in_cond;
+        }
+
+        bool compiler::sets_flags(const dinst &d) const {
+            if (is_compare(d.idx)) {
+                return true;
+            }
+            if (d.idx == IDX_CPY) {
+                return false;
+            }
+            if (is_msr(d.idx)) {
+                return true;
+            }
+            return (is_dp_rd(d.idx) || is_multiply(d.idx)) && ((d.w >> 20) & 1);
+        }
+
+        // An instruction that reads C and then captures new operands for C
+        // and V: the old C has to be in its local first.
+        bool compiler::carry_into_capture(const dinst &d) const {
+            if (!sets_flags(d) || is_multiply(d.idx) || is_msr(d.idx)) {
+                return false;
+            }
+            if (d.idx == IDX_ADC || d.idx == IDX_SBC || d.idx == IDX_RSC) {
+                return true;
+            }
+            const u32 w = d.w;
+            const bool rrx = !(w & (1U << 25)) && ((w >> 4) & 0xFF) != 0 && ((w >> 4) & 7) == 6 && ((w >> 7) & 31) == 0;
+            return rrx;
+        }
+
+        // Pushes the shifter operand of a data processing instruction. With
+        // want_carry it also says where the shifter's carry out is.
+        bool compiler::push_shifter(const dinst &d, const bool want_carry, shifter_carry &sc) {
+            const u32 w = d.w;
+            sc = shifter_carry();
+
+            if (w & (1U << 25)) {
+                const u32 rot = (w >> 8) & 15;
+                const u32 v = rotr32(w & 0xFF, rot * 2);
+                c.i32c(v);
+                if (rot) {
+                    sc.k = shifter_carry::CONST;
+                    sc.v = v >> 31;
+                }
+                return true;
+            }
+
+            const int rm = w & 15;
+            if (((w >> 4) & 0xFF) == 0) {
+                get_reg(rm, d);
+                return true;
+            }
+
+            const u32 type = (w >> 5) & 3;
+            const auto capture = [&](const u32 bit) {
+                if (want_carry) {
+                    c.tee(L_FS);
+                    sc.k = shifter_carry::BIT;
+                    sc.v = bit;
+                }
+            };
+
+            if (!(w & 0x10)) {
+                const u32 imm = (w >> 7) & 31;
+                switch (type) {
+                case 0: // LSL #imm, imm != 0
+                    get_reg(rm, d);
+                    capture(32 - imm);
+                    c.i32c(imm);
+                    c.o(op::I32_SHL);
+                    break;
+                case 1: // LSR #imm, 0 means 32
+                    if (imm == 0) {
+                        if (want_carry) {
+                            get_reg(rm, d);
+                            c.set(L_FS);
+                            sc.k = shifter_carry::BIT;
+                            sc.v = 31;
+                        }
+                        c.i32c(0);
+                    } else {
+                        get_reg(rm, d);
+                        capture(imm - 1);
+                        c.i32c(imm);
+                        c.o(op::I32_SHR_U);
+                    }
+                    break;
+                case 2: // ASR #imm, 0 means 32
+                    get_reg(rm, d);
+                    capture(imm ? imm - 1 : 31);
+                    c.i32c(imm ? imm : 31);
+                    c.o(op::I32_SHR_S);
+                    break;
+                default: // ROR #imm, 0 is RRX
+                    if (imm == 0) {
+                        push_c();
+                        c.i32c(31);
+                        c.o(op::I32_SHL);
+                        get_reg(rm, d);
+                        capture(0);
+                        c.i32c(1);
+                        c.o(op::I32_SHR_U);
+                        c.o(op::I32_OR);
+                    } else {
+                        get_reg(rm, d);
+                        capture(imm - 1);
+                        c.i32c(imm);
+                        c.o(op::I32_ROTR);
+                    }
+                    break;
+                }
+                return true;
+            }
+
+            if (w & 0x80) {
+                return false; // no shifter operand has this form
+            }
+
+            // Shift by a register: only its low byte counts, and counts of 32
+            // and more have results of their own. L_T0 is the count; the wide
+            // intermediate keeps the bit that falls out as the carry.
+            const int rs = (w >> 8) & 15;
+            get_reg(rs, d);
+            c.i32c(0xFF);
+            c.o(op::I32_AND);
+            c.set(L_T0);
+
+            const auto clamped_count = [&](const u32 most) {
+                c.get(L_T0);
+                c.i32c(most);
+                c.get(L_T0);
+                c.i32c(most);
+                c.o(op::I32_LT_U);
+                c.select();
+                c.o(op::I64_EXTEND_I32_U);
+            };
+            // The carry: the flag as it was for a count of zero, else the bit
+            // just pushed.
+            const auto carry_unless_zero = [&]() {
+                c.set(L_T2);
+                push_c();
+                c.get(L_T2);
+                c.get(L_T0);
+                c.o(op::I32_EQZ);
+                c.select();
+                c.set(L_T1);
+                sc.k = shifter_carry::LOCAL;
+                sc.v = L_T1;
+            };
+
+            switch (type) {
+            case 0: // LSL: (rm as 64 bits) << min(count, 33); bit 32 is the carry
+                get_reg(rm, d);
+                c.o(op::I64_EXTEND_I32_U);
+                clamped_count(33);
+                c.o(op::I64_SHL);
+                c.set(L_L0);
+                if (want_carry) {
+                    c.get(L_L0);
+                    c.i64c(32);
+                    c.o(op::I64_SHR_U);
+                    c.o(op::I32_WRAP_I64);
+                    c.i32c(1);
+                    c.o(op::I32_AND);
+                    carry_unless_zero();
+                }
+                c.get(L_L0);
+                c.o(op::I32_WRAP_I64);
+                break;
+            case 1: // LSR: (rm << 1) >> min(count, 63); bit 0 is the carry
+                get_reg(rm, d);
+                c.o(op::I64_EXTEND_I32_U);
+                c.i64c(1);
+                c.o(op::I64_SHL);
+                clamped_count(63);
+                c.o(op::I64_SHR_U);
+                c.set(L_L0);
+                if (want_carry) {
+                    c.get(L_L0);
+                    c.o(op::I32_WRAP_I64);
+                    c.i32c(1);
+                    c.o(op::I32_AND);
+                    carry_unless_zero();
+                }
+                c.get(L_L0);
+                c.i64c(1);
+                c.o(op::I64_SHR_U);
+                c.o(op::I32_WRAP_I64);
+                break;
+            case 2: // ASR: the same with the sign, count at most 33
+                get_reg(rm, d);
+                c.o(op::I64_EXTEND_I32_S);
+                c.i64c(1);
+                c.o(op::I64_SHL);
+                clamped_count(33);
+                c.o(op::I64_SHR_S);
+                c.set(L_L0);
+                if (want_carry) {
+                    c.get(L_L0);
+                    c.o(op::I32_WRAP_I64);
+                    c.i32c(1);
+                    c.o(op::I32_AND);
+                    carry_unless_zero();
+                }
+                c.get(L_L0);
+                c.i64c(1);
+                c.o(op::I64_SHR_S);
+                c.o(op::I32_WRAP_I64);
+                break;
+            default: // ROR: by count mod 32; the carry is the result's top bit
+                get_reg(rm, d);
+                c.get(L_T0);
+                c.o(op::I32_ROTR);
+                if (want_carry) {
+                    // Not through L_FS: the flag as it was may still be a bit of it.
+                    c.tee(L_A);
+                    c.i32c(31);
+                    c.o(op::I32_SHR_U);
+                    carry_unless_zero();
+                    c.get(L_A);
+                }
+                break;
+            }
+            return true;
+        }
+
+        // Pushes the host address of the guest address in L_A, as the
+        // interpreter's TLB gives it. On a miss the helper does what the
+        // interpreter's slow path does to fill the TLB; where that finds no
+        // page, the interpreter gets the instruction (and raises the fault).
+        //
+        // (Remembering the last pages in locals, in front of the TLB, was
+        // tried: no faster where it hit, and slower where two pointers took
+        // turns at one slot.)
+        void compiler::push_host_ptr(const bool write, const int k, const dinst &d) {
+            const u32 bits = at_.page_bits;
+            const u32 mask = (1U << bits) - 1;
+
+            c.get(L_A);
+            c.i32c(bits - 4);
+            c.o(op::I32_SHR_U);
+            c.i32c(0x1FF0);
+            c.o(op::I32_AND);
+            c.tee(L_P);
+            c.i32_load(at_.tlb + (write ? 4 : 0));
+            c.get(L_A);
+            c.i32c(~mask);
+            c.o(op::I32_AND);
+            c.o(op::I32_EQ);
+            c.if_(T_I32);
+            {
+                c.get(L_P);
+                c.i32_load(at_.tlb + 12);
+                c.get(L_A);
+                c.i32c(mask);
+                c.o(op::I32_AND);
+                c.o(op::I32_ADD);
+            }
+            c.else_();
+            {
+                c.i32c(at_.cpu);
+                c.get(L_A);
+                c.call(FUNC_HELPER);
+                c.tee(L_P);
+                c.o(op::I32_EQZ);
+                c.if_();
+                exit_at(k, d.pc, EXIT_FAULT);
+                c.end();
+                c.get(L_P);
+            }
+            c.end();
+        }
+
+        result compiler::gen_dp(const dinst &d, const int k) {
+            const u32 w = d.w;
+            const int idx = d.idx;
+            const int rn = (w >> 16) & 15;
+            const int rd = (w >> 12) & 15;
+            const bool compare = is_compare(idx);
+            const bool s = sets_flags(d);
+            const bool to_pc = !compare && rd == 15;
+
+            if (to_pc && idx != IDX_CPY && ((w >> 20) & 1)) {
+                return R_UNSUP; // a return from an exception
+            }
+
+            // Rn as the handler reads it: R15 is the instruction's address
+            // plus two instructions; ADD alone reads it word-aligned (always
+            // in ARM, in Thumb only as "ADD Rd, PC, #imm").
+            const auto push_rn = [&]() {
+                get_reg(rn, d, idx == IDX_ADD && (!thumb_ || d.adr));
+            };
+
+            shifter_carry sc;
+            // Leaves the result in the register (or in L_XPC), or in L_FR for
+            // a compare.
+            const auto finish = [&](const u32 result_local) {
+                if (compare) {
+                    c.set(result_local);
+                } else if (to_pc) {
+                    c.set(L_XPC);
+                } else if (s) {
+                    c.tee(result_local);
+                    set_reg(rd);
+                } else {
+                    set_reg(rd);
+                }
+            };
+
+            switch (idx) {
+            case IDX_SUB:
+            case IDX_CMP:
+            case IDX_RSB:
+            case IDX_ADD:
+            case IDX_CMN: {
+                const bool sub = idx != IDX_ADD && idx != IDX_CMN;
+                if (idx == IDX_RSB) {
+                    if (!push_shifter(d, false, sc)) {
+                        return R_UNSUP;
+                    }
+                    if (s) {
+                        c.tee(L_FA);
+                    }
+                    push_rn();
+                } else {
+                    push_rn();
+                    if (s) {
+                        c.tee(L_FA);
+                    }
+                    if (!push_shifter(d, false, sc)) {
+                        return R_UNSUP;
+                    }
+                }
+                if (s) {
+                    c.tee(L_FB);
+                }
+                c.o(sub ? op::I32_SUB : op::I32_ADD);
+                finish(L_FR);
+                if (s) {
+                    set_nz(L_FR);
+                    fs_.c = fs_.v = sub ? flag_state::SUB : flag_state::ADD;
+                    fs_.cmp = sub;
+                    fl_set_ |= F_C | F_V;
+                }
+                break;
+            }
+
+            case IDX_ADC:
+            case IDX_SBC:
+            case IDX_RSC: {
+                // AddWithCarry(a, b, C) with a = Rn or ~Rn and b = the
+                // shifter operand or its complement.
+                if (s) {
+                    push_rn();
+                    if (idx == IDX_RSC) {
+                        c.i32c(~0U);
+                        c.o(op::I32_XOR);
+                    }
+                    c.tee(L_FA);
+                    c.o(op::I64_EXTEND_I32_U);
+                    if (!push_shifter(d, false, sc)) {
+                        return R_UNSUP;
+                    }
+                    if (idx == IDX_SBC) {
+                        c.i32c(~0U);
+                        c.o(op::I32_XOR);
+                    }
+                    c.tee(L_FB);
+                    c.o(op::I64_EXTEND_I32_U);
+                    c.o(op::I64_ADD);
+                    push_c(); // in its local: see carry_into_capture
+                    c.o(op::I64_EXTEND_I32_U);
+                    c.o(op::I64_ADD);
+                    c.tee(L_L0);
+                    c.o(op::I32_WRAP_I64);
+                    finish(L_FR);
+                    set_nz(L_FR);
+                    c.get(L_L0);
+                    c.i64c(32);
+                    c.o(op::I64_SHR_U);
+                    c.o(op::I32_WRAP_I64);
+                    c.set(L_FC);
+                    fs_.c = flag_state::MAT;
+                    fs_.v = flag_state::ADD;
+                    fs_.cmp = false;
+                    fl_set_ |= F_C | F_V;
+                } else {
+                    push_rn();
+                    if (idx == IDX_RSC) {
+                        c.i32c(~0U);
+                        c.o(op::I32_XOR);
+                    }
+                    if (!push_shifter(d, false, sc)) {
+                        return R_UNSUP;
+                    }
+                    if (idx == IDX_SBC) {
+                        c.i32c(~0U);
+                        c.o(op::I32_XOR);
+                    }
+                    c.o(op::I32_ADD);
+                    push_c();
+                    c.o(op::I32_ADD);
+                    finish(L_FR);
+                }
+                break;
+            }
+
+            default: {
+                // The logical ones: N and Z of the result, C of the shifter.
+                const bool has_rn = idx != IDX_MOV && idx != IDX_MVN && idx != IDX_CPY;
+                if (has_rn) {
+                    push_rn();
+                }
+                if (!push_shifter(d, s, sc)) {
+                    return R_UNSUP;
+                }
+                switch (idx) {
+                case IDX_AND:
+                case IDX_TST:
+                    c.o(op::I32_AND);
+                    break;
+                case IDX_EOR:
+                case IDX_TEQ:
+                    c.o(op::I32_XOR);
+                    break;
+                case IDX_ORR:
+                    c.o(op::I32_OR);
+                    break;
+                case IDX_BIC:
+                    c.i32c(~0U);
+                    c.o(op::I32_XOR);
+                    c.o(op::I32_AND);
+                    break;
+                case IDX_MVN:
+                    c.i32c(~0U);
+                    c.o(op::I32_XOR);
+                    break;
+                default: // MOV, CPY
+                    break;
+                }
+                finish(L_T2);
+                if (s) {
+                    set_nz(L_T2);
+                    switch (sc.k) {
+                    case shifter_carry::CONST:
+                        c.i32c(sc.v);
+                        c.set(L_FC);
+                        fs_.c = flag_state::MAT;
+                        break;
+                    case shifter_carry::BIT:
+                        fs_.c = flag_state::BIT;
+                        fs_.cbit = static_cast<std::uint8_t>(sc.v);
+                        break;
+                    case shifter_carry::LOCAL:
+                        c.get(sc.v);
+                        c.set(L_FC);
+                        fs_.c = flag_state::MAT;
+                        break;
+                    default:
+                        break;
+                    }
+                    if (sc.k != shifter_carry::SAME) {
+                        fl_set_ |= F_C;
+                    }
+                    fs_.cmp = false;
+                }
+                break;
+            }
+            }
+
+            if (to_pc) {
+                goto_return(L_XPC, false, d, k + 1);
+                goto_predicted(L_XPC, d, k + 1);
+                exit_dyn(k + 1);
+                return R_END;
+            }
+            return R_OK;
+        }
+
+        result compiler::gen_multiply(const dinst &d) {
+            const u32 w = d.w;
+            const int rm = w & 15;
+            const int rs = (w >> 8) & 15;
+            const int r12 = (w >> 12) & 15; // Rn of MLA, RdLo of the long ones
+            const int r16 = (w >> 16) & 15; // Rd, RdHi
+            const bool s = (w >> 20) & 1;
+
+            if (rm == 15 || rs == 15 || r16 == 15) {
+                return R_UNSUP;
+            }
+
+            if (d.idx == IDX_MUL || d.idx == IDX_MLA) {
+                if (d.idx == IDX_MLA && r12 == 15) {
+                    return R_UNSUP;
+                }
+                get_reg(rm, d);
+                get_reg(rs, d);
+                c.o(op::I32_MUL);
+                if (d.idx == IDX_MLA) {
+                    get_reg(r12, d);
+                    c.o(op::I32_ADD);
+                }
+                set_reg(r16);
+                if (s) {
+                    set_nz(L_R0 + r16);
+                    fs_.cmp = false;
+                }
+                return R_OK;
+            }
+
+            if (r12 == 15 || r12 == r16) {
+                return R_UNSUP;
+            }
+
+            const bool is_signed = d.idx == IDX_SMULL || d.idx == IDX_SMLAL;
+            const std::uint8_t extend = is_signed ? op::I64_EXTEND_I32_S : op::I64_EXTEND_I32_U;
+            get_reg(rm, d);
+            c.o(extend);
+            get_reg(rs, d);
+            c.o(extend);
+            c.o(op::I64_MUL);
+            if (d.idx == IDX_UMLAL || d.idx == IDX_SMLAL) {
+                get_reg(r16, d);
+                c.o(op::I64_EXTEND_I32_U);
+                c.i64c(32);
+                c.o(op::I64_SHL);
+                get_reg(r12, d);
+                c.o(op::I64_EXTEND_I32_U);
+                c.o(op::I64_OR);
+                c.o(op::I64_ADD);
+            }
+            c.set(L_L0);
+            c.get(L_L0);
+            c.i64c(32);
+            c.o(op::I64_SHR_U);
+            c.o(op::I32_WRAP_I64);
+            set_reg(r16);
+            c.get(L_L0);
+            c.o(op::I32_WRAP_I64);
+            set_reg(r12);
+            if (s) {
+                // N is the high word's sign, Z needs both words zero.
+                c.get(L_R0 + r16);
+                c.set(L_FN);
+                c.get(L_R0 + r16);
+                c.get(L_R0 + r12);
+                c.o(op::I32_OR);
+                c.set(L_FZ);
+                fl_set_ |= F_N | F_Z;
+                fs_.cmp = false;
+            }
+            return R_OK;
+        }
+
+        // LDR, LDRB, STR, STRB and the halfword and signed loads and stores.
+        result compiler::gen_single(const dinst &d, const int k) {
+            const u32 w = d.w;
+            const int idx = d.idx;
+            const int rn = (w >> 16) & 15;
+            const int rd = (w >> 12) & 15;
+            const int rm = w & 15;
+            const bool up = (w >> 23) & 1;
+            const bool misc = idx == IDX_LDRH || idx == IDX_STRH || idx == IDX_LDRSB || idx == IDX_LDRSH;
+            const bool load = idx != IDX_STR && idx != IDX_STRB && idx != IDX_STRH;
+            const u32 top = (w >> 24) & 15;
+
+            // The addressing mode, as GetAddressingOp() picks it.
+            bool pre = false;
+            bool writeback = false;
+            bool reg_offset = false;
+            u32 imm = 0;
+            u32 shift_type = 0;
+            u32 shift_imm = 0;
+
+            if (misc) {
+                const u32 form = (w >> 21) & 3; // bit 22: immediate, bit 21: write back
+                if (top == 1) {
+                    pre = true;
+                    writeback = form & 1;
+                    reg_offset = !(form & 2);
+                } else if (top == 0 && !(form & 1)) {
+                    writeback = true;
+                    reg_offset = !(form & 2);
+                } else {
+                    return R_UNSUP;
+                }
+                imm = ((w >> 4) & 0xF0) | (w & 15);
+            } else {
+                const bool wbit = (w >> 21) & 1;
+                switch (top) {
+                case 5:
+                    pre = true;
+                    writeback = wbit;
+                    break;
+                case 4:
+                    if (wbit) {
+                        return R_UNSUP;
+                    }
+                    writeback = true;
+                    break;
+                case 7:
+                    pre = true;
+                    writeback = wbit;
+                    reg_offset = true;
+                    break;
+                case 6:
+                    if (wbit) {
+                        return R_UNSUP;
+                    }
+                    writeback = true;
+                    reg_offset = true;
+                    break;
+                default:
+                    return R_UNSUP;
+                }
+                imm = w & 0xFFF;
+                if (reg_offset) {
+                    if (w & 0x10) {
+                        return R_UNSUP;
+                    }
+                    shift_type = (w >> 5) & 3;
+                    shift_imm = (w >> 7) & 31;
+                    if (shift_type == 3 && shift_imm == 0) {
+                        return R_UNSUP; // RRX
+                    }
+                }
+            }
+
+            if ((reg_offset && rm == 15) || (writeback && rn == 15)) {
+                return R_UNSUP;
+            }
+            if (rd == 15 && idx != IDX_LDR && idx != IDX_LDRCOND && idx != IDX_STR) {
+                return R_UNSUP;
+            }
+
+            const auto push_offset = [&]() {
+                if (!reg_offset) {
+                    c.i32c(imm);
+                    return;
+                }
+                if (misc || (shift_type == 0 && shift_imm == 0)) {
+                    get_reg(rm, d);
+                    return;
+                }
+                switch (shift_type) {
+                case 0:
+                    get_reg(rm, d);
+                    c.i32c(shift_imm);
+                    c.o(op::I32_SHL);
+                    break;
+                case 1:
+                    if (shift_imm == 0) {
+                        c.i32c(0);
+                    } else {
+                        get_reg(rm, d);
+                        c.i32c(shift_imm);
+                        c.o(op::I32_SHR_U);
+                    }
+                    break;
+                case 2:
+                    get_reg(rm, d);
+                    c.i32c(shift_imm ? shift_imm : 31);
+                    c.o(op::I32_SHR_S);
+                    break;
+                default:
+                    get_reg(rm, d);
+                    c.i32c(shift_imm);
+                    c.o(op::I32_ROTR);
+                    break;
+                }
+            };
+            const bool zero_offset = !reg_offset && imm == 0;
+            const auto apply_offset = [&]() {
+                if (!zero_offset) {
+                    push_offset();
+                    c.o(up ? op::I32_ADD : op::I32_SUB);
+                }
+            };
+
+            // The address. R15 as a base reads word-aligned.
+            get_reg(rn, d, true);
+            if (pre) {
+                apply_offset();
+            }
+            c.set(L_A);
+
+            // The handlers write the base back before they touch memory, and
+            // a store reads its value after that. Here the page is looked up
+            // first, so that leaving for the interpreter leaves nothing done.
+            const auto write_base = [&]() {
+                if (writeback && !zero_offset) {
+                    c.get(L_A);
+                    if (!pre) {
+                        apply_offset();
+                    }
+                    set_reg(rn);
+                }
+            };
+
+            if (load) {
+                push_host_ptr(false, k, d);
+                switch (idx) {
+                case IDX_LDRB:
+                    c.i32_load8_u(0);
+                    break;
+                case IDX_LDRSB:
+                    c.i32_load8_s(0);
+                    break;
+                case IDX_LDRH:
+                    c.i32_load16_u(0);
+                    break;
+                case IDX_LDRSH:
+                    c.i32_load16_s(0);
+                    break;
+                default:
+                    c.i32_load(0, 0);
+                    break;
+                }
+                c.set(L_T0);
+                write_base();
+                if (rd == 15) {
+                    // Bit 0 of the loaded address chooses the instruction set.
+                    goto_return(L_T0, true, d, k + 1);
+                    goto_predicted(L_T0, d, k + 1);
+                    store_tflag_bit0(L_T0);
+                    c.get(L_T0);
+                    c.i32c(~1U);
+                    c.o(op::I32_AND);
+                    c.set(L_XPC);
+                    exit_dyn(k + 1);
+                    return R_END;
+                }
+                c.get(L_T0);
+                set_reg(rd);
+                return R_OK;
+            }
+
+            push_host_ptr(true, k, d);
+            c.set(L_P);
+            write_base();
+            c.get(L_P);
+            get_reg(rd, d); // R15: the instruction's address plus two instructions
+            switch (idx) {
+            case IDX_STRB:
+                c.i32_store8(0);
+                break;
+            case IDX_STRH:
+                c.i32_store16(0);
+                break;
+            default:
+                c.i32_store(0, 0);
+                break;
+            }
+            return R_OK;
+        }
+
+        // LDM and STM without the S bit.
+        result compiler::gen_multiple(const dinst &d, const int k) {
+            const u32 w = d.w;
+            const bool load = d.idx == IDX_LDM;
+            const int rn = (w >> 16) & 15;
+            const u32 list = w & 0xFFFF;
+            const u32 count = static_cast<u32>(std::popcount(list));
+            const bool writeback = (w >> 21) & 1;
+            const u32 mode = (w >> 23) & 3; // bit 1: before, bit 0: up
+            const u32 page = 1U << at_.page_bits;
+
+            if (rn == 15 || count == 0 || 4 * count > page) {
+                return R_UNSUP;
+            }
+
+            u32 start = 0;
+            switch (mode) {
+            case 1: // increment after
+                start = 0;
+                break;
+            case 3: // increment before
+                start = 4;
+                break;
+            case 0: // decrement after
+                start = 4 - 4 * count;
+                break;
+            default: // decrement before
+                start = 0U - 4 * count;
+                break;
+            }
+            const u32 step = (mode & 1) ? 4 * count : 0U - 4 * count;
+
+            get_reg(rn, d);
+            if (start) {
+                c.i32c(start);
+                c.o(op::I32_ADD);
+            }
+            c.set(L_A);
+
+            // All words in one page take one TLB lookup. A transfer over a
+            // page boundary is rare enough for the interpreter.
+            c.get(L_A);
+            c.i32c(page - 1);
+            c.o(op::I32_AND);
+            c.i32c(page - 4 * count);
+            c.o(op::I32_GT_U);
+            c.if_();
+            exit_at(k, d.pc, EXIT_PAGE_CROSS);
+            c.end();
+
+            push_host_ptr(!load, k, d);
+            c.set(L_P);
+
+            const auto write_base = [&]() {
+                if (writeback) {
+                    get_reg(rn, d);
+                    c.i32c(step);
+                    c.o(op::I32_ADD);
+                    set_reg(rn);
+                }
+            };
+
+            u32 slot = 0;
+            if (!load) {
+                // The base is stored with the value it had before the write
+                // back, so the stores come first.
+                for (int i = 0; i < 16; i++) {
+                    if (list & (1U << i)) {
+                        c.get(L_P);
+                        if (i == 15) {
+                            c.i32c(d.pc + 8);
+                        } else {
+                            get_reg(i, d);
+                        }
+                        c.i32_store(4 * slot, 0);
+                        slot++;
+                    }
+                }
+                write_base();
+                return R_OK;
+            }
+
+            // A loaded base replaces the written back one.
+            write_base();
+            for (int i = 0; i < 15; i++) {
+                if (list & (1U << i)) {
+                    c.get(L_P);
+                    c.i32_load(4 * slot, 0);
+                    set_reg(i);
+                    slot++;
+                }
+            }
+            if (list & 0x8000) {
+                c.get(L_P);
+                c.i32_load(4 * slot, 0);
+                c.set(L_T0);
+                goto_return(L_T0, true, d, k + 1);
+                store_tflag_bit0(L_T0);
+                c.get(L_T0);
+                c.i32c(~1U);
+                c.o(op::I32_AND);
+                c.set(L_XPC);
+                exit_dyn(k + 1);
+                return R_END;
+            }
+            return R_OK;
+        }
+
+        result compiler::gen_branch(const dinst &d, const int k) {
+            const u32 w = d.w;
+
+            switch (d.idx) {
+            case IDX_BBL:
+                if (thumb_) {
+                    return R_UNSUP;
+                }
+                if ((w >> 24) & 1) {
+                    c.i32c(d.pc + 4);
+                    set_reg(14);
+                }
+                goto_pc((d.pc + 8 + simm24(w)) & ~3U, k + 1);
+                return R_END;
+
+            case IDX_BX:
+            case IDX_BXJ: {
+                const int rm = w & 15;
+                if (rm == 15) {
+                    // To ARM, two instructions on.
+                    goto_key(key_of_interworking(d.pc + 2 * d.size), k + 1);
+                    return R_END;
+                }
+                get_reg(rm, d);
+                c.set(L_T0);
+                goto_return(L_T0, true, d, k + 1);
+                goto_predicted(L_T0, d, k + 1);
+                store_tflag_bit0(L_T0);
+                c.get(L_T0);
+                c.i32c(~1U);
+                c.o(op::I32_AND);
+                c.set(L_XPC);
+                exit_dyn(k + 1);
+                return R_END;
+            }
+
+            case IDX_BLX_REG: {
+                const int rm = w & 15;
+                if (rm == 15) {
+                    return R_UNSUP;
+                }
+                get_reg(rm, d);
+                c.set(L_T0);
+                c.i32c((d.pc + d.size) | (thumb_ ? 1U : 0U));
+                set_reg(14);
+                goto_predicted(L_T0, d, k + 1);
+                store_tflag_bit0(L_T0);
+                c.get(L_T0);
+                c.i32c(~1U);
+                c.o(op::I32_AND);
+                c.set(L_XPC);
+                exit_dyn(k + 1);
+                return R_END;
+            }
+
+            case IDX_BLX_IMM:
+                if (thumb_ || ((w >> 20) & 0xFF) == 0x12) {
+                    return R_UNSUP;
+                }
+                c.i32c(d.pc + 4);
+                set_reg(14);
+                goto_key(key_of(d.pc + 8 + simm24(w) + (((w >> 24) & 1) << 1), true), k + 1);
+                return R_END;
+
+            default:
+                return R_UNSUP;
+            }
+        }
+
+        result compiler::gen_extend(const dinst &d) {
+            const u32 w = d.w;
+            const int rm = w & 15;
+            const int rd = (w >> 12) & 15;
+            if (rm == 15 || rd == 15) {
+                return R_UNSUP;
+            }
+
+            get_reg(rm, d);
+            if (d.idx == IDX_CLZ) {
+                c.o(op::I32_CLZ);
+                set_reg(rd);
+                return R_OK;
+            }
+
+            const u32 rotate = 8 * ((w >> 10) & 3);
+            if (rotate) {
+                c.i32c(rotate);
+                c.o(op::I32_ROTR);
+            }
+            switch (d.idx) {
+            case IDX_SXTB:
+                c.o(op::I32_EXTEND8_S);
+                break;
+            case IDX_SXTH:
+                c.o(op::I32_EXTEND16_S);
+                break;
+            case IDX_UXTB:
+                c.i32c(0xFF);
+                c.o(op::I32_AND);
+                break;
+            default:
+                c.i32c(0xFFFF);
+                c.o(op::I32_AND);
+                break;
+            }
+            set_reg(rd);
+            return R_OK;
+        }
+
+        // The status register as the interpreter's SAVE_NZCVT leaves it: the
+        // flags and the Thumb bit, which it otherwise keeps apart, put back
+        // into the word. Needs C and V in their locals.
+        void compiler::push_cpsr() {
+            fl_used_ |= F_N | F_Z | F_C | F_V;
+            c.get(L_STATE);
+            c.i32_load(at_.cpsr - at_.reg);
+            c.i32c(0x0FFFFFDFU | 0x20U);
+            c.o(op::I32_AND);
+            c.i32c(thumb_ ? ~0U : ~0x20U);
+            c.o(op::I32_AND);
+            if (thumb_) {
+                c.i32c(0x20);
+                c.o(op::I32_OR);
+            }
+            c.get(L_FN);
+            c.i32c(0x80000000U);
+            c.o(op::I32_AND);
+            c.o(op::I32_OR);
+            c.get(L_FZ);
+            c.o(op::I32_EQZ);
+            c.i32c(30);
+            c.o(op::I32_SHL);
+            c.o(op::I32_OR);
+            c.get(L_FC);
+            c.i32c(29);
+            c.o(op::I32_SHL);
+            c.o(op::I32_OR);
+            c.get(L_FV);
+            c.i32c(28);
+            c.o(op::I32_SHL);
+            c.o(op::I32_OR);
+        }
+
+        // MRS and MSR, as user mode code sees them.
+        result compiler::gen_status(const dinst &d, const int k) {
+            const u32 w = d.w;
+            const bool spsr = (w >> 22) & 1;
+
+            if (d.idx == IDX_MRS) {
+                const int rd = (w >> 12) & 15;
+                if (spsr || rd == 15) {
+                    return R_UNSUP;
+                }
+                mat();
+                push_cpsr();
+                c.tee(L_T0);
+                set_reg(rd);
+                c.get(L_STATE);
+                c.get(L_T0);
+                c.i32_store(at_.cpsr - at_.reg);
+                return R_OK;
+            }
+
+            if (spsr) {
+                return R_OK; // user mode has no saved status register: nothing happens
+            }
+
+            // User mode may write the flags, Q and GE. The endianness bit is
+            // its to write too, and that is the interpreter's business.
+            if (w & (1U << 17)) {
+                return R_UNSUP;
+            }
+            const u32 mask = (((w >> 19) & 1) ? 0xF8000000U : 0) | (((w >> 18) & 1) ? 0x000F0000U : 0);
+            const int rm = w & 15;
+            const bool immediate = (w >> 25) & 1;
+            if (!immediate && rm == 15) {
+                return R_UNSUP;
+            }
+
+            // The interpreter then sets the mode from the register's mode
+            // bits. The kernel leaves those clear, and then nothing changes;
+            // with anything else there it is the interpreter's business.
+            c.get(L_STATE);
+            c.i32_load(at_.cpsr - at_.reg);
+            c.i32c(0x1F);
+            c.o(op::I32_AND);
+            c.if_();
+            exit_at(k, d.pc, d.idx);
+            c.end();
+
+            mat();
+            push_cpsr();
+            if (mask) {
+                c.i32c(~mask);
+                c.o(op::I32_AND);
+                if (immediate) {
+                    c.i32c(rotr32(w & 0xFF, ((w >> 8) & 15) * 2) & mask);
+                } else {
+                    get_reg(rm, d);
+                    c.i32c(mask);
+                    c.o(op::I32_AND);
+                }
+                c.o(op::I32_OR);
+            }
+            c.set(L_T0);
+            c.get(L_STATE);
+            c.get(L_T0);
+            c.i32_store(at_.cpsr - at_.reg);
+
+            if (mask & 0xF0000000U) {
+                c.get(L_T0);
+                c.set(L_FN);
+                c.get(L_T0);
+                c.i32c(0x40000000U);
+                c.o(op::I32_AND);
+                c.o(op::I32_EQZ);
+                c.set(L_FZ);
+                c.get(L_T0);
+                c.i32c(29);
+                c.o(op::I32_SHR_U);
+                c.i32c(1);
+                c.o(op::I32_AND);
+                c.set(L_FC);
+                c.get(L_T0);
+                c.i32c(28);
+                c.o(op::I32_SHR_U);
+                c.i32c(1);
+                c.o(op::I32_AND);
+                c.set(L_FV);
+                fl_set_ |= F_N | F_Z | F_C | F_V;
+            }
+            fs_ = flag_state();
+            return R_OK;
+        }
+
+        bool has_code_for(const int idx) {
+            if (is_compare(idx) || is_dp_rd(idx) || is_multiply(idx) || is_msr(idx)) {
+                return true;
+            }
+            switch (idx) {
+            case IDX_MRS:
+            case IDX_PLD:
+            case IDX_LDR:
+            case IDX_LDRCOND:
+            case IDX_STR:
+            case IDX_LDRB:
+            case IDX_STRB:
+            case IDX_LDRH:
+            case IDX_STRH:
+            case IDX_LDRSB:
+            case IDX_LDRSH:
+            case IDX_LDM:
+            case IDX_STM:
+            case IDX_BBL:
+            case IDX_BX:
+            case IDX_BXJ:
+            case IDX_BLX_REG:
+            case IDX_BLX_IMM:
+            case IDX_CLZ:
+            case IDX_SXTB:
+            case IDX_SXTH:
+            case IDX_UXTB:
+            case IDX_UXTH:
+            case IDX_T_B:
+            case IDX_T_BCOND:
+            case IDX_T_BL1:
+            case IDX_T_BL2:
+            case IDX_T_BLX1:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        result compiler::gen_body(const dinst &d, const int k) {
+            const int idx = d.idx;
+
+            if (idx == IDX_MRS || is_msr(idx)) {
+                return gen_status(d, k);
+            }
+            if (idx == IDX_PLD) {
+                return R_OK; // a hint, which the interpreter does not take either
+            }
+
+            if (is_compare(idx) || is_dp_rd(idx)) {
+                return gen_dp(d, k);
+            }
+            if (is_multiply(idx)) {
+                return gen_multiply(d);
+            }
+
+            switch (idx) {
+            case IDX_LDR:
+            case IDX_LDRCOND:
+            case IDX_STR:
+            case IDX_LDRB:
+            case IDX_STRB:
+            case IDX_LDRH:
+            case IDX_STRH:
+            case IDX_LDRSB:
+            case IDX_LDRSH:
+                return gen_single(d, k);
+            case IDX_LDM:
+            case IDX_STM:
+                return gen_multiple(d, k);
+            case IDX_BBL:
+            case IDX_BX:
+            case IDX_BXJ:
+            case IDX_BLX_REG:
+            case IDX_BLX_IMM:
+                return gen_branch(d, k);
+            case IDX_CLZ:
+            case IDX_SXTB:
+            case IDX_SXTH:
+            case IDX_UXTB:
+            case IDX_UXTH:
+                return gen_extend(d);
+            default:
+                return R_UNSUP;
+            }
+        }
+
+        result compiler::gen_inst(const dinst &d, const int k, const dinst *prev) {
+            // The Thumb branches.
+            switch (d.idx) {
+            case IDX_T_B:
+                goto_pc((d.pc + 4 + t_b_imm(d.w)) & ~1U, k + 1);
+                return R_END;
+
+            case IDX_T_BCOND: {
+                const u32 cond = (d.w >> 8) & 15;
+                if (cond >= 14) {
+                    return R_UNSUP;
+                }
+                push_cond(cond);
+                mat();
+                c.if_();
+                goto_pc((d.pc + 4 + t_bcond_imm(d.w)) & ~1U, k + 1);
+                c.end();
+                fs_.cmp = false;
+                return R_END_FALLS;
+            }
+
+            case IDX_T_BL1:
+                c.i32c(d.pc + 4 + t_bl1_imm(d.w));
+                set_reg(14);
+                return R_OK;
+
+            case IDX_T_BL2:
+                if (prev && prev->idx == IDX_T_BL1 && prev->pc + 2 == d.pc) {
+                    // The pair as one call to a known address.
+                    c.i32c((d.pc + 2) | 1);
+                    set_reg(14);
+                    goto_pc((prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(d.w)) & ~1U, k + 1);
+                } else {
+                    get_reg(14, d);
+                    c.i32c(t_bl2_imm(d.w));
+                    c.o(op::I32_ADD);
+                    c.set(L_XPC);
+                    c.i32c((d.pc + 2) | 1);
+                    set_reg(14);
+                    exit_dyn(k + 1);
+                }
+                return R_END;
+
+            case IDX_T_BLX1:
+                if (prev && prev->idx == IDX_T_BL1 && prev->pc + 2 == d.pc) {
+                    // The pair as one call to a known ARM address.
+                    c.i32c((d.pc + 2) | 1);
+                    set_reg(14);
+                    goto_key(key_of(prev->pc + 4 + t_bl1_imm(prev->w) + t_bl2_imm(d.w), false), k + 1);
+                    return R_END;
+                }
+                get_reg(14, d);
+                c.i32c(t_bl2_imm(d.w));
+                c.o(op::I32_ADD);
+                c.i32c(~3U);
+                c.o(op::I32_AND);
+                c.set(L_XPC);
+                c.i32c((d.pc + 2) | 1);
+                set_reg(14);
+                store_tflag_const(0);
+                exit_dyn(k + 1);
+                return R_END;
+
+            case IDX_NONE:
+                return R_UNSUP;
+
+            default:
+                break;
+            }
+
+            // Everything else has a condition field; 14 and 15 both mean
+            // "always" to the interpreter.
+            const u32 cond = d.w >> 28;
+            const bool conditional = cond < 14;
+            const bool sets = sets_flags(d);
+
+            if (carry_into_capture(d)) {
+                mat_c();
+            }
+            if (conditional) {
+                push_cond(cond);
+                if (sets || d.ends || d.idx == IDX_MRS) {
+                    // Both ways out of the `if` must agree on where the flags
+                    // are; a branch needs them in their locals anyway, and so
+                    // does reading the status register.
+                    mat();
+                }
+                c.if_();
+                in_cond_++;
+            }
+            const flag_state inside = fs_;
+
+            result r = gen_body(d, k);
+            if (r == R_UNSUP) {
+                return r;
+            }
+
+            if (conditional) {
+                if (sets) {
+                    mat();
+                    fs_.cmp = false;
+                } else if (fs_.c != inside.c || fs_.v != inside.v || fs_.cbit != inside.cbit || fs_.cmp != inside.cmp) {
+                    // Code that moved the flags on one of the two ways only
+                    // would be wrong on the other. Nothing generates that;
+                    // should something ever, the interpreter takes the
+                    // instruction instead.
+                    return R_UNSUP;
+                }
+                c.end();
+                in_cond_--;
+                if (r == R_END) {
+                    r = R_END_FALLS;
+                }
+            }
+            return r;
+        }
+
+        // The stand-in the interpreter would put in front of a block that
+        // starts at `pc` (cpu/dyncom/standin.h: host code that does a hot
+        // guest routine's work), or -1. Same rules as the interpreter's:
+        // the routine's code must be the code the stand-in was made for, and
+        // none of it may be hooked.
+        int compiler::standin_at(const u32 pc) {
+            // The lookup goes by the instruction set the processor is in.
+            const std::uint32_t was = cpu_->TFlag;
+            cpu_->TFlag = thumb_ ? 1 : 0;
+            const int found = standin::find(cpu_, pc);
+            cpu_->TFlag = was;
+
+            if (found < 0) {
+                return -1;
+            }
+            for (const std::uint32_t hooked : cpu_->hook_addrs) {
+                if (standin::covers(found, pc & ~1U, hooked)) {
+                    return -1;
+                }
+            }
+            return found;
+        }
+
+        // In front of the block's own code: call the stand-in, as the
+        // interpreter's synthetic instruction does. It reads and leaves the
+        // flags and the program counter in the state, so those go there
+        // first (the registers are there already). Where it did the
+        // routine's work, the function ends at once: the registers in its
+        // locals are no longer the state's, and the state says where the
+        // guest goes on. Where it declines, nothing has changed and the
+        // block's code follows.
+        void compiler::gen_standin(const block &b, const int found) {
+            // The interpreter runs it when the slice has room for one more
+            // instruction, whatever the routine's length.
+            c.get(L_REM);
+            c.i32c(1);
+            c.o(op::I32_LT_S);
+            c.if_();
+            c.i32c(b.pc);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+            c.end();
+
+            fl_used_ |= F_N | F_Z | F_C | F_V;
+            c.get(L_STATE);
+            c.get(L_FN);
+            c.i32c(31);
+            c.o(op::I32_SHR_U);
+            c.i32_store(at_.nflag - at_.reg);
+            c.get(L_STATE);
+            c.get(L_FZ);
+            c.o(op::I32_EQZ);
+            c.i32_store(at_.zflag - at_.reg);
+            c.get(L_STATE);
+            c.get(L_FC);
+            c.i32_store(at_.cflag - at_.reg);
+            c.get(L_STATE);
+            c.get(L_FV);
+            c.i32_store(at_.vflag - at_.reg);
+            c.get(L_STATE);
+            c.i32c(b.pc);
+            c.i32_store(4 * 15);
+
+            c.i32c(static_cast<u32>(found));
+            c.i32c(at_.cpu);
+            c.i32c(b.pc);
+            c.call(FUNC_STANDIN);
+            c.tee(L_T0);
+            c.if_();
+            // It did the work of that many instructions.
+            c.get(L_N);
+            c.get(L_REM0);
+            c.o(op::I32_ADD);
+            c.get(L_REM);
+            c.o(op::I32_SUB);
+            c.get(L_T0);
+            c.o(op::I32_ADD);
+            c.ret();
+            c.end();
+        }
+
+        void compiler::gen_block(const int index) {
+            block &b = blocks_[index];
+            cur_block_ = index;
+            thumb_ = b.thumb;
+            known_ = known_regs();
+            fs_ = flag_state();
+            blk_def_ = 0;
+            in_cond_ = 0;
+
+            const int standin = standin_at(b.pc);
+            if (standin >= 0) {
+                gen_standin(b, standin);
+                b.standin = true;
+            }
+
+            // The interpreter ends a slice in front of the first instruction
+            // the budget has no room for. A block therefore runs only when
+            // there is room for all of it; otherwise the interpreter takes
+            // over right here and ends the slice at the exact instruction.
+            c.get(L_REM);
+            c.i32c(static_cast<u32>(b.count));
+            c.o(op::I32_SUB);
+            c.tee(L_REM);
+            c.i32c(0);
+            c.o(op::I32_LT_S);
+            c.if_();
+            add_n(0);
+            c.i32c(b.pc);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+            c.end();
+
+            for (std::size_t k = 0; k < b.count; k++) {
+                const dinst &d = insts_[b.first + k];
+                const dinst *prev = k ? &insts_[b.first + k - 1] : nullptr;
+
+                const snapshot before = save();
+                const result r = gen_inst(d, static_cast<int>(k), prev);
+
+                if (r == R_UNSUP) {
+                    restore(before);
+                    exit_at(static_cast<int>(k), d.pc, d.idx);
+                    return;
+                }
+
+                b.compiled = k + 1;
+                track(d);
+                if (r == R_END) {
+                    return;
+                }
+                if (r == R_END_FALLS) {
+                    goto_pc(d.pc + d.size, static_cast<int>(k + 1));
+                    return;
+                }
+            }
+
+            const dinst &last = insts_[b.first + b.count - 1];
+            goto_pc(last.pc + last.size, static_cast<int>(b.count));
+        }
+
+        bool compiler::build(const u32 entry_key, region &out) {
+            // A block that starts with an instruction of the interpreter's (a
+            // system call, a hooked address) is refused before any work is
+            // done: after a flush many of them get hot in the same frame.
+            thumb_ = entry_key & 1;
+            dinst first;
+            decode(entry_key & ~1U, first);
+            if (!has_code_for(first.idx) && standin_at(entry_key & ~1U) < 0) {
+                return false;
+            }
+
+            if (!scan(entry_key)) {
+                return false;
+            }
+
+            const int count = static_cast<int>(blocks_.size());
+
+            // The blocks' code, with the dispatcher in front.
+            exit_label_ = c.block();
+            head_label_ = c.loop();
+            for (int i = count - 1; i >= 0; i--) {
+                blocks_[i].label = c.block();
+            }
+            c.get(L_BLK);
+            c.u8(0x0E); // br_table
+            c.uleb(static_cast<u32>(count));
+            for (int i = 0; i < count; i++) {
+                c.uleb(static_cast<u32>(i));
+            }
+            c.uleb(0);
+            for (int i = 0; i < count; i++) {
+                c.end();
+                gen_block(i);
+            }
+            c.end();
+            c.end();
+
+            const int entry = block_of_key_[entry_key];
+            if (blocks_[entry].compiled == 0 && !blocks_[entry].standin) {
+                return false;
+            }
+
+            // What comes before it, now that it is known what the code reads.
+            code_writer pre;
+            pre.i32c(at_.reg);
+            pre.set(L_STATE);
+            // The room the slice has left: the budget less what was executed,
+            // brought into 32 bits (a slice has millions of instructions at
+            // most; none left, or the budget already overrun, is "no room").
+            pre.get(L_STATE);
+            pre.i64_load(at_.num_to_execute - at_.reg);
+            pre.get(L_N);
+            pre.o(op::I64_EXTEND_I32_U);
+            pre.o(op::I64_SUB);
+            pre.set(L_L0);
+            pre.i32c(0x7FFFFFFFU);
+            pre.get(L_L0);
+            pre.o(op::I32_WRAP_I64);
+            pre.i32c(~0U);
+            pre.get(L_L0);
+            pre.i64c(0);
+            pre.o(op::I64_GE_S);
+            pre.select();
+            pre.get(L_L0);
+            pre.i64c(0x7FFFFFFF);
+            pre.o(op::I64_GT_S);
+            pre.select();
+            pre.tee(L_REM);
+            pre.set(L_REM0);
+
+            for (int r = 0; r < 15; r++) {
+                if (regs_read_ & (1U << r)) {
+                    pre.get(L_STATE);
+                    pre.i32_load(4 * r);
+                    pre.set(L_R0 + r);
+                }
+            }
+
+            const std::uint8_t loaded = fl_used_ | fl_set_;
+            if (loaded & F_N) {
+                pre.get(L_STATE);
+                pre.i32_load(at_.nflag - at_.reg);
+                pre.i32c(31);
+                pre.o(op::I32_SHL);
+                pre.set(L_FN);
+            }
+            if (loaded & F_Z) {
+                pre.get(L_STATE);
+                pre.i32_load(at_.zflag - at_.reg);
+                pre.o(op::I32_EQZ);
+                pre.set(L_FZ);
+            }
+            if (loaded & F_C) {
+                pre.get(L_STATE);
+                pre.i32_load(at_.cflag - at_.reg);
+                pre.set(L_FC);
+            }
+            if (loaded & F_V) {
+                pre.get(L_STATE);
+                pre.i32_load(at_.vflag - at_.reg);
+                pre.set(L_FV);
+            }
+
+            // And after it.
+            code_writer post;
+            post.get(L_STATE);
+            post.get(L_XPC);
+            post.i32_store(4 * 15);
+            if (fl_set_ & F_N) {
+                post.get(L_STATE);
+                post.get(L_FN);
+                post.i32c(31);
+                post.o(op::I32_SHR_U);
+                post.i32_store(at_.nflag - at_.reg);
+            }
+            if (fl_set_ & F_Z) {
+                post.get(L_STATE);
+                post.get(L_FZ);
+                post.o(op::I32_EQZ);
+                post.i32_store(at_.zflag - at_.reg);
+            }
+            if (fl_set_ & F_C) {
+                post.get(L_STATE);
+                post.get(L_FC);
+                post.i32_store(at_.cflag - at_.reg);
+            }
+            if (fl_set_ & F_V) {
+                post.get(L_STATE);
+                post.get(L_FV);
+                post.i32_store(at_.vflag - at_.reg);
+            }
+            // The instructions executed: the budget's room that was used up.
+            post.get(L_N);
+            post.get(L_REM0);
+            post.o(op::I32_ADD);
+            post.get(L_REM);
+            post.o(op::I32_SUB);
+
+            out.function.i32_locals = L_I32_END - 2;
+            out.function.i64_locals = L_I64_END - L_I32_END;
+            out.function.body.append(pre);
+            out.function.body.append(c);
+            out.function.body.append(post);
+
+            out.entry_blk = static_cast<u32>(entry);
+            out.insts = max_pass_;
+            out.entries.clear();
+            for (int i = 0; i < count; i++) {
+                if (blocks_[i].compiled || blocks_[i].standin) {
+                    out.entries.push_back({ key_of(blocks_[i].pc, blocks_[i].thumb), static_cast<u32>(i) });
+                }
+            }
+            return true;
+        }
+    }
+
+    bool compile_region(ARMul_State *cpu, const std::uint32_t key, const layout &where, const settings &limits,
+        const std::function<bool(std::uint32_t)> &compiled, region &out) {
+        compiler job(cpu, where, limits, compiled);
+        return job.build(key, out);
+    }
+
+    bool decoder_matches() {
+        static const struct {
+            std::uint32_t word;
+            int idx;
+        } samples[] = {
+            { 0xE0000000, IDX_AND }, { 0xE1C00000, IDX_BIC }, { 0xE0200000, IDX_EOR }, { 0xE0800000, IDX_ADD },
+            { 0xE0600000, IDX_RSB }, { 0xE0E00000, IDX_RSC }, { 0xE0C00000, IDX_SBC }, { 0xE0A00000, IDX_ADC },
+            { 0xE0400000, IDX_SUB }, { 0xE1800000, IDX_ORR }, { 0xE1E00000, IDX_MVN }, { 0xE3A00000, IDX_MOV },
+            { 0xE1A00001, IDX_CPY }, { 0xE1500000, IDX_CMP }, { 0xE1100000, IDX_TST }, { 0xE1300000, IDX_TEQ },
+            { 0xE1700000, IDX_CMN }, { 0xE0000091, IDX_MUL }, { 0xE0200091, IDX_MLA }, { 0xE0810092, IDX_UMULL },
+            { 0xE0C10092, IDX_SMULL }, { 0xE0A10092, IDX_UMLAL }, { 0xE0E10092, IDX_SMLAL }, { 0xE5900000, IDX_LDR },
+            { 0x05900000, IDX_LDRCOND }, { 0xE5800000, IDX_STR }, { 0xE5D00000, IDX_LDRB }, { 0xE5C00000, IDX_STRB },
+            { 0xE1D000B0, IDX_LDRH }, { 0xE1C000B0, IDX_STRH }, { 0xE1D000D0, IDX_LDRSB }, { 0xE1D000F0, IDX_LDRSH },
+            { 0xE8BD0001, IDX_LDM }, { 0xE92D0001, IDX_STM }, { 0xEA000000, IDX_BBL }, { 0xE12FFF1E, IDX_BX },
+            { 0xE12FFF3E, IDX_BLX_REG }, { 0xFA000000, IDX_BLX_IMM }, { 0xEF000000, IDX_SWI }, { 0xE16F0F10, IDX_CLZ },
+            { 0xE6AF0070, IDX_SXTB }, { 0xE6EF0070, IDX_UXTB }, { 0xE6BF0070, IDX_SXTH }, { 0xE6FF0070, IDX_UXTH },
+            { 0xE10F0000, IDX_MRS }, { 0xE129F000, IDX_MSR }, { 0xF5D0F000, IDX_PLD }
+        };
+
+        // The MSR forms with an immediate are spread over five rows.
+        for (const std::uint32_t word : { 0xE328F000U, 0xE321F000U, 0xE322F000U, 0xE324F000U, 0xE368F000U }) {
+            int idx = -1;
+            if (decode_arm_instruction(word, &idx) != ARMDecodeStatus::SUCCESS || !is_msr(idx)) {
+                return false;
+            }
+        }
+
+        for (const auto &sample : samples) {
+            int idx = -1;
+            if (decode_arm_instruction(sample.word, &idx) != ARMDecodeStatus::SUCCESS || idx != sample.idx) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+#endif
