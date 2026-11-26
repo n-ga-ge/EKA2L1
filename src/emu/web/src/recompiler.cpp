@@ -67,8 +67,27 @@ namespace eka2l1::web {
                 take("copiedInstructions", tune.max_copied_insts, 0, 20000);
                 take("batchRegions", tune.batch_regions, 1, 64);
                 take("batchBytes", tune.batch_bytes, 1, 1 << 24);
+                // Numbers too, so that ?jitset=link:0,countExits:1 can set them.
                 if (body["countExits"].is_boolean()) {
                     tune.count_exits = body["countExits"].boolean();
+                } else if (body["countExits"].is_number()) {
+                    tune.count_exits = body["countExits"].number() != 0;
+                }
+                if (body["link"].is_boolean()) {
+                    tune.link = body["link"].boolean();
+                } else if (body["link"].is_number()) {
+                    tune.link = body["link"].number() != 0;
+                }
+                if (body["pages"].is_boolean()) {
+                    tune.pages = body["pages"].boolean();
+                } else if (body["pages"].is_number()) {
+                    tune.pages = body["pages"].number() != 0;
+                }
+                // "again": true has everything compiled anew under the limits
+                // as they are now, so that two settings can be compared
+                // within one session.
+                if (body["again"].is_boolean() && body["again"].boolean()) {
+                    arm::wasmjit::retune();
                 }
             } catch (const std::exception &error) {
                 res = control::response::error(400, "bad_request", error.what());

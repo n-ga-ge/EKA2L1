@@ -41,6 +41,18 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t tlb; // the data TLB's first entry
         std::uint32_t page_bits;
         std::uint32_t exit_counts; // settings::count_exits: EXIT_SLOTS words
+
+        // For going from one function straight to the next (settings::link):
+        // the runtime's table of blocks that have code (16 bytes an entry:
+        // key, address space, table slot, block number), how many there are,
+        // and three words: the address space, what it
+        // contributes to an entry's index, and a count of such steps. `map`
+        // is 0 where that cannot be done (a host without tail calls).
+        std::uint32_t map;
+        std::uint32_t map_bits; // 1 << map_bits entries
+        std::uint32_t asid;
+        std::uint32_t asid_mix;
+        std::uint32_t linked;
     };
 
     struct region {
@@ -78,7 +90,14 @@ namespace eka2l1::arm::wasmjit {
         EXIT_THUMB_BRANCH = 300, // + 0..4: B, Bcc, BL prefix, BL suffix, BLX suffix
         EXIT_UNDECODED = 310, // a hook, unreadable code, or an undefined instruction
         EXIT_FAULT = 311, // a memory access the TLB could not serve
-        EXIT_PAGE_CROSS = 312 // a block transfer over a page boundary
+        EXIT_PAGE_CROSS = 312, // a block transfer over a page boundary
+
+        // Not exits: what compiled code did, for deciding what to make cheaper.
+        MIX_ACCESS = 313, // single loads and stores executed
+        MIX_ACCESS_AGAIN = 314, // of them: through a base register an earlier access of the block went through
+        MIX_TRANSFER = 315, // block transfers executed
+        MIX_BLOCK = 316, // blocks entered
+        MIX_FLAGS = 317 // times C and V were worked out because a block ended
     };
 }
 

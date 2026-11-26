@@ -125,6 +125,12 @@ namespace eka2l1::arm::wasmjit {
             u8(0x10);
             uleb(func);
         }
+        // A tail call through table 0 of a function of the given type.
+        void return_call_indirect(const std::uint32_t type) {
+            u8(0x13);
+            uleb(type);
+            uleb(0);
+        }
         void unreachable() {
             u8(0x00);
         }
@@ -251,12 +257,14 @@ namespace eka2l1::arm::wasmjit {
 
     // A module of functions of the type (i32, i32) -> i32. It imports a
     // memory as "e"."m" and two functions: "e"."h0" of that same type and
-    // "e"."h1" of the type (i32, i32, i32) -> i32. Its own functions are
-    // exported as "f0", "f1", ... Function index space: h0, h1, then the
-    // functions.
+    // "e"."h1" of the type (i32, i32, i32) -> i32; with `table`, also the
+    // table its functions are called through, as "e"."t" (for tail calls
+    // from one of them to another). Its own functions are exported as "f0",
+    // "f1", ... Function index space: h0, h1, then the functions.
     constexpr std::uint32_t MODULE_IMPORTS = 2;
 
-    inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs, const bool shared_memory) {
+    inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs, const bool shared_memory,
+        const bool table = false) {
         const std::uint32_t import_count = MODULE_IMPORTS;
 
         byte_writer out;
@@ -280,7 +288,15 @@ namespace eka2l1::arm::wasmjit {
         }
         {
             byte_writer s; // imports
-            s.uleb(1 + import_count);
+            s.uleb(1 + import_count + (table ? 1 : 0));
+            if (table) {
+                s.name("e");
+                s.name("t");
+                s.u8(0x01);
+                s.u8(0x70); // funcref
+                s.u8(0x00); // no maximum
+                s.uleb(0);
+            }
             s.name("e");
             s.name("m");
             s.u8(0x02);

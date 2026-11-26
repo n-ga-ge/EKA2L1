@@ -79,6 +79,18 @@ EM_JS(int, eka2l1_wasmjit_js_grow, (int count), {
     }
 });
 
+// Whether the host takes a module: asked of the smallest one that has a tail
+// call, to learn whether functions can go on in one another by themselves.
+EM_JS(int, eka2l1_wasmjit_js_valid, (const unsigned char *bytes, int size), {
+    try {
+        var copy = new Uint8Array(size);
+        copy.set(new Uint8Array(wasmMemory.buffer, bytes >>> 0, size));
+        return WebAssembly.validate(copy) ? 1 : 0;
+    } catch (e) {
+        return 0;
+    }
+});
+
 // Compiles the module and puts its functions "f0".. into the given slots.
 EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin), {
     try {
@@ -88,7 +100,7 @@ EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const 
         var copy = new Uint8Array(size);
         copy.set(new Uint8Array(wasmMemory.buffer, bytes, size));
         var module = new WebAssembly.Module(copy);
-        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin) } });
+        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "t": wasmTable, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin) } });
         var list = new Uint32Array(wasmMemory.buffer, slots, count);
         for (var i = 0; i < count; i++) {
             wasmTable.set(list[i], instance.exports["f" + i]);
@@ -130,6 +142,7 @@ namespace eka2l1::arm::wasmjit {
         }
         constexpr std::uint32_t MAP_BITS = 14;
         constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
+        constexpr std::uint32_t MAP_ASID_MIX = 0x9E3779B1U;
         constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
         constexpr int SLOT_CHUNK = 256;
         constexpr std::uint32_t RETRY_AFTER = 8;
@@ -153,7 +166,7 @@ namespace eka2l1::arm::wasmjit {
         std::atomic<std::uint64_t> g_published[14];
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
-            return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * 0x9E3779B1U)) & (MAP_SIZE - 1);
+            return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * MAP_ASID_MIX)) & (MAP_SIZE - 1);
         }
 
         // What generated code calls when its own TLB check misses: the host
@@ -197,6 +210,12 @@ namespace eka2l1::arm::wasmjit {
         // lookup between two functions, which must be quick.
         std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> all;
         std::vector<map_entry> map;
+        // What generated code reads to find its way in `map` (layout::asid,
+        // asid_mix, linked): the address space the processor is in, that
+        // times map_slot()'s constant, and the steps it took by itself.
+        std::uint32_t link_asid = 0;
+        std::uint32_t link_asid_mix = 0;
+        std::uint32_t linked = 0;
         std::vector<std::uint32_t> free_slots;
         std::vector<std::uint32_t> used_slots;
 
@@ -324,6 +343,12 @@ namespace eka2l1::arm::wasmjit {
         }
     };
 
+    static std::atomic<bool> g_retune{ false };
+
+    void retune() {
+        g_retune.store(true, std::memory_order_relaxed);
+    }
+
     settings &tune() {
         return g_settings;
     }
@@ -406,6 +431,25 @@ namespace eka2l1::arm::wasmjit {
         j->where.page_bits = static_cast<std::uint32_t>(tlb->page_bits);
         j->where.exit_counts = address(&g_exit_counts[0]);
 
+        // With tail calls a function goes on in the next one by itself.
+        {
+            module_function probe_function;
+            code_writer w;
+            w.get(0);
+            w.get(1);
+            w.i32c(0);
+            w.return_call_indirect(0);
+            probe_function.body.append(w);
+            const std::vector<std::uint8_t> module = build_module({ probe_function }, j->shared, true);
+            if (eka2l1_wasmjit_js_valid(module.data(), static_cast<int>(module.size()))) {
+                j->where.map = address(j->map.data());
+                j->where.map_bits = MAP_BITS;
+                j->where.asid = address(&j->link_asid);
+                j->where.asid_mix = address(&j->link_asid_mix);
+                j->where.linked = address(&j->linked);
+            }
+        }
+
         // Generated code reaches the state's fields as offsets from Reg[0].
         for (const std::uint32_t field : { j->where.nflag, j->where.zflag, j->where.cflag, j->where.vflag, j->where.tflag,
                  j->where.cpsr, j->where.num_to_execute }) {
@@ -450,6 +494,16 @@ namespace eka2l1::arm::wasmjit {
         if (!pthread_equal(j->owner, pthread_self())) {
             cpu->jit = nullptr;
             return;
+        }
+
+        if (g_retune.exchange(false, std::memory_order_relaxed)) {
+            // As dyncom_core::clear_instruction_cache() does it: the blocks
+            // go, and with them their headers, which is what says that a
+            // block has compiled code. The functions follow when the
+            // generation is next compared.
+            cpu->instruction_cache.clear();
+            cpu->trans_cache_buf_top = 0;
+            cpu->flush_block_l1_cache();
         }
 
         g_threshold = g_settings.threshold ? g_settings.threshold : 1;
@@ -619,7 +673,7 @@ namespace eka2l1::arm::wasmjit {
                 slots.push_back(members[i].slot);
             }
             const std::vector<module_function> part(functions.begin() + from, functions.begin() + to);
-            const std::vector<std::uint8_t> module = build_module(part, j->shared);
+            const std::vector<std::uint8_t> module = build_module(part, j->shared, j->where.map != 0);
             if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
                     standin_helper)) {
                 return false;
@@ -693,6 +747,12 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t blk = h->blk;
         std::uint32_t chained = 0;
 
+        // Functions that go on in one another by themselves look blocks up
+        // as find() does, in this address space.
+        j->link_asid = asid;
+        j->link_asid_mix = asid * MAP_ASID_MIX;
+        j->linked = 0;
+
         for (;; chained++) {
             const std::uint32_t after = reinterpret_cast<jit_fn>(static_cast<std::uintptr_t>(fn))(n, blk);
             if (after == n) {
@@ -715,7 +775,7 @@ namespace eka2l1::arm::wasmjit {
         }
 
         j->n.calls++;
-        j->n.chained += chained;
+        j->n.chained += chained + j->linked;
         j->n.insts += n - before;
         num_instrs = n;
         return n != before;

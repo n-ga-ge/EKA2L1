@@ -81,12 +81,26 @@ namespace eka2l1::arm::wasmjit {
         // is done and the others are put off, as when the time for
         // compiling is used up, but by count instead of by the clock. 0: off.
         std::uint32_t defer_all_but_one_in = 0;
+        // A function that is left for a block another function has goes there
+        // itself, by a tail call, where the host has them; otherwise, and
+        // with this off, it returns and the runtime looks the block up.
+        bool link = true;
+        // Within a block, an access through a register that an earlier
+        // access went through tries the page that one found before it looks
+        // the page up.
+        bool pages = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
     // The values the next compiled region uses. Changing them is for tests and
     // measurements.
     settings &tune();
+
+    /// Has everything compiled thrown away at the processor's next time
+    /// slice, with the interpreter's translations, so that what runs from
+    /// then on was compiled under the limits as they are now. For
+    /// measurements that compare two settings within one session.
+    void retune();
 
     // The switch, on from the start. It may be called from any thread and
     // takes effect when the core starts its next time slice.
