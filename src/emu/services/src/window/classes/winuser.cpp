@@ -1435,7 +1435,8 @@ namespace eka2l1::epoc {
         const drivers::filter_option filter = client->get_ws().get_kernel_system()->get_config()->nearest_neighbor_filtering
             ? drivers::filter_option::nearest : drivers::filter_option::linear;
 
-        const drivers::handle texture = drivers::create_bitmap(driver, pixel_size, 32);
+        // Cleared below before anything is drawn with it, so a spare one will do.
+        const drivers::handle texture = bcache->acquire_texture(driver, pixel_size, 32, true);
         if (!texture) {
             return nullptr;
         }
@@ -1447,6 +1448,11 @@ namespace eka2l1::epoc {
         builder.set_feature(drivers::graphics_feature::clipping, false);
         builder.set_feature(drivers::graphics_feature::stencil_test, false);
         builder.set_feature(drivers::graphics_feature::blend, false);
+#if EKA2L1_PLATFORM(WEB)
+        // A spare texture holds its last picture, and a clear leaves alone what the
+        // colour mask protects; a new texture was empty whatever the mask.
+        builder.set_color_mask(0xF);
+#endif
         builder.clear(eka2l1::vecx<float, 6>({ 0, 0, 0, 0, 1, 0 }), drivers::draw_buffer_bit_color_buffer);
 
         auto merged = std::make_unique<gdi_store_command_segment>();
