@@ -14,7 +14,9 @@
 //               flags: bit2 LISTENS (the sender's guest waits to accept a game's connection)
 //   2 CONNECT   u32 conn, u16 proto (0x0100 L2CAP, 0x0003 RFCOMM), u16 port,
 //               u8 dstAddr[6], u32 window (0)
+//               flags: bit3 CONFIRMS (the caller will confirm an ACCEPT)
 //   3 ACCEPT    u32 conn, u32 window (0)
+//               flags: bit3 CONFIRMS (the callee waits for the CONFIRM)
 //   4 REFUSE    u32 conn, u8 reason
 //   5 DATA      u32 conn, u16 seq, payload (at most 16 KiB)
 //               flags: bit0 FROM_INITIATOR, bit1 MORE (the packet continues)
@@ -22,6 +24,15 @@
 //               reason 5 (LINK): the sender dropped its link to the receiver;
 //               one for each connection between the two, then one with conn 0
 //   7 CREDIT    reserved
+//   8 CONFIRM   u32 conn
+//
+// A call is CONNECT, ACCEPT and CONFIRM. The callee gives a connection to its
+// guest only when the CONFIRM has come, that is when the caller still held it
+// at the ACCEPT: a call that the caller gave up meanwhile (its guest dropped
+// the link, cancelled, closed the socket) never reaches the other guest, as
+// between two phones, where a call takes a second to set up and one given up
+// in that time is never heard of. The flags say that each side knows the
+// step: without them a call is CONNECT and ACCEPT, as it was.
 //
 // ANNOUNCE says who an emulator is. It is broadcast when the link comes up and
 // when a guest starts, sent to each member that joins, and answered whenever
@@ -53,6 +64,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eka2l1 {
@@ -72,6 +84,7 @@ namespace eka2l1::epoc::bt::web {
         FRAME_DATA = 5,
         FRAME_CLOSE = 6,
         FRAME_CREDIT = 7,
+        FRAME_CONFIRM = 8,
 
         FRAME_FLAG_FROM_INITIATOR = 1 << 0,
         FRAME_FLAG_MORE = 1 << 1,
@@ -80,7 +93,10 @@ namespace eka2l1::epoc::bt::web {
         /// connection: one that hosts and has room, or for a moment one that
         /// waits to be called back by its host. It is what the player is
         /// shown when a game asks which device to connect to.
-        FRAME_FLAG_LISTENS = 1 << 2
+        FRAME_FLAG_LISTENS = 1 << 2,
+        /// On CONNECT: the caller confirms an ACCEPT with FRAME_CONFIRM before
+        /// the connection is the listener's. On ACCEPT: confirm this one.
+        FRAME_FLAG_CONFIRMS = 1 << 3
     };
 
     enum refuse_reason : std::uint8_t {
@@ -110,10 +126,23 @@ namespace eka2l1::epoc::bt::web {
     /// How long a call for a port without a listener waits for one before it
     /// is refused (stack::handle_connect).
     static constexpr std::int64_t LISTEN_GRACE_US = 1500 * 1000;
-    /// How long a call takes to arrive when the two have to make a link again
-    /// after one of them dropped it (stack::handle_connect).
+    /// How long a call takes to leave when it has to bring up a link that is
+    /// not there: see connect(). The caller's part of a link's setup.
+    static constexpr std::int64_t LINK_PAGE_US = 500 * 1000;
+    /// How long a call that its caller will not confirm takes to arrive when
+    /// the two have to make a link again after one of them dropped it
+    /// (stack::handle_connect): what LINK_PAGE_US and the confirmation are
+    /// between two builds that have them.
     static constexpr std::int64_t LINK_SETUP_US = 300 * 1000;
+    /// How long a link that the other side dropped is still there on this
+    /// side: see handle_close(). Between two phones the one that drops a link
+    /// sends LMP_detach and both keep the link for some poll intervals more,
+    /// 75 to 150 ms with the usual interval, before they report it gone.
+    static constexpr std::int64_t LINK_DETACH_US = 150 * 1000;
+    /// How long a call that was answered may stay without its caller's CONFIRM.
+    static constexpr std::int64_t CONFIRM_TIMEOUT_US = 5 * 1000 * 1000;
     static constexpr std::size_t MAX_WAITING_CALLS = 8;
+    static constexpr std::size_t MAX_DETACHING_CONNECTIONS = 64;
     /// How long a change in whether the guest waits for a connection must last
     /// before the others are told (stack::listening_changed).
     static constexpr std::int64_t LISTENING_NEWS_US = 300 * 1000;
@@ -176,6 +205,8 @@ namespace eka2l1::epoc::bt::web {
         std::uint64_t tx_bytes = 0;
         std::uint64_t rx_bytes = 0;
         std::uint64_t timer = 0;
+        bool called = false; ///< Ours, and its CONNECT has left: the peer may know it.
+        bool detaching = false; ///< The peer dropped the link; it ends here when the link does (LINK_DETACH_US).
 
         /// Bytes that one read can return now: the next packet, or all of the stream.
         std::size_t readable() const;
@@ -197,6 +228,9 @@ namespace eka2l1::epoc::bt::web {
         bool linked = false; ///< A connection was made with it, and no side dropped the link since.
         bool listens = false; ///< Its guest waits to accept a game's connection (FRAME_FLAG_LISTENS).
         bool link_dropped = false; ///< One of the two dropped the link at some time in this run of its guest.
+        std::uint64_t link_timer = 0; ///< Runs while a call of ours is bringing the link up.
+        /// The connections of a link drop by the peer whose last frame has not come: which side opened each, and its number.
+        std::vector<std::pair<bool, std::uint32_t>> detaching;
         std::uint32_t epoch = 0;
         device_address address{};
         std::string name;
@@ -328,6 +362,7 @@ namespace eka2l1::epoc::bt::web {
             std::uint16_t port;
             std::uint64_t timer;
             bool setting_up = false;
+            bool confirms = false; ///< The caller will confirm an ACCEPT.
         };
 
         std::vector<waiting_call> waiting_calls_;
@@ -368,20 +403,36 @@ namespace eka2l1::epoc::bt::web {
         void drop_everything();
 
         void set_linked(const int peer, const bool linked);
+        /// The calls of ours to a peer that wait for the link leave, in the order they were made.
+        void place_waiting_calls(const int peer);
         void refuse_call(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
             const std::uint8_t reason);
-        void admit_call(const std::shared_ptr<listener> &lis, const int src, const std::uint32_t conn);
-        void call_arrived(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port);
+        void admit_call(const std::shared_ptr<listener> &lis, const int src, const std::uint32_t conn, const bool confirms);
+        /// A call is in: it goes to its listener's queue, for the guest to accept.
+        void seat_call(const std::shared_ptr<listener> &lis, const std::shared_ptr<channel> &chan);
+        std::shared_ptr<listener> find_listener(const std::uint16_t protocol, const std::uint16_t port);
+        /// Send the CONNECT of a call of ours and start waiting for its answer.
+        /// False when it could not be sent.
+        bool place_call(const std::shared_ptr<channel> &chan);
+        void call_arrived(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
+            const bool confirms);
         void admit_waiting_calls(const std::uint16_t protocol, const std::uint16_t port);
         void end_waiting_calls(const int peer);
         bool end_waiting_call(const int peer, const std::uint32_t conn);
 
         void handle_announce(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
-        void handle_connect(const int src, const std::uint8_t *body, const std::size_t size);
-        void handle_accept(const int src, const std::uint8_t *body, const std::size_t size);
+        void handle_connect(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
+        void handle_accept(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
+        void handle_confirm(const int src, const std::uint8_t *body, const std::size_t size);
         void handle_refuse(const int src, const std::uint8_t *body, const std::size_t size);
         void handle_data(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
         void handle_close(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
+        /// What a CLOSE does to the connection it names.
+        void apply_close(const int src, const bool we_initiated, const std::uint32_t conn, const std::uint8_t reason);
+        /// The end of a link that the peer dropped: these connections, then the link.
+        void apply_link_drop(const int src, const std::vector<std::pair<bool, std::uint32_t>> &connections);
+        /// Stop the peer's link timer when no call of ours waits for the link any more.
+        void settle_link_timer(const int peer);
 
     public:
         /// The kernel lock, then the stack's. For every thread but the guest's own.
@@ -466,6 +517,14 @@ namespace eka2l1::epoc::bt::web {
             const std::uint32_t backlog, listener_owner *owner, int &error);
         void unlisten(const std::shared_ptr<listener> &lis);
 
+        /// Call a listener of the device at `addr`. With a link to it the call
+        /// leaves at once. Without one the link has to come up first, which
+        /// between two phones takes a second or more (the other phone is paged)
+        /// and here LINK_PAGE_US: the call leaves after that, and calls made
+        /// meanwhile leave with it, or sooner when the link comes up by a call
+        /// of the other side. Programs count on that time: ONE's host
+        /// calls a challenger back and asks for the link to be dropped in the
+        /// same breath, which a phone refuses while the link is coming up.
         std::shared_ptr<channel> connect(const device_address &addr, const std::uint16_t protocol,
             const std::uint16_t port, channel_owner *owner, int &error);
 
@@ -494,10 +553,14 @@ namespace eka2l1::epoc::bt::web {
         /// the peer goes; a phone also drops one that was idle for a while,
         /// which is not done here. Every connection with the peer ends with
         /// KErrDisconnected on both sides: pending reads complete with it,
-        /// later reads and writes get it, and so does a connect of ours that
-        /// was not answered yet. Listeners stay, here and there. Returns
-        /// KErrNotFound when there is no link with such a device, as the
-        /// phone's stack does.
+        /// later reads and writes get it, and so does a call of ours on that
+        /// link that was not answered yet. Listeners stay, here and there.
+        ///
+        /// As the phone's stack answers: KErrNotFound when there is no link
+        /// with such a device, and KErrCouldNotDisconnect when a call of ours
+        /// is only bringing the link up, which then goes on undisturbed. A
+        /// call that has left and is not answered yet counts as a link: the
+        /// phone has one by then.
         int disconnect_link(const device_address &addr);
 
         std::uint64_t start_timer(const std::int64_t microseconds, std::function<void()> fire);
