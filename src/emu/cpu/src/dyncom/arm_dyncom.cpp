@@ -40,6 +40,10 @@ namespace eka2l1::arm {
         , ticks_executed_(0)
         , mem_cache_(page_bits) {
         state_ = std::make_unique<ARMul_State>(this, USER32MODE);
+#if EKA2L1_PLATFORM(WEB)
+        // The clock's cost is measured now, not in the guest's first call.
+        webdiag::speed_clock_cost_ns();
+#endif
         // Cache the data TLB on the state so the inline memory accessors can hit
         // it without needing the full dyncom_core definition in armstate.h.
         state_->mem_cache_ = &mem_cache_;
@@ -194,26 +198,63 @@ namespace eka2l1::arm {
 
     void dyncom_core::set_tlb_page(address vaddr, std::uint8_t *ptr, prot protection) {
         mem_cache_.add(vaddr, ptr, protection);
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::page_added(state_.get(), vaddr);
+#endif
     }
 
     void dyncom_core::dirty_tlb_page(address addr) {
         mem_cache_.make_dirty(addr);
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::page_dropped(state_.get(), addr);
+#endif
     }
 
     void dyncom_core::flush_tlb() {
         mem_cache_.flush();
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::pages_dropped(state_.get());
+#endif
     }
 
     void dyncom_core::clear_instruction_cache() {
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.cache_clears.fetch_add(1, std::memory_order_relaxed);
 #endif
-        state_->instruction_cache.clear();
-        state_->trans_cache_buf_top = 0;
-        state_->flush_block_l1_cache();
+        state_->forget_all_blocks();
     }
 
     void dyncom_core::imb_range(address addr, std::size_t size) {
+#if EKA2L1_DYNCOM_WASMJIT
+        // A small range forgets the blocks that start in its pages and in
+        // the page before (a block may run one instruction into the next
+        // page), and the compiled code made from those pages; the rest stays.
+        // A game that writes code for itself (Crash Nitro Kart) or has a
+        // breakpoint patched in at every hit (Warhammer 40,000) would
+        // otherwise have everything translated anew a few hundred times a
+        // second, and nothing compiled at all.
+        constexpr std::size_t PARTIAL_MOST = 64 * 1024;
+        if (size && size <= PARTIAL_MOST) {
+            const std::uint32_t last = static_cast<std::uint32_t>((addr + size - 1) >> 12);
+            const std::uint32_t first = (addr >> 12) ? (addr >> 12) - 1 : 0;
+            wasmjit::forget_code(state_.get(), addr, static_cast<std::uint32_t>(size));
+            for (std::uint32_t page = first; page <= last; page++) {
+                const auto it = state_->blocks_by_page.find(page);
+                if (it == state_->blocks_by_page.end()) {
+                    continue;
+                }
+                for (const std::uint64_t key : it->second) {
+                    state_->instruction_cache.erase(key);
+                }
+                state_->blocks_by_page.erase(it);
+            }
+            // The quick table and the links between blocks point at blocks
+            // that are gone: they go too (by the generation, which also tells
+            // the recompiler, whose forget_code has expected it).
+            state_->flush_block_l1_cache();
+            return;
+        }
+#endif
         clear_instruction_cache();
     }
 
@@ -284,6 +325,9 @@ namespace eka2l1::arm {
 
         clear_instruction_cache();
         mem_cache_.flush();
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::pages_dropped(state_.get());
+#endif
     }
 #endif
 }

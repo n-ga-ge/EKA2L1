@@ -39,6 +39,7 @@
 #include <cpu/arm_interface.h>
 #include <cpu/dyncom/standin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -79,8 +80,20 @@ EM_JS(int, eka2l1_wasmjit_js_grow, (int count), {
     }
 });
 
+// Whether the host takes a module: asked of the smallest one that has a tail
+// call, to learn whether functions can go on in one another by themselves.
+EM_JS(int, eka2l1_wasmjit_js_valid, (const unsigned char *bytes, int size), {
+    try {
+        var copy = new Uint8Array(size);
+        copy.set(new Uint8Array(wasmMemory.buffer, bytes >>> 0, size));
+        return WebAssembly.validate(copy) ? 1 : 0;
+    } catch (e) {
+        return 0;
+    }
+});
+
 // Compiles the module and puts its functions "f0".. into the given slots.
-EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin), {
+EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin, int helper_write, int system_call), {
     try {
         bytes >>>= 0;
         slots >>>= 0;
@@ -88,7 +101,7 @@ EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const 
         var copy = new Uint8Array(size);
         copy.set(new Uint8Array(wasmMemory.buffer, bytes, size));
         var module = new WebAssembly.Module(copy);
-        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin) } });
+        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "t": wasmTable, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin), "h2": wasmTable.get(helper_write), "h3": wasmTable.get(system_call) } });
         var list = new Uint32Array(wasmMemory.buffer, slots, count);
         for (var i = 0; i < count; i++) {
             wasmTable.set(list[i], instance.exports["f" + i]);
@@ -130,6 +143,9 @@ namespace eka2l1::arm::wasmjit {
         }
         constexpr std::uint32_t MAP_BITS = 14;
         constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
+        constexpr std::uint32_t MAP_ASID_MIX = 0x9E3779B1U;
+        constexpr std::uint32_t PAGE_ASK = 1; // a word of the page table that says "ask the helper"
+        constexpr std::size_t PAGES_SET_MOST = 1U << 16;
         constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
         constexpr int SLOT_CHUNK = 256;
         constexpr std::uint32_t RETRY_AFTER = 8;
@@ -150,28 +166,95 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t g_exit_counts[EXIT_SLOTS];
 
         // The counters as other threads may read them.
-        std::atomic<std::uint64_t> g_published[14];
+        std::atomic<std::uint64_t> g_published[15];
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
-            return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * 0x9E3779B1U)) & (MAP_SIZE - 1);
+            return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * MAP_ASID_MIX)) & (MAP_SIZE - 1);
         }
 
-        // What generated code calls when its own TLB check misses: the host
-        // address of a guest address, or null. It does what the interpreter's
-        // slow path does up to the point where that would raise a fault: the
-        // memory system looks the page up and puts it in the TLB.
+        void learn_page(ARMul_State *cpu, std::uint32_t address);
+
+        // What generated code calls when its own page lookup does not answer:
+        // the host address of a guest address that is read, or null. It does
+        // what the interpreter does: a page the TLB has, under any of its
+        // three tags, is used; otherwise the memory system is asked, as the
+        // interpreter's slow path asks it up to the point where that would
+        // raise a fault, and puts the page in the TLB.
+        // The state's address, with the access's size in its low two bits
+        // (1, 2, 4 or 8 bytes): compiler.cpp, push_host_ptr.
+        ARMul_State *state_of(const std::uint32_t tagged) {
+            return reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(tagged & ~3U));
+        }
+
+        // Whether an access that the TLB does not serve runs into the next
+        // page: the interpreter's slow path then asks the memory system for
+        // the whole access, which may refuse it for the second page; that
+        // is left to the interpreter, which repeats the instruction.
+        bool runs_over(const ARMul_State *cpu, const std::uint32_t tagged, const std::uint32_t address) {
+            const std::uint32_t size = 1U << (tagged & 3);
+            const std::uint32_t mask = static_cast<std::uint32_t>(cpu->mem_cache_->page_mask);
+            return (address & mask) + size > mask + 1;
+        }
+
         std::uint32_t host_pointer(const std::uint32_t cpu_address, const std::uint32_t address) {
-            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            ARMul_State *cpu = state_of(cpu_address);
             r12l1::tlb *tlb = cpu->mem_cache_;
 
             std::uint8_t *host = tlb->lookup(address);
             if (!host) {
+                if (runs_over(cpu, cpu_address, address)) {
+                    return 0;
+                }
                 core *parent = cpu->parent();
                 std::uint8_t unused = 0;
                 if (!parent || !parent->read_8bit || !parent->read_8bit(address, &unused)) {
                     return 0;
                 }
                 host = tlb->lookup(address);
+            }
+            if (host) {
+                learn_page(cpu, address);
+            }
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(host));
+        }
+
+        // The same for a guest address that is written. The interpreter
+        // writes through any page the TLB has; one it has not goes to the
+        // memory system, which refuses a page that may not be written. So a
+        // miss is tried as the slow path would: the byte there is read and
+        // written back. When the write is refused, the entry the read put in
+        // is taken out again, so that the interpreter, which then runs the
+        // instruction, finds the TLB as it was before and raises the fault.
+        // (The byte is written back with the value just read; only the
+        // guest's thread writes guest memory while it runs, the kernel's
+        // calls included, so nothing can come in between.)
+        std::uint32_t host_pointer_write(const std::uint32_t cpu_address, const std::uint32_t address) {
+            ARMul_State *cpu = state_of(cpu_address);
+            r12l1::tlb *tlb = cpu->mem_cache_;
+
+            std::uint8_t *host = tlb->lookup(address);
+            if (!host) {
+                if (runs_over(cpu, cpu_address, address)) {
+                    return 0;
+                }
+                core *parent = cpu->parent();
+                std::uint8_t byte = 0;
+                // What the interpreter's refused write leaves: the TLB as it
+                // was, the entry the read below may push out included.
+                r12l1::tlb_entry &slot = tlb->entries[(address >> tlb->page_bits) & (r12l1::TLB_ENTRY_COUNT - 1)];
+                const r12l1::tlb_entry before = slot;
+                if (!parent || !parent->read_8bit || !parent->write_8bit || !parent->read_8bit(address, &byte)) {
+                    return 0;
+                }
+                if (!parent->write_8bit(address, &byte)) {
+                    slot = before;
+                    page_dropped(cpu, address);
+                    return 0;
+                }
+                host = tlb->lookup(address);
+            }
+            if (host) {
+                learn_page(cpu, address);
             }
             return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(host));
         }
@@ -197,8 +280,40 @@ namespace eka2l1::arm::wasmjit {
         // lookup between two functions, which must be quick.
         std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> all;
         std::vector<map_entry> map;
+        // What generated code reads to find its way in `map` (layout::asid,
+        // asid_mix, linked): the address space the processor is in, that
+        // times map_slot()'s constant, and the steps it took by itself.
+        std::uint32_t link_asid = 0;
+        std::uint32_t link_asid_mix = 0;
+        std::uint32_t linked = 0;
         std::vector<std::uint32_t> free_slots;
         std::vector<std::uint32_t> used_slots;
+
+        // What each live function was made from, for throwing away the ones
+        // made from code that changed (forget_code): its pages, and the
+        // blocks it put into the map (an address space and key each).
+        struct function_info {
+            std::vector<std::uint32_t> pages;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
+            std::vector<std::uint64_t> keys;
+        };
+        std::unordered_map<std::uint32_t, function_info> functions; // by table slot
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> functions_by_page;
+
+        // The page table: for every page of the guest's address space a word
+        // for reading and one for writing. PAGE_ASK (odd) sends generated
+        // code to the helper; anything else (even) is what to add to a guest
+        // address in the page to have the host's. A word is set from an
+        // entry of the interpreter's TLB (learn_page), under the tag that
+        // entry has, and taken back when the TLB is told to forget the page
+        // or everything (page_dropped, pages_dropped). It outlives the
+        // entry's eviction by another page, which changes nothing: the page
+        // is still the guest's, and the TLB's slow path would only put the
+        // same entry back. `pages_set` lists the pages that have a word.
+        std::vector<std::uint32_t> pages;
+        std::vector<std::uint32_t> pages_set;
+        std::vector<bool> listed; // by page: on pages_set
+        std::uint32_t page_bits = 12;
 
         // Blocks halfway to being hot, whose regions go into the next module.
         struct warm_block {
@@ -306,6 +421,8 @@ namespace eka2l1::arm::wasmjit {
                 free_slots.insert(free_slots.end(), used_slots.rbegin(), used_slots.rend());
                 used_slots.clear();
             }
+            functions.clear();
+            functions_by_page.clear();
             clear_map();
             asked = 0;
             window_spent = 0;
@@ -315,14 +432,20 @@ namespace eka2l1::arm::wasmjit {
         }
 
         void publish() {
-            const std::uint64_t values[14] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
-                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained };
-            for (int i = 0; i < 14; i++) {
+            const std::uint64_t values[15] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
+                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained, n.forgotten };
+            for (int i = 0; i < 15; i++) {
                 g_published[i].store(values[i], std::memory_order_relaxed);
             }
             published_regions = n.regions;
         }
     };
+
+    static std::atomic<bool> g_retune{ false };
+
+    void retune() {
+        g_retune.store(true, std::memory_order_relaxed);
+    }
 
     settings &tune() {
         return g_settings;
@@ -346,8 +469,8 @@ namespace eka2l1::arm::wasmjit {
 
     counters totals() {
         counters c;
-        std::uint64_t v[14];
-        for (int i = 0; i < 14; i++) {
+        std::uint64_t v[15];
+        for (int i = 0; i < 15; i++) {
             v[i] = g_published[i].load(std::memory_order_relaxed);
         }
         c.regions = v[0];
@@ -364,6 +487,7 @@ namespace eka2l1::arm::wasmjit {
         c.insts = v[11];
         c.modules = v[12];
         c.chained = v[13];
+        c.forgotten = v[14];
         return c;
     }
 
@@ -406,6 +530,32 @@ namespace eka2l1::arm::wasmjit {
         j->where.page_bits = static_cast<std::uint32_t>(tlb->page_bits);
         j->where.exit_counts = address(&g_exit_counts[0]);
 
+        // With tail calls a function goes on in the next one by itself.
+        {
+            module_function probe_function;
+            code_writer w;
+            w.get(0);
+            w.get(1);
+            w.i32c(0);
+            w.return_call_indirect(0);
+            probe_function.body.append(w);
+            const std::vector<std::uint8_t> module = build_module({ probe_function }, j->shared, true);
+            if (eka2l1_wasmjit_js_valid(module.data(), static_cast<int>(module.size()))) {
+                j->where.map = address(j->map.data());
+                j->where.map_bits = MAP_BITS;
+                j->where.asid = address(&j->link_asid);
+                j->where.asid_mix = address(&j->link_asid_mix);
+                j->where.linked = address(&j->linked);
+            }
+        }
+
+        // The helpers find the access's size in the state address's low bits.
+        if (j->where.cpu & 3) {
+            delete j;
+            g_available.store(0, std::memory_order_relaxed);
+            return nullptr;
+        }
+
         // Generated code reaches the state's fields as offsets from Reg[0].
         for (const std::uint32_t field : { j->where.nflag, j->where.zflag, j->where.cflag, j->where.vflag, j->where.tflag,
                  j->where.cpsr, j->where.num_to_execute }) {
@@ -424,6 +574,12 @@ namespace eka2l1::arm::wasmjit {
             g_available.store(0, std::memory_order_relaxed);
             return nullptr;
         }
+
+        // The page table: two words for each page of the 32-bit address space.
+        j->page_bits = j->where.page_bits;
+        j->pages.assign(static_cast<std::size_t>(2) << (32 - j->page_bits), PAGE_ASK);
+        j->listed.assign(static_cast<std::size_t>(1) << (32 - j->page_bits), false);
+        j->where.pages = address(j->pages.data());
         return j;
     }
 
@@ -452,6 +608,14 @@ namespace eka2l1::arm::wasmjit {
             return;
         }
 
+        if (g_retune.exchange(false, std::memory_order_relaxed)) {
+            // As dyncom_core::clear_instruction_cache() does it: the blocks
+            // go, and with them their headers, which is what says that a
+            // block has compiled code. The functions follow when the
+            // generation is next compared.
+            cpu->forget_all_blocks();
+        }
+
         g_threshold = g_settings.threshold ? g_settings.threshold : 1;
         g_warm = g_settings.batch_regions > 1 ? g_threshold / 2 : 0;
         cpu->jit = j;
@@ -465,6 +629,186 @@ namespace eka2l1::arm::wasmjit {
         // The counters are for people; they need not be fresh to the slice.
         if (j->n.regions != j->published_regions || (++j->slices & 31) == 0) {
             j->publish();
+        }
+    }
+
+    namespace {
+        void learn_page(ARMul_State *cpu, const std::uint32_t address) {
+            state *j = cpu->jit_state;
+            if (!j || j->pages.empty()) {
+                return;
+            }
+            r12l1::tlb *tlb = cpu->mem_cache_;
+            const std::uint32_t page = address >> j->page_bits;
+            const std::uint32_t start = page << j->page_bits;
+            const r12l1::tlb_entry &entry = tlb->entries[page & (r12l1::TLB_ENTRY_COUNT - 1)];
+            if (!entry.host_base) {
+                return;
+            }
+            const std::uint32_t offset = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(entry.host_base)) - start;
+            if (offset & 1) {
+                return; // cannot be told from PAGE_ASK: such a page is always asked for
+            }
+            const bool read = entry.read_addr == start;
+            const bool write = entry.write_addr == start;
+            if (!read && !write) {
+                return;
+            }
+            // Listed first: a page with a word set is always on the list
+            // that pages_dropped() goes through.
+            if (!j->listed[page]) {
+                if (j->pages_set.size() >= PAGES_SET_MOST) {
+                    pages_dropped(cpu); // a list that only grew: start again
+                }
+                j->pages_set.push_back(page);
+                j->listed[page] = true;
+            }
+            // The entry says all there is about the page now (an entry put in
+            // again may have another protection).
+            std::uint32_t *words = &j->pages[static_cast<std::size_t>(page) * 2];
+            words[0] = read ? offset : PAGE_ASK;
+            words[1] = write ? offset : PAGE_ASK;
+        }
+    }
+
+    void forget_code(ARMul_State *cpu, const std::uint32_t address, const std::uint32_t size) {
+        const std::uint32_t first_page = address >> 12;
+        const std::uint32_t last_page = (address + (size ? size : 1) - 1) >> 12;
+        const std::uint64_t end = static_cast<std::uint64_t>(address) + size;
+        state *j = cpu->jit_state;
+        if (!j) {
+            return;
+        }
+        // The function table is the owning thread's, and the functions of an
+        // earlier generation are all thrown away anyway (sync): either way
+        // the generation change that follows does it all.
+        if (!pthread_equal(j->owner, pthread_self()) || j->gen != cpu->trans_gen) {
+            return;
+        }
+
+        std::vector<std::uint32_t> slots;
+        for (std::uint32_t page = first_page; page <= last_page; page++) {
+            const auto it = j->functions_by_page.find(page);
+            if (it != j->functions_by_page.end()) {
+                slots.insert(slots.end(), it->second.begin(), it->second.end());
+            }
+        }
+        std::sort(slots.begin(), slots.end());
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+
+        for (const std::uint32_t slot : slots) {
+            const auto it = j->functions.find(slot);
+            if (it == j->functions.end()) {
+                continue;
+            }
+            // Made from the bytes that changed? A function made from other
+            // code in the same page stays (a game that writes code into a
+            // buffer runs code beside it).
+            bool touched = false;
+            for (const auto &span : it->second.spans) {
+                touched = touched || (span.first < end && address < span.second);
+            }
+            if (!touched) {
+                continue;
+            }
+            for (const std::uint64_t wide_key : it->second.keys) {
+                j->drop(wide_key);
+                // An interpreter block that is kept (its code did not change)
+                // and was sent to this function counts towards a function of
+                // its own again.
+                const std::uint32_t key = static_cast<std::uint32_t>(wide_key);
+                const std::uint64_t block_key = (wide_key & 0xFFFFFFFF00000000ULL) | (key & ~1U);
+                const auto block = cpu->instruction_cache.find(block_key);
+                if (block != cpu->instruction_cache.end()) {
+                    block_header *h = reinterpret_cast<block_header *>(&cpu->trans_cache_buf[block->second - sizeof(block_header)]);
+                    if (h->fn == (HEADER_COMPILED | slot)) {
+                        h->fn = 0;
+                    }
+                }
+            }
+            for (const std::uint32_t page : it->second.pages) {
+                std::vector<std::uint32_t> &list = j->functions_by_page[page];
+                list.erase(std::remove(list.begin(), list.end(), slot), list.end());
+                if (list.empty()) {
+                    j->functions_by_page.erase(page);
+                }
+            }
+            j->functions.erase(it);
+            j->used_slots.erase(std::remove(j->used_slots.begin(), j->used_slots.end(), slot), j->used_slots.end());
+            eka2l1_wasmjit_js_release(&slot, 1);
+            j->free_slots.push_back(slot);
+            j->n.live--;
+            j->n.forgotten++;
+        }
+
+        // The interpreter moves its generation on next: that is this, seen.
+        j->gen = cpu->trans_gen + 1;
+    }
+
+    namespace {
+        // What compiled code calls for a system call (compiler.cpp,
+        // gen_system_call): the interpreter's SWI, from its budget's rebase
+        // to its LOAD_NZCVT. The answer is the room the slice has left after
+        // `executed` instructions, or ~0 (none) when compiled code must stop
+        // here: the translations changed under it (the call was an IMB_Range,
+        // say), or the processor is no longer where compiled code may run.
+        std::uint32_t system_call(const std::uint32_t cpu_address, const std::uint32_t number, const std::uint32_t executed) {
+            ARMul_State *cpu = state_of(cpu_address);
+            const std::uint32_t gen = cpu->trans_gen;
+
+            cpu->NumInstrsToExecute = executed >= cpu->NumInstrsToExecute ? 0 : cpu->NumInstrsToExecute - executed;
+            cpu->Cpsr = (cpu->Cpsr & 0x0fffffdf) | (cpu->NFlag << 31) | (cpu->ZFlag << 30) | (cpu->CFlag << 29) | (cpu->VFlag << 28)
+                | (cpu->TFlag << 5);
+            cpu->RaiseSystemCall(number);
+            cpu->exmonitor()->clear_exclusive();
+            cpu->NFlag = cpu->Cpsr >> 31;
+            cpu->ZFlag = (cpu->Cpsr >> 30) & 1;
+            cpu->CFlag = (cpu->Cpsr >> 29) & 1;
+            cpu->VFlag = (cpu->Cpsr >> 28) & 1;
+            cpu->TFlag = (cpu->Cpsr >> 5) & 1;
+
+            if (cpu->trans_gen != gen) {
+                // A whole flush leaves the functions of the generation before
+                // in the map until they are synced away: now, so that the way
+                // out finds none of them.
+                if (cpu->jit_state && cpu->jit_state->gen != cpu->trans_gen) {
+                    cpu->jit_state->sync(cpu);
+                }
+                return ~0U;
+            }
+            if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
+                return ~0U;
+            }
+            const std::uint64_t budget = cpu->NumInstrsToExecute;
+            if (budget <= executed) {
+                return ~0U;
+            }
+            return static_cast<std::uint32_t>(std::min<std::uint64_t>(budget - executed, 0x7FFFFFFF));
+        }
+    }
+
+    void page_added(ARMul_State *cpu, const std::uint32_t address) {
+        learn_page(cpu, address);
+    }
+
+    void page_dropped(ARMul_State *cpu, const std::uint32_t address) {
+        state *j = cpu->jit_state;
+        if (j && !j->pages.empty()) {
+            std::uint32_t *words = &j->pages[static_cast<std::size_t>(address >> j->page_bits) * 2];
+            words[0] = PAGE_ASK;
+            words[1] = PAGE_ASK;
+        }
+    }
+
+    void pages_dropped(ARMul_State *cpu) {
+        state *j = cpu->jit_state;
+        if (j && !j->pages.empty()) {
+            for (const std::uint32_t page : j->pages_set) {
+                j->pages[static_cast<std::size_t>(page) * 2] = PAGE_ASK;
+                j->pages[static_cast<std::size_t>(page) * 2 + 1] = PAGE_ASK;
+                j->listed[page] = false;
+            }
+            j->pages_set.clear();
         }
     }
 
@@ -547,6 +891,8 @@ namespace eka2l1::arm::wasmjit {
             std::uint32_t entry_blk;
             std::uint32_t slot;
             std::vector<std::uint64_t> added; // what it put into the map
+            std::vector<std::uint32_t> pages;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
         };
         std::vector<member> members;
         std::vector<module_function> functions;
@@ -571,7 +917,7 @@ namespace eka2l1::arm::wasmjit {
                 return false;
             }
 
-            member m{ header, key, space, r.entry_blk, slot, {} };
+            member m{ header, key, space, r.entry_blk, slot, {}, std::move(r.pages), std::move(r.spans) };
             for (const region::entry &e : r.entries) {
                 if (j->put(e.key, space, slot, e.blk)) {
                     m.added.push_back(state::wide(e.key, space));
@@ -610,6 +956,8 @@ namespace eka2l1::arm::wasmjit {
 
         const int helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer));
         const int standin_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&run_standin));
+        const int helper_write = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer_write));
+        const int system_call_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&system_call));
         std::uint64_t module_bytes = 0;
 
         // Hands the functions `from` to `to` to the host as one module.
@@ -619,9 +967,9 @@ namespace eka2l1::arm::wasmjit {
                 slots.push_back(members[i].slot);
             }
             const std::vector<module_function> part(functions.begin() + from, functions.begin() + to);
-            const std::vector<std::uint8_t> module = build_module(part, j->shared);
+            const std::vector<std::uint8_t> module = build_module(part, j->shared, j->where.map != 0);
             if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
-                    standin_helper)) {
+                    standin_helper, helper_write, system_call_helper)) {
                 return false;
             }
             module_bytes += module.size();
@@ -636,8 +984,16 @@ namespace eka2l1::arm::wasmjit {
             m.header->fn = HEADER_NEVER;
             j->n.failed++;
         };
-        const auto link = [&](const member &m) {
+        const auto link = [&](member &m) {
             j->used_slots.push_back(m.slot);
+            for (const std::uint32_t page : m.pages) {
+                j->functions_by_page[page].push_back(m.slot);
+            }
+            state::function_info &info = j->functions[m.slot];
+            info.pages = std::move(m.pages);
+            info.spans = std::move(m.spans);
+            info.keys = m.added;
+            info.keys.push_back(state::wide(m.key, m.asid)); // its own header points at it too
             m.header->fn = HEADER_COMPILED | m.slot;
             m.header->blk = m.entry_blk;
             j->n.regions++;
@@ -646,7 +1002,7 @@ namespace eka2l1::arm::wasmjit {
 
         bool first_linked = first;
         if (load(0, members.size())) {
-            for (const member &m : members) {
+            for (member &m : members) {
                 link(m);
             }
         } else {
@@ -693,8 +1049,20 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t blk = h->blk;
         std::uint32_t chained = 0;
 
+        // Functions that go on in one another by themselves look blocks up
+        // as find() does, in this address space.
+        j->link_asid = asid;
+        j->link_asid_mix = asid * MAP_ASID_MIX;
+        j->linked = 0;
+
         for (;; chained++) {
             const std::uint32_t after = reinterpret_cast<jit_fn>(static_cast<std::uintptr_t>(fn))(n, blk);
+            // A system call made from compiled code may have changed what
+            // run() requires (see above).
+            if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
+                n = after;
+                break;
+            }
             if (after == n) {
                 // Nothing ran: the slice is nearly over, or the instruction
                 // at Reg[15] is the interpreter's.
@@ -715,7 +1083,7 @@ namespace eka2l1::arm::wasmjit {
         }
 
         j->n.calls++;
-        j->n.chained += chained;
+        j->n.chained += chained + j->linked;
         j->n.insts += n - before;
         num_instrs = n;
         return n != before;

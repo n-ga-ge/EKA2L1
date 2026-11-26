@@ -31,6 +31,7 @@ namespace eka2l1::web {
             { "failed", number(c.failed) },
             { "deferred", number(c.deferred) },
             { "flushes", number(c.flushes) },
+            { "forgotten", number(c.forgotten) },
             { "entries", number(c.calls) },
             { "chained", number(c.chained) },
             { "instructions", number(c.insts) },
@@ -67,8 +68,38 @@ namespace eka2l1::web {
                 take("copiedInstructions", tune.max_copied_insts, 0, 20000);
                 take("batchRegions", tune.batch_regions, 1, 64);
                 take("batchBytes", tune.batch_bytes, 1, 1 << 24);
+                // Numbers too, so that ?jitset=link:0,countExits:1 can set them.
                 if (body["countExits"].is_boolean()) {
                     tune.count_exits = body["countExits"].boolean();
+                } else if (body["countExits"].is_number()) {
+                    tune.count_exits = body["countExits"].number() != 0;
+                }
+                if (body["link"].is_boolean()) {
+                    tune.link = body["link"].boolean();
+                } else if (body["link"].is_number()) {
+                    tune.link = body["link"].number() != 0;
+                }
+                take("registers", tune.registers, 0, 2);
+                if (body["systemCalls"].is_boolean()) {
+                    tune.system_calls = body["systemCalls"].boolean();
+                } else if (body["systemCalls"].is_number()) {
+                    tune.system_calls = body["systemCalls"].number() != 0;
+                }
+                if (body["directState"].is_boolean()) {
+                    tune.direct_state = body["directState"].boolean();
+                } else if (body["directState"].is_number()) {
+                    tune.direct_state = body["directState"].number() != 0;
+                }
+                if (body["pageTable"].is_boolean()) {
+                    tune.page_table = body["pageTable"].boolean();
+                } else if (body["pageTable"].is_number()) {
+                    tune.page_table = body["pageTable"].number() != 0;
+                }
+                // "again": true has everything compiled anew under the limits
+                // as they are now, so that two settings can be compared
+                // within one session.
+                if (body["again"].is_boolean() && body["again"].boolean()) {
+                    arm::wasmjit::retune();
                 }
             } catch (const std::exception &error) {
                 res = control::response::error(400, "bad_request", error.what());

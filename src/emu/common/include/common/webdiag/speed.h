@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -20,6 +21,30 @@ namespace eka2l1::webdiag {
     inline std::uint64_t speed_clock_us() {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()) + 1;
+    }
+
+    /// What one reading of speed_clock_us() costs, in nanoseconds: measured
+    /// once, in batches long enough to see past a coarse clock, and the
+    /// cheapest batch taken, since the thread can be stopped in any of them
+    /// (one measurement in a single batch said 66 microseconds).
+    inline std::uint64_t speed_clock_cost_ns() {
+        static const std::uint64_t cost = [] {
+            constexpr int BATCHES = 24;
+            constexpr int READINGS = 400;
+            std::uint64_t least = ~0ULL;
+            std::uint64_t sink = 0;
+            for (int batch = 0; batch < BATCHES; batch++) {
+                const auto from = std::chrono::steady_clock::now();
+                for (int i = 0; i < READINGS; i++) {
+                    sink += speed_clock_us();
+                }
+                const auto to = std::chrono::steady_clock::now();
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
+                least = std::min<std::uint64_t>(least, static_cast<std::uint64_t>(ns > 0 ? ns : 0) / READINGS);
+            }
+            return least + (sink == 0 ? 1 : 0);
+        }();
+        return cost;
     }
 
     /// A time that is running: the total of the stretches that ended, and the
@@ -109,6 +134,12 @@ namespace eka2l1::webdiag {
         // code; a call still under way is not in it yet.
         std::atomic<std::uint64_t> calls{ 0 };
         std::atomic<std::uint64_t> call_us{ 0 };
+        // What of call_us is the clock's own: a timed call holds one reading
+        // of the clock, about a microsecond on the web, more than many calls
+        // take. Glimmerati makes a million system calls a second, and without
+        // this they added up to more time than there was (`own` 1.37). The
+        // report gives call_us less this (diag_speed.cpp).
+        std::atomic<std::uint64_t> call_clock_ns{ 0 };
 
         // What the thread that runs the guest is doing at this moment, for a
         // sampler on another thread (POST /v1/debug/profile): inside the
@@ -181,6 +212,12 @@ namespace eka2l1::webdiag {
         std::uint32_t timed = 0;
         std::uint32_t timed_us = 0;
         bool quick = false;
+        // For telling which calls are made most: the last number that came
+        // here, and how many calls did (kept when the kind is learned again).
+        // Read by the diagnostics' thread, hence atomics (relaxed: only this
+        // thread writes them).
+        std::atomic<std::uint32_t> number{ 0 };
+        std::atomic<std::uint64_t> count{ 0 };
     };
 
     struct speed_call_kinds {
@@ -193,12 +230,12 @@ namespace eka2l1::webdiag {
             return kinds[(number * 0x9E3779B1U) >> 22];
         }
 
-        /// One time in SPEED_CALL_SAMPLE.
-        bool pick() {
+        /// One time in `one_in` (a power of two).
+        bool pick(const std::uint32_t one_in = SPEED_CALL_SAMPLE) {
             random ^= random << 13;
             random ^= random >> 17;
             random ^= random << 5;
-            return (random >> 16) % SPEED_CALL_SAMPLE == 0;
+            return ((random >> 8) & (one_in - 1)) == 0;
         }
     };
 
@@ -209,11 +246,13 @@ namespace eka2l1::webdiag {
     /// second must not teach "quick" to the slot of a system call that waits.
     inline speed_call_kinds speed_hooks;
 
+
     /// Lives for one system call: see above. `in_call` is kept for every call.
     struct speed_system_call_scope {
         speed_call_kinds &kinds;
         speed_call_kind &kind;
         bool timed = false;
+        bool sampled = false; // timed one time in SPEED_CALL_SAMPLE, and counted that many times
         std::uint64_t started_us = 0;
 
         explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls)
@@ -224,7 +263,10 @@ namespace eka2l1::webdiag {
             // Only this thread writes the flag and the counts, so they are
             // loaded and stored, not added to under a lock.
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            timed = !kind.quick || kinds.pick();
+            kind.number.store(number, std::memory_order_relaxed);
+            kind.count.store(kind.count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            sampled = kind.quick;
+            timed = !sampled || kinds.pick();
 
             if (timed) {
                 started_us = speed_clock_us();
@@ -244,12 +286,16 @@ namespace eka2l1::webdiag {
                 // and says nothing about how long the kind takes when it does
                 // not wait, so the kind is learned again.
                 const bool waited = took > SPEED_CALL_SLOW_US;
-                const std::uint64_t counted = (kind.quick && !waited) ? took * SPEED_CALL_SAMPLE : took;
+                const std::uint64_t counted = (sampled && !waited) ? took * SPEED_CALL_SAMPLE : took;
 
                 speed.call_us.store(speed.call_us.load(std::memory_order_relaxed) + counted, std::memory_order_relaxed);
+                const std::uint64_t clock_ns = speed_clock_cost_ns() * ((sampled && !waited) ? SPEED_CALL_SAMPLE : 1);
+                speed.call_clock_ns.store(speed.call_clock_ns.load(std::memory_order_relaxed) + clock_ns, std::memory_order_relaxed);
 
                 if (waited) {
-                    kind = speed_call_kind{};
+                    kind.timed = 0;
+                    kind.timed_us = 0;
+                    kind.quick = false;
                 } else if (!kind.quick) {
                     kind.timed++;
                     kind.timed_us += static_cast<std::uint32_t>(took);
@@ -285,6 +331,7 @@ namespace eka2l1::webdiag {
             const std::uint64_t now = speed_clock_us();
 
             speed.call_us.fetch_add(now > started_us ? now - started_us : 0, std::memory_order_relaxed);
+            speed.call_clock_ns.fetch_add(speed_clock_cost_ns(), std::memory_order_relaxed);
             speed.calls.fetch_add(1, std::memory_order_relaxed);
             speed.in_call.fetch_sub(1, std::memory_order_relaxed);
         }

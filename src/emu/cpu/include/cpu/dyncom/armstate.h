@@ -388,6 +388,30 @@ public:
     std::unordered_map<std::uint64_t, std::size_t> instruction_cache;
     std::uint32_t instruction_cache_asid = 0;
 
+#if EKA2L1_DYNCOM_WASMJIT
+    // The keys of instruction_cache by the 4 KB page their block starts in,
+    // so that an IMB_Range of a few bytes forgets the blocks it touches and
+    // not every block (forget_code). A block ends at a page boundary, or one
+    // Thumb instruction after it, so it touches its own page and at most
+    // the next one.
+    std::unordered_map<std::uint32_t, std::vector<std::uint64_t>> blocks_by_page;
+
+    void note_block(const std::uint64_t key, const std::uint32_t pc) {
+        blocks_by_page[pc >> 12].push_back(key);
+    }
+#endif
+
+    // Every translated block is forgotten and the translation buffer starts
+    // again from the beginning.
+    void forget_all_blocks() {
+        instruction_cache.clear();
+#if EKA2L1_DYNCOM_WASMJIT
+        blocks_by_page.clear();
+#endif
+        trans_cache_buf_top = 0;
+        flush_block_l1_cache();
+    }
+
     // Sorted addresses a hook instruction is emitted in front of (see
     // arm::core::set_hooks). Changing it needs the cache cleared.
     std::vector<std::uint32_t> hook_addrs;

@@ -81,12 +81,42 @@ namespace eka2l1::arm::wasmjit {
         // is done and the others are put off, as when the time for
         // compiling is used up, but by count instead of by the clock. 0: off.
         std::uint32_t defer_all_but_one_in = 0;
+        // A function that is left for a block another function has goes there
+        // itself, by a tail call, where the host has them; otherwise, and
+        // with this off, it returns and the runtime looks the block up.
+        bool link = true;
+        // A load or store finds its page in the runtime's page table (one
+        // load) instead of the interpreter's TLB (a tag, a comparison and
+        // the base).
+        bool page_table = true;
+        // Where the guest's registers are while a function runs.
+        //   0  in locals for the length of the function: the ones it reads
+        //      are loaded at entry, and every write goes to the state too
+        //   1  the same, but a write goes to the state only where the
+        //      function is left
+        //   2  in the state: a block loads a register the first time it
+        //      reads it and writes every new value through, and nothing is
+        //      carried in locals from one block to the next
+        std::uint32_t registers = 2;
+        // The processor state is addressed by a constant, not through a
+        // local that holds its address.
+        bool direct_state = true;
+        // A system call is made from compiled code, through the same call
+        // the interpreter makes, and compiled code goes on where the call
+        // left the program counter (with settings::registers 2 only).
+        bool system_calls = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
     // The values the next compiled region uses. Changing them is for tests and
     // measurements.
     settings &tune();
+
+    /// Has everything compiled thrown away at the processor's next time
+    /// slice, with the interpreter's translations, so that what runs from
+    /// then on was compiled under the limits as they are now. For
+    /// measurements that compare two settings within one session.
+    void retune();
 
     // The switch, on from the start. It may be called from any thread and
     // takes effect when the core starts its next time slice.
@@ -112,6 +142,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint64_t deferred = 0; // compilations put off because enough time went into compiling just then
         std::uint64_t flushes = 0;
         std::uint64_t live = 0; // functions in the table now
+        std::uint64_t forgotten = 0; // functions thrown away because the code they came from changed
         std::uint64_t calls = 0; // entries from the interpreter
         std::uint64_t chained = 0; // steps from one compiled function straight to the next
         std::uint64_t insts = 0; // guest instructions run in compiled code
@@ -126,6 +157,21 @@ namespace eka2l1::arm::wasmjit {
     struct state;
 
     void slice_begin(ARMul_State *cpu);
+
+    // Guest code from `address` on, `size` bytes, changed: every compiled
+    // function made from an instruction there goes, the rest stays, and the
+    // generation the interpreter is about to move on by one is taken as
+    // seen. Called before the interpreter forgets its blocks in those pages
+    // and moves its generation on.
+    void forget_code(ARMul_State *cpu, std::uint32_t address, std::uint32_t size);
+
+    // The interpreter's data TLB changed: a page was put in, one was taken
+    // out, or all were. The recompiler keeps a table of its own of the pages
+    // the TLB was told of (runtime.cpp, "The page table"); these keep it
+    // true. Called after the TLB itself was changed.
+    void page_added(ARMul_State *cpu, std::uint32_t address);
+    void page_dropped(ARMul_State *cpu, std::uint32_t address);
+    void pages_dropped(ARMul_State *cpu);
     void slice_end(ARMul_State *cpu);
     void destroy(ARMul_State *cpu);
 

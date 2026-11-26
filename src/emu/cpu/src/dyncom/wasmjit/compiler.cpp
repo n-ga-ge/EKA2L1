@@ -30,7 +30,7 @@
 //
 //   (func (param $n i32) (param $blk i32) (result i32)
 //     read the slice's budget; load the registers and flags the region reads
-//     block $exit
+//     block $link block $exit
 //       loop $head
 //         block $bN-1 ... block $b1 block $b0
 //           br_table $b0 $b1 ... (local.get $blk)
@@ -41,7 +41,9 @@
 //         ...
 //       end
 //     end
-//     store Reg[15] and the flags; return $n)
+//     store the registers written, Reg[15] and the flags
+//     end                           ;; $link
+//     go on in the function that has the block at Reg[15], or return $n)
 //
 // A branch to a later block is a `br` to that block's label. A branch to an
 // earlier block (or to itself) sets $blk and goes round $head; before it does,
@@ -49,9 +51,13 @@
 // another thread is seen. $n is the number of guest instructions run in the
 // slice, as the interpreter counts them; a block starts by checking that the
 // budget has room for all of it, and leaves to the interpreter when not, so a
-// slice ends at the same instruction as it does interpreted. Registers live in locals and every
-// write also goes to the state, so the state is right at each exit and only
-// Reg[15] and the flags are stored there.
+// slice ends at the same instruction as it does interpreted. Registers live
+// in locals for the length of the function: the ones it reads or writes are
+// loaded at entry, and the ones it writes are stored at the one way out
+// ($exit), with Reg[15] and the flags. Nothing reads the state in between: a
+// memory access that the TLB cannot serve asks the helper, which needs no
+// register, and a stand-in, which works on the state, gets every register
+// stored in front of its call.
 //
 // Flags: N and Z are two locals (N is the sign of one, Z is set when the other
 // is zero), so setting them costs nothing. C and V are computed when something
@@ -378,8 +384,10 @@ namespace eka2l1::arm::wasmjit {
 
         // The module's functions: the two imported helpers (the one that
         // finds a page, the one that runs a stand-in), then the regions.
-        constexpr u32 FUNC_HELPER = 0;
+        constexpr u32 FUNC_HELPER = 0; // the host's address of a guest address that is read
         constexpr u32 FUNC_STANDIN = 1;
+        constexpr u32 FUNC_HELPER_WRITE = 2; // and of one that is written
+        constexpr u32 FUNC_SYSTEM_CALL = 3; // a system call: (cpu, number, executed) -> room left
 
         enum : std::uint8_t {
             F_N = 1,
@@ -443,6 +451,7 @@ namespace eka2l1::arm::wasmjit {
                 int depth;
                 flag_state fs;
                 u32 regs_read;
+                u32 blk_loaded;
                 u32 blk_def;
                 std::uint8_t fl_used;
                 std::uint8_t fl_set;
@@ -470,13 +479,19 @@ namespace eka2l1::arm::wasmjit {
             std::vector<call_site> calls_;
 
             code_writer c;
+            int link_label_ = 0;
             int exit_label_ = 0;
             int head_label_ = 0;
             int cur_block_ = 0;
 
             flag_state fs_;
             u32 regs_read_ = 0; // registers whose value at entry the code may read
+            u32 regs_written_ = 0; // registers the code may write: stored at the exit
+            u32 acc_bases_ = 0; // registers an access of this block went through, unchanged since
+            std::vector<std::pair<u32, u32>> standin_spans_; // code the stand-ins called in front of blocks rely on
+            bool has_standin_ = false; // a stand-in is called: it wants every register in the state
             u32 blk_def_ = 0; // registers the block has written on every path so far
+            u32 blk_loaded_ = 0; // registers the block has loaded from the state (settings::registers 2)
             std::uint8_t fl_used_ = 0;
             std::uint8_t fl_set_ = 0;
             int in_cond_ = 0;
@@ -491,6 +506,7 @@ namespace eka2l1::arm::wasmjit {
 
             // State access
             u32 pc_value(const dinst &d, bool word_aligned) const;
+            void push_state(code_writer &w) const;
             void get_reg(int r, const dinst &d, bool word_aligned = false);
             void set_reg(int r);
             void store_tflag_const(u32 v);
@@ -521,7 +537,7 @@ namespace eka2l1::arm::wasmjit {
             bool sets_flags(const dinst &d) const;
             bool carry_into_capture(const dinst &d) const;
             bool push_shifter(const dinst &d, bool want_carry, shifter_carry &sc);
-            void push_host_ptr(bool write, int k, const dinst &d);
+            void push_host_ptr(bool write, int k, const dinst &d, u32 size = 4);
             result gen_inst(const dinst &d, int k, const dinst *prev);
             result gen_body(const dinst &d, int k);
             result gen_dp(const dinst &d, int k);
@@ -534,6 +550,7 @@ namespace eka2l1::arm::wasmjit {
             void push_cpsr();
             int standin_at(u32 pc);
             void gen_standin(const block &b, int standin);
+            result gen_system_call(const dinst &d, int k);
             void gen_block(int index);
         };
 
@@ -932,9 +949,36 @@ namespace eka2l1::arm::wasmjit {
             return (word_aligned ? (d.pc & ~3U) : (d.pc & ~1U)) + 2 * d.size;
         }
 
+        // The address of Reg[0], which the state's fields are short offsets
+        // from: a constant (settings::direct_state), or the local that was
+        // given it at entry.
+        void compiler::push_state(code_writer &w) const {
+            if (limits_.direct_state) {
+                w.i32c(at_.reg);
+            } else {
+                w.get(L_STATE);
+            }
+        }
+
         void compiler::get_reg(const int r, const dinst &d, const bool word_aligned) {
             if (r == 15) {
                 c.i32c(pc_value(d, word_aligned));
+                return;
+            }
+            if (limits_.registers == 2) {
+                // The block's first read of a register it has not written:
+                // from the state. Inside a conditional instruction that is
+                // not "the block has it" for what follows.
+                if (!((blk_def_ | blk_loaded_) & (1U << r))) {
+                    push_state(c);
+                    c.i32_load(4 * r);
+                    c.tee(L_R0 + r);
+                    if (!in_cond_) {
+                        blk_loaded_ |= 1U << r;
+                    }
+                    return;
+                }
+                c.get(L_R0 + r);
                 return;
             }
             if (!(blk_def_ & (1U << r))) {
@@ -943,25 +987,30 @@ namespace eka2l1::arm::wasmjit {
             c.get(L_R0 + r);
         }
 
-        // Pops the value: into the register's local and into the state.
+        // Pops the value into the register's local. The state gets it when
+        // the function is left.
         void compiler::set_reg(const int r) {
             c.set(L_R0 + r);
-            c.get(L_STATE);
-            c.get(L_R0 + r);
-            c.i32_store(4 * r);
+            if (limits_.registers != 1) {
+                push_state(c);
+                c.get(L_R0 + r);
+                c.i32_store(4 * r);
+            }
+            regs_written_ |= 1U << r;
+            acc_bases_ &= ~(1U << r);
             if (!in_cond_) {
                 blk_def_ |= 1U << r;
             }
         }
 
         void compiler::store_tflag_const(const u32 v) {
-            c.get(L_STATE);
+            push_state(c);
             c.i32c(v);
             c.i32_store(at_.tflag - at_.reg);
         }
 
         void compiler::store_tflag_bit0(const u32 local) {
-            c.get(L_STATE);
+            push_state(c);
             c.get(local);
             c.i32c(1);
             c.o(op::I32_AND);
@@ -1033,6 +1082,7 @@ namespace eka2l1::arm::wasmjit {
 
         void compiler::mat_c() {
             if (fs_.c != flag_state::MAT) {
+                count_exit(MIX_FLAGS);
                 push_c();
                 c.set(L_FC);
                 fs_.c = flag_state::MAT;
@@ -1253,7 +1303,7 @@ namespace eka2l1::arm::wasmjit {
             // Backwards, round the loop, unless the processor was told to
             // stop meanwhile: another thread does that by setting the budget
             // in the state to zero.
-            c.get(L_STATE);
+            push_state(c);
             c.i64_load(at_.num_to_execute - at_.reg);
             c.o(op::I64_EQZ);
             c.if_();
@@ -1360,7 +1410,7 @@ namespace eka2l1::arm::wasmjit {
         // ---------------------------------------------------------------
 
         compiler::snapshot compiler::save() const {
-            return { c.d.size(), c.depth, fs_, regs_read_, blk_def_, fl_used_, fl_set_, in_cond_ };
+            return { c.d.size(), c.depth, fs_, regs_read_, blk_loaded_, blk_def_, fl_used_, fl_set_, in_cond_ };
         }
 
         void compiler::restore(const snapshot &s) {
@@ -1368,6 +1418,7 @@ namespace eka2l1::arm::wasmjit {
             c.depth = s.depth;
             fs_ = s.fs;
             regs_read_ = s.regs_read;
+            blk_loaded_ = s.blk_loaded;
             blk_def_ = s.blk_def;
             fl_used_ = s.fl_used;
             fl_set_ = s.fl_set;
@@ -1605,9 +1656,58 @@ namespace eka2l1::arm::wasmjit {
         // (Remembering the last pages in locals, in front of the TLB, was
         // tried: no faster where it hit, and slower where two pointers took
         // turns at one slot.)
-        void compiler::push_host_ptr(const bool write, const int k, const dinst &d) {
+        void compiler::push_host_ptr(const bool write, const int k, const dinst &d, const u32 size) {
             const u32 bits = at_.page_bits;
             const u32 mask = (1U << bits) - 1;
+            // The helpers learn the access's size from the low bits of the
+            // state's address, which is a multiple of four (runtime.cpp).
+            const u32 size_code = size >= 8 ? 3 : size >= 4 ? 2 : size >= 2 ? 1 : 0;
+
+            const auto ask = [&]() {
+                c.i32c(at_.cpu | size_code);
+                c.get(L_A);
+                c.call(write ? FUNC_HELPER_WRITE : FUNC_HELPER);
+                c.tee(L_P);
+                c.o(op::I32_EQZ);
+                c.if_();
+                exit_at(k, d.pc, EXIT_FAULT);
+                c.end();
+                c.get(L_P);
+            };
+
+            if (limits_.page_table && at_.pages) {
+                // One load: the page's word in the runtime's table.
+                c.get(L_A);
+                c.i32c(bits);
+                c.o(op::I32_SHR_U);
+                c.i32c(3);
+                c.o(op::I32_SHL);
+                c.i32_load(at_.pages + (write ? 4 : 0));
+                c.tee(L_P);
+                c.i32c(1);
+                c.o(op::I32_AND);
+                if (size > 1) {
+                    // An access that runs into the next page is the TLB's
+                    // and the memory system's to decide, as for the
+                    // interpreter: the page table knows pages the TLB may
+                    // have let go of, and the next page may be one the
+                    // memory system refuses.
+                    c.get(L_A);
+                    c.i32c(mask);
+                    c.o(op::I32_AND);
+                    c.i32c((1U << bits) - size);
+                    c.o(op::I32_GT_U);
+                    c.o(op::I32_OR);
+                }
+                c.if_(T_I32);
+                ask();
+                c.else_();
+                c.get(L_A);
+                c.get(L_P);
+                c.o(op::I32_ADD);
+                c.end();
+                return;
+            }
 
             c.get(L_A);
             c.i32c(bits - 4);
@@ -1630,17 +1730,7 @@ namespace eka2l1::arm::wasmjit {
                 c.o(op::I32_ADD);
             }
             c.else_();
-            {
-                c.i32c(at_.cpu);
-                c.get(L_A);
-                c.call(FUNC_HELPER);
-                c.tee(L_P);
-                c.o(op::I32_EQZ);
-                c.if_();
-                exit_at(k, d.pc, EXIT_FAULT);
-                c.end();
-                c.get(L_P);
-            }
+            ask();
             c.end();
         }
 
@@ -2050,12 +2140,20 @@ namespace eka2l1::arm::wasmjit {
                 }
             };
 
+            count_exit(MIX_ACCESS);
+            if (!reg_offset && rn != 15 && (acc_bases_ & (1U << rn))) {
+                count_exit(MIX_ACCESS_AGAIN);
+            }
+
             // The address. R15 as a base reads word-aligned.
             get_reg(rn, d, true);
             if (pre) {
                 apply_offset();
             }
             c.set(L_A);
+            if (!in_cond_ && rn != 15) {
+                acc_bases_ |= 1U << rn; // a write of the base takes it back (set_reg)
+            }
 
             // The handlers write the base back before they touch memory, and
             // a store reads its value after that. Here the page is looked up
@@ -2070,8 +2168,10 @@ namespace eka2l1::arm::wasmjit {
                 }
             };
 
+            const u32 access_size = (idx == IDX_LDRB || idx == IDX_STRB || idx == IDX_LDRSB) ? 1
+                : (idx == IDX_LDRH || idx == IDX_STRH || idx == IDX_LDRSH) ? 2 : 4;
             if (load) {
-                push_host_ptr(false, k, d);
+                push_host_ptr(false, k, d, access_size);
                 switch (idx) {
                 case IDX_LDRB:
                     c.i32_load8_u(0);
@@ -2108,7 +2208,7 @@ namespace eka2l1::arm::wasmjit {
                 return R_OK;
             }
 
-            push_host_ptr(true, k, d);
+            push_host_ptr(true, k, d, access_size);
             c.set(L_P);
             write_base();
             c.get(L_P);
@@ -2135,6 +2235,7 @@ namespace eka2l1::arm::wasmjit {
             const u32 list = w & 0xFFFF;
             const u32 count = static_cast<u32>(std::popcount(list));
             const bool writeback = (w >> 21) & 1;
+            count_exit(MIX_TRANSFER);
             const u32 mode = (w >> 23) & 3; // bit 1: before, bit 0: up
             const u32 page = 1U << at_.page_bits;
 
@@ -2349,7 +2450,7 @@ namespace eka2l1::arm::wasmjit {
         // into the word. Needs C and V in their locals.
         void compiler::push_cpsr() {
             fl_used_ |= F_N | F_Z | F_C | F_V;
-            c.get(L_STATE);
+            push_state(c);
             c.i32_load(at_.cpsr - at_.reg);
             c.i32c(0x0FFFFFDFU | 0x20U);
             c.o(op::I32_AND);
@@ -2392,7 +2493,7 @@ namespace eka2l1::arm::wasmjit {
                 push_cpsr();
                 c.tee(L_T0);
                 set_reg(rd);
-                c.get(L_STATE);
+                push_state(c);
                 c.get(L_T0);
                 c.i32_store(at_.cpsr - at_.reg);
                 return R_OK;
@@ -2417,7 +2518,7 @@ namespace eka2l1::arm::wasmjit {
             // The interpreter then sets the mode from the register's mode
             // bits. The kernel leaves those clear, and then nothing changes;
             // with anything else there it is the interpreter's business.
-            c.get(L_STATE);
+            push_state(c);
             c.i32_load(at_.cpsr - at_.reg);
             c.i32c(0x1F);
             c.o(op::I32_AND);
@@ -2440,7 +2541,7 @@ namespace eka2l1::arm::wasmjit {
                 c.o(op::I32_OR);
             }
             c.set(L_T0);
-            c.get(L_STATE);
+            push_state(c);
             c.get(L_T0);
             c.i32_store(at_.cpsr - at_.reg);
 
@@ -2623,6 +2724,9 @@ namespace eka2l1::arm::wasmjit {
             case IDX_NONE:
                 return R_UNSUP;
 
+            case IDX_SWI:
+                return gen_system_call(d, k);
+
             default:
                 break;
             }
@@ -2674,6 +2778,97 @@ namespace eka2l1::arm::wasmjit {
             return r;
         }
 
+        // A system call, as the interpreter's SWI does it (runtime.cpp,
+        // system_call(): the budget rebased, the flags in the status
+        // register, the call, the exclusive monitor cleared). The state has
+        // the registers already (settings::registers 2); the flags and the
+        // program counter of the next instruction go there first, and come
+        // back from there after, as do the registers. Then the block ends
+        // where the call left the program counter: an EKA1 kernel returns to
+        // LR itself, which is the caller of the library stub the call is in,
+        // and that caller is often in this region.
+        result compiler::gen_system_call(const dinst &d, const int k) {
+            if ((d.w >> 28) < 14 || !limits_.system_calls || limits_.registers != 2) {
+                return R_UNSUP;
+            }
+            const u32 number = d.w & 0xFFFFFF;
+
+            mat();
+            add_n(k + 1);
+            fl_used_ |= F_N | F_Z | F_C | F_V;
+            push_state(c);
+            c.get(L_FN);
+            c.i32c(31);
+            c.o(op::I32_SHR_U);
+            c.i32_store(at_.nflag - at_.reg);
+            push_state(c);
+            c.get(L_FZ);
+            c.o(op::I32_EQZ);
+            c.i32_store(at_.zflag - at_.reg);
+            push_state(c);
+            c.get(L_FC);
+            c.i32_store(at_.cflag - at_.reg);
+            push_state(c);
+            c.get(L_FV);
+            c.i32_store(at_.vflag - at_.reg);
+            push_state(c);
+            c.i32c(d.pc + d.size);
+            c.i32_store(4 * 15);
+
+            // The instructions executed so far in the slice, this one too.
+            c.i32c(at_.cpu);
+            c.i32c(number);
+            c.get(L_N);
+            c.get(L_REM0);
+            c.o(op::I32_ADD);
+            c.get(L_REM);
+            c.o(op::I32_SUB);
+            c.call(FUNC_SYSTEM_CALL);
+            // The room left, from the rebased budget; L_REM0 moves with it,
+            // so that the count of instructions executed stays what it is.
+            c.tee(L_T1);
+            c.get(L_REM);
+            c.o(op::I32_SUB);
+            c.get(L_REM0);
+            c.o(op::I32_ADD);
+            c.set(L_REM0);
+            c.get(L_T1);
+            c.set(L_REM);
+
+            push_state(c);
+            c.i32_load(at_.nflag - at_.reg);
+            c.i32c(31);
+            c.o(op::I32_SHL);
+            c.set(L_FN);
+            push_state(c);
+            c.i32_load(at_.zflag - at_.reg);
+            c.o(op::I32_EQZ);
+            c.set(L_FZ);
+            push_state(c);
+            c.i32_load(at_.cflag - at_.reg);
+            c.set(L_FC);
+            push_state(c);
+            c.i32_load(at_.vflag - at_.reg);
+            c.set(L_FV);
+            fs_ = flag_state();
+            blk_loaded_ = 0;
+            blk_def_ = 0;
+
+            // On where the call left the program counter and the Thumb flag.
+            push_state(c);
+            c.i32_load(4 * 15);
+            push_state(c);
+            c.i32_load(at_.tflag - at_.reg);
+            c.o(op::I32_OR);
+            c.set(L_T0);
+            goto_return(L_T0, true, d, static_cast<int>(blocks_[cur_block_].count));
+            push_state(c);
+            c.i32_load(4 * 15);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+            return R_END;
+        }
+
         // The stand-in the interpreter would put in front of a block that
         // starts at `pc` (cpu/dyncom/standin.h: host code that does a hot
         // guest routine's work), or -1. Same rules as the interpreter's:
@@ -2717,23 +2912,41 @@ namespace eka2l1::arm::wasmjit {
             c.br_label(exit_label_);
             c.end();
 
+            // A stand-in reads and writes the state: every register goes
+            // there first (and is therefore loaded at entry, see build()).
+            has_standin_ = limits_.registers == 1;
+            // The routine's code is what the function relies on too: a
+            // change to it must throw the function away (forget_code).
+            for (const standin::stretch &part : standin::routine_at(found).code) {
+                if (!part.length) {
+                    break;
+                }
+                const u32 from = (b.pc & ~1U) + static_cast<u32>(part.offset);
+                standin_spans_.emplace_back(from, from + part.length);
+            }
+            for (int r = 0; limits_.registers == 1 && r < 15; r++) {
+                push_state(c);
+                c.get(L_R0 + r);
+                c.i32_store(4 * r);
+            }
+
             fl_used_ |= F_N | F_Z | F_C | F_V;
-            c.get(L_STATE);
+            push_state(c);
             c.get(L_FN);
             c.i32c(31);
             c.o(op::I32_SHR_U);
             c.i32_store(at_.nflag - at_.reg);
-            c.get(L_STATE);
+            push_state(c);
             c.get(L_FZ);
             c.o(op::I32_EQZ);
             c.i32_store(at_.zflag - at_.reg);
-            c.get(L_STATE);
+            push_state(c);
             c.get(L_FC);
             c.i32_store(at_.cflag - at_.reg);
-            c.get(L_STATE);
+            push_state(c);
             c.get(L_FV);
             c.i32_store(at_.vflag - at_.reg);
-            c.get(L_STATE);
+            push_state(c);
             c.i32c(b.pc);
             c.i32_store(4 * 15);
 
@@ -2743,7 +2956,8 @@ namespace eka2l1::arm::wasmjit {
             c.call(FUNC_STANDIN);
             c.tee(L_T0);
             c.if_();
-            // It did the work of that many instructions.
+            // It did the work of that many instructions, and the state is
+            // what it left: nothing of this function's is stored over it.
             c.get(L_N);
             c.get(L_REM0);
             c.o(op::I32_ADD);
@@ -2751,7 +2965,11 @@ namespace eka2l1::arm::wasmjit {
             c.o(op::I32_SUB);
             c.get(L_T0);
             c.o(op::I32_ADD);
-            c.ret();
+            c.set(L_T0);
+            push_state(c);
+            c.i32_load(4 * 15);
+            c.set(L_XPC);
+            c.br_label(link_label_);
             c.end();
         }
 
@@ -2762,7 +2980,10 @@ namespace eka2l1::arm::wasmjit {
             known_ = known_regs();
             fs_ = flag_state();
             blk_def_ = 0;
+            blk_loaded_ = 0;
             in_cond_ = 0;
+            acc_bases_ = 0;
+            count_exit(MIX_BLOCK);
 
             const int standin = standin_at(b.pc);
             if (standin >= 0) {
@@ -2833,6 +3054,7 @@ namespace eka2l1::arm::wasmjit {
             const int count = static_cast<int>(blocks_.size());
 
             // The blocks' code, with the dispatcher in front.
+            link_label_ = c.block();
             exit_label_ = c.block();
             head_label_ = c.loop();
             for (int i = count - 1; i >= 0; i--) {
@@ -2864,7 +3086,7 @@ namespace eka2l1::arm::wasmjit {
             // The room the slice has left: the budget less what was executed,
             // brought into 32 bits (a slice has millions of instructions at
             // most; none left, or the budget already overrun, is "no room").
-            pre.get(L_STATE);
+            push_state(pre);
             pre.i64_load(at_.num_to_execute - at_.reg);
             pre.get(L_N);
             pre.o(op::I64_EXTEND_I32_U);
@@ -2885,9 +3107,12 @@ namespace eka2l1::arm::wasmjit {
             pre.tee(L_REM);
             pre.set(L_REM0);
 
+            // A register that is written on some path only must hold its
+            // old value on the others, since the exit stores it either way.
+            const u32 regs_loaded = limits_.registers == 2 ? 0 : has_standin_ ? 0x7FFFU : limits_.registers == 1 ? (regs_read_ | regs_written_) : regs_read_;
             for (int r = 0; r < 15; r++) {
-                if (regs_read_ & (1U << r)) {
-                    pre.get(L_STATE);
+                if (regs_loaded & (1U << r)) {
+                    push_state(pre);
                     pre.i32_load(4 * r);
                     pre.set(L_R0 + r);
                 }
@@ -2895,54 +3120,61 @@ namespace eka2l1::arm::wasmjit {
 
             const std::uint8_t loaded = fl_used_ | fl_set_;
             if (loaded & F_N) {
-                pre.get(L_STATE);
+                push_state(pre);
                 pre.i32_load(at_.nflag - at_.reg);
                 pre.i32c(31);
                 pre.o(op::I32_SHL);
                 pre.set(L_FN);
             }
             if (loaded & F_Z) {
-                pre.get(L_STATE);
+                push_state(pre);
                 pre.i32_load(at_.zflag - at_.reg);
                 pre.o(op::I32_EQZ);
                 pre.set(L_FZ);
             }
             if (loaded & F_C) {
-                pre.get(L_STATE);
+                push_state(pre);
                 pre.i32_load(at_.cflag - at_.reg);
                 pre.set(L_FC);
             }
             if (loaded & F_V) {
-                pre.get(L_STATE);
+                push_state(pre);
                 pre.i32_load(at_.vflag - at_.reg);
                 pre.set(L_FV);
             }
 
             // And after it.
             code_writer post;
-            post.get(L_STATE);
+            for (int r = 0; r < 15; r++) {
+                if (limits_.registers == 1 && (regs_written_ & (1U << r))) {
+                    push_state(post);
+                    post.get(L_R0 + r);
+                    post.i32_store(4 * r);
+                }
+            }
+            push_state(post);
             post.get(L_XPC);
             post.i32_store(4 * 15);
             if (fl_set_ & F_N) {
-                post.get(L_STATE);
+                push_state(post);
                 post.get(L_FN);
                 post.i32c(31);
                 post.o(op::I32_SHR_U);
                 post.i32_store(at_.nflag - at_.reg);
             }
             if (fl_set_ & F_Z) {
-                post.get(L_STATE);
+                push_state(post);
                 post.get(L_FZ);
                 post.o(op::I32_EQZ);
                 post.i32_store(at_.zflag - at_.reg);
             }
             if (fl_set_ & F_C) {
-                post.get(L_STATE);
+                push_state(post);
                 post.get(L_FC);
                 post.i32_store(at_.cflag - at_.reg);
             }
             if (fl_set_ & F_V) {
-                post.get(L_STATE);
+                push_state(post);
                 post.get(L_FV);
                 post.i32_store(at_.vflag - at_.reg);
             }
@@ -2953,6 +3185,87 @@ namespace eka2l1::arm::wasmjit {
             post.get(L_REM);
             post.o(op::I32_SUB);
 
+            // On to the function that has the block at the new Reg[15], when
+            // there is one in the runtime's table, by a tail call: what the
+            // runtime's loop does, without the way out and in again. Only
+            // when something ran here: a function that could not start (no
+            // room in the slice, a stop, an instruction of the interpreter's)
+            // must come back to the interpreter.
+            post.set(L_T0);
+            post.u8(0x0B); // $link: a stand-in's way out arrives here, with L_T0 and L_XPC its own
+            if (limits_.link && at_.map) {
+                post.get(L_T0);
+                post.get(L_N);
+                post.o(op::I32_NE);
+                post.get(L_REM);
+                post.i32c(0);
+                post.o(op::I32_GT_S);
+                post.o(op::I32_AND);
+                post.if_();
+                {
+                    // The key: the address, even (Thumb) or a multiple of
+                    // four (ARM), with the Thumb flag in bit 0.
+                    post.get(L_XPC);
+                    push_state(post);
+                    post.i32_load(at_.tflag - at_.reg);
+                    post.tee(L_T1);
+                    post.i32c(1);
+                    post.o(op::I32_SHL);
+                    post.i32c(0xFFFFFFFCU);
+                    post.o(op::I32_OR);
+                    post.o(op::I32_AND);
+                    post.get(L_T1);
+                    post.o(op::I32_OR);
+                    post.tee(L_T1);
+                    // Its entry: runtime.cpp's map_slot().
+                    post.i32c(1);
+                    post.o(op::I32_SHR_U);
+                    post.get(L_T1);
+                    post.i32c(at_.map_bits + 1);
+                    post.o(op::I32_SHR_U);
+                    post.o(op::I32_XOR);
+                    post.i32c(0);
+                    post.i32_load(at_.asid_mix);
+                    post.o(op::I32_XOR);
+                    post.i32c((1U << at_.map_bits) - 1);
+                    post.o(op::I32_AND);
+                    post.i32c(4);
+                    post.o(op::I32_SHL);
+                    post.tee(L_P);
+                    post.i32_load(at_.map);
+                    post.get(L_T1);
+                    post.o(op::I32_EQ);
+                    post.if_();
+                    {
+                        post.get(L_P);
+                        post.i32_load(at_.map + 4);
+                        post.i32c(0);
+                        post.i32_load(at_.asid);
+                        post.o(op::I32_EQ);
+                        post.if_();
+                        {
+                            post.i32c(0);
+                            post.i32c(0);
+                            post.i32_load(at_.linked);
+                            post.i32c(1);
+                            post.o(op::I32_ADD);
+                            post.i32_store(at_.linked);
+
+                            post.get(L_T0);
+                            post.get(L_P);
+                            post.i32_load(at_.map + 12);
+                            post.get(L_P);
+                            post.i32_load(at_.map + 8);
+                            post.return_call_indirect(0);
+                        }
+                        post.end();
+                    }
+                    post.end();
+                }
+                post.end();
+            }
+            post.get(L_T0);
+
             out.function.i32_locals = L_I32_END - 2;
             out.function.i64_locals = L_I64_END - L_I32_END;
             out.function.body.append(pre);
@@ -2961,6 +3274,34 @@ namespace eka2l1::arm::wasmjit {
 
             out.entry_blk = static_cast<u32>(entry);
             out.insts = max_pass_;
+            out.pages.clear();
+            out.spans.clear();
+            for (const dinst &d : insts_) {
+                for (const u32 page : { d.pc >> 12, (d.pc + d.size - 1) >> 12 }) {
+                    if (std::find(out.pages.begin(), out.pages.end(), page) == out.pages.end()) {
+                        out.pages.push_back(page);
+                    }
+                }
+                out.spans.emplace_back(d.pc & ~1U, (d.pc & ~1U) + d.size);
+            }
+            for (const auto &span : standin_spans_) {
+                out.spans.push_back(span);
+                for (u32 page = span.first >> 12; page <= (span.second - 1) >> 12; page++) {
+                    if (std::find(out.pages.begin(), out.pages.end(), page) == out.pages.end()) {
+                        out.pages.push_back(page);
+                    }
+                }
+            }
+            std::sort(out.spans.begin(), out.spans.end());
+            std::vector<std::pair<u32, u32>> merged;
+            for (const auto &span : out.spans) {
+                if (!merged.empty() && span.first <= merged.back().second) {
+                    merged.back().second = std::max(merged.back().second, span.second);
+                } else {
+                    merged.push_back(span);
+                }
+            }
+            out.spans = std::move(merged);
             out.entries.clear();
             for (int i = 0; i < count; i++) {
                 if (blocks_[i].compiled || blocks_[i].standin) {

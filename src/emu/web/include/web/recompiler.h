@@ -17,8 +17,18 @@ namespace eka2l1::web {
     // most one compiled piece may hold), "copiedInstructions" (how much of
     // called functions a piece may hold a copy of), "batchRegions" and
     // "batchBytes" (the most that goes into one module), "windowUs"
-    // (microseconds of compiling allowed per sixtieth of a second) and
-    // "countExits"; with
+    // (microseconds of compiling allowed per sixtieth of a second), "link"
+    // (false or 0: a compiled function returns to the runtime instead of
+    // going on in the next one by a tail call), "registers" (0: in locals
+    // for a whole function, written through; 1: the same, stored where the
+    // function is left; 2, the default: in the state, loaded per block),
+    // "systemCalls" (false or 0: a SWI goes back to the interpreter; it is
+    // compiled with "registers" 2 only), "directState" (false or 0: the
+    // state is addressed through a local), "pageTable" (false or
+    // 0: a load or store looks its page up in the interpreter's TLB, not in
+    // the recompiler's own page table), "again" (true: throw away
+    // what is compiled, so that everything is compiled anew under the limits
+    // just set) and "countExits"; with
     // countExits on, GET ...?exits=1 adds "exits": how often compiled code
     // went back to the interpreter, by the kind of instruction that sent it.
     //
