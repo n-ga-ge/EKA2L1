@@ -203,6 +203,12 @@ namespace eka2l1::webdiag {
     inline constexpr std::uint32_t SPEED_CALL_KINDS = 1024;
     inline constexpr std::uint32_t SPEED_CALL_LEARN = 256;
     inline constexpr std::uint32_t SPEED_CALL_SAMPLE = 32;
+    // Stand-ins are called far more often than system calls (Sega Rally's
+    // per pixel, millions a second), and a reading of the clock costs one to
+    // three microseconds on the web: one in 32 of them timed was a fifth of
+    // that game's work. One in 1024 still gives thousands of samples a
+    // second where it matters.
+    inline constexpr std::uint32_t SPEED_STANDIN_SAMPLE = 1024;
     inline constexpr std::uint64_t SPEED_CALL_QUICK_US = 2;
     inline constexpr std::uint64_t SPEED_CALL_SLOW_US = 200;
 
@@ -230,12 +236,12 @@ namespace eka2l1::webdiag {
             return kinds[(number * 0x9E3779B1U) >> 22];
         }
 
-        /// One time in SPEED_CALL_SAMPLE.
-        bool pick() {
+        /// One time in `one_in` (a power of two).
+        bool pick(const std::uint32_t one_in = SPEED_CALL_SAMPLE) {
             random ^= random << 13;
             random ^= random >> 17;
             random ^= random << 5;
-            return (random >> 16) % SPEED_CALL_SAMPLE == 0;
+            return ((random >> 8) & (one_in - 1)) == 0;
         }
     };
 
@@ -259,14 +265,12 @@ namespace eka2l1::webdiag {
         speed_call_kinds &kinds;
         speed_call_kind &kind;
         bool timed = false;
-        bool counts_as_call = true; // a call of the guest's, counted in `calls`
         bool sampled = false; // timed one time in SPEED_CALL_SAMPLE, and counted that many times
         std::uint64_t started_us = 0;
 
-        explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls, const bool counted_as_call = true)
+        explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls)
             : kinds(table)
-            , kind(table.of(number))
-            , counts_as_call(counted_as_call) {
+            , kind(table.of(number)) {
             // The flag first: reading the clock takes long enough for a
             // sampler to see, and it is not the guest's code that runs then.
             // Only this thread writes the flag and the counts, so they are
@@ -274,11 +278,7 @@ namespace eka2l1::webdiag {
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             kind.number.store(number, std::memory_order_relaxed);
             kind.count.store(kind.count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            // A stand-in never waits for anything: it is always timed by
-            // sample, from its first call (a stand-in that is not quick
-            // would otherwise be timed every time, two readings of the clock
-            // a call, which in Sega Rally cost more than the stand-ins).
-            sampled = kind.quick || !counts_as_call;
+            sampled = kind.quick;
             timed = !sampled || kinds.pick();
 
             if (timed) {
@@ -321,10 +321,40 @@ namespace eka2l1::webdiag {
                 }
             }
 
-            if (counts_as_call) {
-                speed.calls.store(speed.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            }
+            speed.calls.store(speed.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+        }
+    };
+
+    /// Lives for one call of a stand-in. A stand-in never waits, and it is
+    /// called far more often than the system is (Sega Rally's per pixel,
+    /// millions of times a second): one call in SPEED_STANDIN_SAMPLE is timed,
+    /// and nothing else is done for the others. Its time is the emulator's
+    /// own work; it is not a call.
+    struct speed_standin_scope {
+        bool timed = false;
+        std::uint64_t started_us = 0;
+
+        speed_standin_scope()
+            : timed(speed_standins.pick(SPEED_STANDIN_SAMPLE)) {
+            if (timed) {
+                speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                started_us = speed_clock_us();
+            }
+        }
+
+        speed_standin_scope(const speed_standin_scope &) = delete;
+        speed_standin_scope &operator=(const speed_standin_scope &) = delete;
+
+        ~speed_standin_scope() {
+            if (timed) {
+                const std::uint64_t now = speed_clock_us();
+                const std::uint64_t took = now > started_us ? now - started_us : 0;
+                speed.call_us.store(speed.call_us.load(std::memory_order_relaxed) + took * SPEED_STANDIN_SAMPLE, std::memory_order_relaxed);
+                speed.call_clock_ns.store(speed.call_clock_ns.load(std::memory_order_relaxed) + speed_clock_cost_ns() * SPEED_STANDIN_SAMPLE,
+                    std::memory_order_relaxed);
+                speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+            }
         }
     };
 
