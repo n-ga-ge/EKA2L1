@@ -38,17 +38,29 @@ export const REFERENCE_MIPS = { wasm: 830, js: 460 };
 // the game, the one that draws, the sound mixer, and the page's own.
 export const BUSY_THREADS = 4;
 
-// The score below which the device runs a game's code slower than the phone
-// did. The speed section (speed.js) measures that directly while a game is
-// played: the reference machine interprets about 135 million instructions a
-// second, the phone ran about 50 (LIMITS.phone there), which is 0.37 of it.
+// The score below which the most demanding games cannot keep their pace. With
+// the recompiler (on unless switched off) the reference machine runs the most
+// demanding game measured, Shadowkey, with its processor busy about a third
+// of the time: 0.29 to 0.35, of which 0.11 is the emulator's own work for the
+// game. At 0.4 of the reference's speed that is 0.7 to 0.9 of the time, which
+// is where a game starts to fall behind.
 export const GAME_NEEDS = 0.4;
 
-// device-slow: below `bad` the device is slower than the phone and a
-// demanding game cannot keep its pace. Below `warn` such a game runs, clearly
-// slower than on a fast computer: the speed section warns below 100 million a
-// second (LIMITS.fast there), 0.7 of the reference.
-export const SLOW = { warn: 0.7, bad: GAME_NEEDS };
+// device-slow: below `bad` a demanding game cannot keep its pace. Below
+// `warn` it still does, with little to spare: at half the reference's speed
+// the processor is busy two thirds of the time in such a game. (Before the
+// recompiler the warning started at 0.7, the 100 million interpreted
+// instructions a second below which the speed section warned.)
+export const SLOW = { warn: 0.5, bad: GAME_NEEDS };
+
+// The warning's limit where the game's code is interpreted (the recompiler
+// switched off, or not available in this browser): 0.7, the 100 million
+// interpreted instructions a second below which the speed section warns.
+export const SLOW_INTERPRETED = 0.7;
+
+// The limit for a collected `data`: `compiled` is false when the emulator
+// said that the recompiler does not run, and null when it said nothing yet.
+export const warnBelow = (data) => (data && data.compiled === false ? SLOW_INTERPRETED : SLOW.warn);
 
 // main-thread-stalls: in the last two minutes of play that were watched, the
 // page's thread was held up at least `count` times and for at least `share`
@@ -268,7 +280,7 @@ function redraw() {
 
 // --- the section ----------------------------------------------------------------
 
-function benchRow(bench, spare) {
+function benchRow(bench, spare, warn = SLOW.warn) {
   const label = 'Processor speed';
   if (bench.state === 'running') return { label, value: 'testing…', note: 'This takes about two seconds.' };
   if (bench.state === 'failed') return { label, value: 'the test could not run', note: bench.error, mark: 'warn' };
@@ -286,8 +298,8 @@ function benchRow(bench, spare) {
   return {
     label,
     value: `${percent(bench.score)} of the reference computer`,
-    note: `${how} Below about ${percent(SLOW.warn)} demanding games run slower than they can, below ${percent(GAME_NEEDS)} they cannot keep their pace.`,
-    mark: bench.score < SLOW.bad ? 'bad' : bench.score < SLOW.warn ? 'warn' : 'ok',
+    note: `${how} Below about ${percent(warn)} demanding games have little to spare, below ${percent(GAME_NEEDS)} they cannot keep their pace.`,
+    mark: bench.score < SLOW.bad ? 'bad' : bench.score < warn ? 'warn' : 'ok',
   };
 }
 
@@ -376,6 +388,12 @@ const section = {
       cores: navigator.hardwareConcurrency || null,
       busyThreads: BUSY_THREADS,
       gameNeeds: GAME_NEEDS,
+      // Whether the game's code is compiled: what the emulator said last
+      // about its recompiler (speed.js has the rest of it).
+      compiled: (() => {
+        const said = [...ctx.samples].reverse().find((sample) => sample.diag && sample.diag.speed && sample.diag.speed.recompiler);
+        return said ? said.diag.speed.recompiler.on === true : null;
+      })(),
       hidden: {
         now: document.hidden,
         windowS: Math.round((now - from) / 1000),
@@ -403,7 +421,7 @@ const section = {
     const hidden = data.hidden || null;
     const stalls = data.stalls || null;
 
-    if (bench.state === 'done' && Number.isFinite(bench.score) && bench.score < SLOW.warn) {
+    if (bench.state === 'done' && Number.isFinite(bench.score) && bench.score < warnBelow(data)) {
       const bad = bench.score < SLOW.bad;
       const needs = Number.isFinite(data.gameNeeds) ? data.gameNeeds : GAME_NEEDS;
       const onBattery = battery && !battery.charging;
@@ -411,7 +429,7 @@ const section = {
         code: 'device-slow',
         level: bad ? 'bad' : 'warn',
         title: bad ? 'This device is too slow for demanding games' : 'This device is on the slow side for demanding games',
-        detail: `In the speed test it reached ${percent(bench.score)} of the speed of the computer the games are tested on. Below about ${percent(needs)} the most demanding games cannot keep their pace; between that and ${percent(SLOW.warn)} they run, slower than on a fast computer.`
+        detail: `In the speed test it reached ${percent(bench.score)} of the speed of the computer the games are tested on. Below about ${percent(needs)} the most demanding games cannot keep their pace; between that and ${percent(warnBelow(data))} they keep it with little to spare.`
           + (Number.isFinite(bench.bestScore) && bench.bestScore >= bench.score * UNEVEN
             ? ` The speed was uneven, ${percent(bench.bestScore)} at its best, as it is when other programs use the processor or the device saves power.` : '')
           + (bench.withGame ? ' A game was running during the test, which can lower the result.' : ''),
@@ -470,7 +488,7 @@ const section = {
     button.disabled = running;
     button.textContent = running ? 'Testing…' : data.bench.state === 'done' ? 'Test again' : 'Test this device';
     list.replaceChildren(rows([
-      benchRow(data.bench, spareThread(data.cores, data.busyThreads)),
+      benchRow(data.bench, spareThread(data.cores, data.busyThreads), warnBelow(data)),
       data.cores
         ? { label: 'Processor threads', value: String(data.cores), note: `The emulator keeps ${data.busyThreads} busy while a game is played.`, mark: data.cores < data.busyThreads ? 'warn' : 'ok' }
         : { label: 'Processor threads', value: 'not told by this browser' },

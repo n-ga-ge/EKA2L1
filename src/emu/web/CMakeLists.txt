@@ -6,7 +6,9 @@ add_executable(eka2l1_web
         include/web/input.h
         include/web/net.h
         include/web/persist.h
+        include/web/recompiler.h
         include/web/slow.h
+        include/web/waits.h
         include/web/state.h
         src/diag.cpp
         src/diag_audio.cpp
@@ -17,7 +19,9 @@ add_executable(eka2l1_web
         src/main.cpp
         src/net.cpp
         src/persist.cpp
+        src/recompiler.cpp
         src/slow.cpp
+        src/waits.cpp
         src/state.cpp
         src/thread.cpp
         src/ui.cpp)
@@ -97,6 +101,8 @@ add_dependencies(eka2l1_web eka2l1_web_shell)
 # module allows when it asks for more. A Shadowkey session peaks under 500 MB of
 # heap, about 200 MB of it in use; an N-Gage 2.0 phone (S60 3rd Edition)
 # reserves address space for every process's heap and needs more than 1 GB.
+# The function table can grow: the ARM to WebAssembly recompiler
+# (cpu/src/dyncom/wasmjit) puts the functions it compiles there.
 target_link_options(eka2l1_web PRIVATE
         -sPROXY_TO_PTHREAD=1
         -sOFFSCREENCANVAS_SUPPORT=1
@@ -104,6 +110,7 @@ target_link_options(eka2l1_web PRIVATE
         -sMAX_WEBGL_VERSION=2
         -sWASMFS=1
         -sALLOW_MEMORY_GROWTH=1
+        -sALLOW_TABLE_GROWTH=1
         -sINITIAL_MEMORY=167772160
         -sMAXIMUM_MEMORY=2147483648
         -sIMPORTED_MEMORY=1

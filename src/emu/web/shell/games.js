@@ -240,14 +240,15 @@ function multiplayerFacts(value) {
   };
 }
 
-// What an entry's "enhance" says: { engine, beta, note }, where `engine` names
-// the enhancement profile that reads this game's 3D (catalog.js
+// What an entry's "enhance" says: { engine, beta, note, speed }, where `engine`
+// names the enhancement profile that reads this game's 3D (catalog.js
 // enhanceProfile), `beta` is true until someone has played the game with it
-// and found the picture right, and `note` is what a player should know. null
-// when the entry names no profile.
+// and found the picture right, `note` is what a player should know, and
+// `speed` says the game may have its 3D drawn by the graphics card at its own
+// size to run faster (speedmode.js). null when the entry names no profile.
 function enhanceFacts(value) {
   if (!isRecord(value) || typeof value.engine !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(value.engine)) return null;
-  return { engine: value.engine, beta: value.status !== 'verified', note: text(value.note, LIMITS.enhanceNote) };
+  return { engine: value.engine, beta: value.status !== 'verified', note: text(value.note, LIMITS.enhanceNote), speed: value.speed === true };
 }
 
 // What the catalogue says about a game, for the status line, the guide, the

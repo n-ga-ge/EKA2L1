@@ -1,0 +1,725 @@
+/*
+ * Copyright (c) 2026 EKA2L1 Team.
+ *
+ * This file is part of EKA2L1 project.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// The recompiler at run time: when a region is compiled, how its function is
+// handed to the host and called, and when everything is thrown away.
+//
+// A compiled function lives in a slot of the WebAssembly function table of
+// the thread that runs the guest, so C++ calls it through an ordinary
+// function pointer. The JavaScript here runs on that thread: a module is
+// compiled synchronously (which a worker may do) and instantiated with the
+// emulator's own memory.
+//
+// Compiled code is valid exactly as long as the interpreter's translated
+// blocks are: both are thrown away together, by the same events (an explicit
+// cache clear, code loaded or unloaded, hooks changed, a full translation
+// buffer). ARMul_State::trans_gen counts those events; this side compares it.
+
+#include "compiler.h"
+
+#if EKA2L1_DYNCOM_WASMJIT
+
+#include <common/log.h>
+#include <cpu/arm_interface.h>
+#include <cpu/dyncom/standin.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+#include <emscripten.h>
+#include <pthread.h>
+
+// The function table is only there for JavaScript when something asks for it.
+EM_JS_DEPS(eka2l1_wasmjit, "$wasmTable");
+
+// 0: generated code cannot run here. 1: it can. 2: it can, on a shared memory.
+EM_JS(int, eka2l1_wasmjit_js_probe, (), {
+    try {
+        if (typeof WebAssembly !== "object" || typeof wasmTable !== "object" || !wasmMemory) {
+            return 0;
+        }
+        // A table that cannot grow has nowhere to put a new function.
+        wasmTable.grow(1);
+        // The smallest module there is: a host that forbids compiling at run
+        // time (a Content-Security-Policy without 'wasm-unsafe-eval') throws.
+        new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+        var shared = typeof SharedArrayBuffer !== "undefined" && wasmMemory.buffer instanceof SharedArrayBuffer;
+        return shared ? 2 : 1;
+    } catch (e) {
+        console.warn("recompiler: not available here: " + e);
+        return 0;
+    }
+});
+
+// The first of `count` new table slots, or -1.
+EM_JS(int, eka2l1_wasmjit_js_grow, (int count), {
+    try {
+        return wasmTable.grow(count);
+    } catch (e) {
+        return -1;
+    }
+});
+
+// Compiles the module and puts its functions "f0".. into the given slots.
+EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin), {
+    try {
+        bytes >>>= 0;
+        slots >>>= 0;
+        // A copy: the compiler does not take a view of a shared memory.
+        var copy = new Uint8Array(size);
+        copy.set(new Uint8Array(wasmMemory.buffer, bytes, size));
+        var module = new WebAssembly.Module(copy);
+        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin) } });
+        var list = new Uint32Array(wasmMemory.buffer, slots, count);
+        for (var i = 0; i < count; i++) {
+            wasmTable.set(list[i], instance.exports["f" + i]);
+        }
+        return 1;
+    } catch (e) {
+        console.warn("recompiler: module refused: " + e);
+        return 0;
+    }
+});
+
+EM_JS(void, eka2l1_wasmjit_js_release, (const unsigned int *slots, int count), {
+    slots >>>= 0;
+    var list = new Uint32Array(wasmMemory.buffer, slots, count);
+    for (var i = 0; i < count; i++) {
+        try {
+            wasmTable.set(list[i], null);
+        } catch (e) {
+        }
+    }
+});
+
+namespace eka2l1::arm::wasmjit {
+    std::uint32_t g_threshold = settings().threshold;
+    std::uint32_t g_warm = settings().threshold / 2;
+
+    namespace {
+        using jit_fn = std::uint32_t (*)(std::uint32_t, std::uint32_t);
+
+        constexpr std::uint64_t WINDOW_US = 16000;
+        constexpr std::uint64_t FLUSH_NEAR_US = 2000000;
+        constexpr std::uint64_t HOLD_FIRST_US = 250000;
+        constexpr std::uint64_t HOLD_MOST_US = 8000000;
+        constexpr std::size_t WARM_MOST = 64;
+
+        std::uint64_t clock_us() {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+        constexpr std::uint32_t MAP_BITS = 14;
+        constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
+        constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
+        constexpr int SLOT_CHUNK = 256;
+        constexpr std::uint32_t RETRY_AFTER = 8;
+
+        struct map_entry {
+            std::uint32_t key; // address | Thumb bit
+            std::uint32_t asid;
+            std::uint32_t fn;
+            std::uint32_t blk;
+        };
+
+        settings g_settings;
+        // On unless switched off: the differential test and the reference
+        // games in Chrome and Firefox are the evidence (the arcade
+        // repository's docs/emulator-port.md has the numbers).
+        std::atomic<bool> g_wanted{ true };
+        std::atomic<int> g_available{ -1 };
+        std::uint32_t g_exit_counts[EXIT_SLOTS];
+
+        // The counters as other threads may read them.
+        std::atomic<std::uint64_t> g_published[14];
+
+        std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
+            return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * 0x9E3779B1U)) & (MAP_SIZE - 1);
+        }
+
+        // What generated code calls when its own TLB check misses: the host
+        // address of a guest address, or null. It does what the interpreter's
+        // slow path does up to the point where that would raise a fault: the
+        // memory system looks the page up and puts it in the TLB.
+        std::uint32_t host_pointer(const std::uint32_t cpu_address, const std::uint32_t address) {
+            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            r12l1::tlb *tlb = cpu->mem_cache_;
+
+            std::uint8_t *host = tlb->lookup(address);
+            if (!host) {
+                core *parent = cpu->parent();
+                std::uint8_t unused = 0;
+                if (!parent || !parent->read_8bit || !parent->read_8bit(address, &unused)) {
+                    return 0;
+                }
+                host = tlb->lookup(address);
+            }
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(host));
+        }
+
+        // What generated code calls in front of a block that has a stand-in
+        // (cpu/dyncom/standin.h): the guest instructions the stand-in did
+        // the work of, with the state where the guest goes on, or 0 with
+        // nothing changed.
+        std::uint32_t run_standin(const std::uint32_t index, const std::uint32_t cpu_address, const std::uint32_t pc) {
+            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            return standin::run(static_cast<int>(index), cpu, pc);
+        }
+    }
+
+    struct state {
+        std::uint32_t gen = 0;
+        layout where{};
+        bool shared = false;
+        pthread_t owner{};
+
+        // Every block that has compiled code, by address space and address,
+        // and in front of it a direct-mapped table of the same for the
+        // lookup between two functions, which must be quick.
+        std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> all;
+        std::vector<map_entry> map;
+        std::vector<std::uint32_t> free_slots;
+        std::vector<std::uint32_t> used_slots;
+
+        // Blocks halfway to being hot, whose regions go into the next module.
+        struct warm_block {
+            block_header *header;
+            std::uint32_t key; // address | Thumb bit
+            std::uint32_t asid;
+        };
+        std::vector<warm_block> warm;
+
+        // Compiling is paid for by the frame it happens in: no more than
+        // settings::window_us of it in any stretch of WINDOW_US.
+        std::uint64_t window_start = 0;
+        std::uint64_t window_spent = 0;
+
+        // Translations thrown away again and again (a game with breakpoints
+        // patched into it has its code "changed" at every hit) would have
+        // everything compiled again each time, for nothing. After a flush
+        // that follows another within FLUSH_NEAR_US nothing is compiled for a
+        // while, and for twice as long each time it goes on.
+        std::uint32_t asked = 0; // compilations asked for since the last flush (settings::defer_all_but_one_in)
+        std::uint64_t last_flush = 0;
+        std::uint64_t hold = 0;
+        std::uint64_t hold_until = 0;
+        std::uint32_t slices = 0;
+        std::uint64_t published_regions = ~0ULL;
+        counters n;
+
+        void clear_map() {
+            map.assign(MAP_SIZE, { MAP_EMPTY, MAP_EMPTY, 0, 0 });
+            all.clear();
+        }
+
+        static std::uint64_t wide(const std::uint32_t key, const std::uint32_t asid) {
+            return (static_cast<std::uint64_t>(asid) << 32) | key;
+        }
+
+        // A block that has code already keeps it: the older function is the
+        // one the host has had time to optimise.
+        bool put(const std::uint32_t key, const std::uint32_t asid, const std::uint32_t fn, const std::uint32_t blk) {
+            if (!all.emplace(wide(key, asid), std::make_pair(fn, blk)).second) {
+                return false;
+            }
+            map[map_slot(key, asid)] = { key, asid, fn, blk };
+            return true;
+        }
+
+        void drop(const std::uint64_t wide_key) {
+            const std::uint32_t key = static_cast<std::uint32_t>(wide_key);
+            const std::uint32_t asid = static_cast<std::uint32_t>(wide_key >> 32);
+            all.erase(wide_key);
+            map_entry &e = map[map_slot(key, asid)];
+            if (e.key == key && e.asid == asid) {
+                e = { MAP_EMPTY, MAP_EMPTY, 0, 0 };
+            }
+        }
+
+        // The block's entry in the quick table, filled from the full one
+        // when it was pushed out. Null when the block has no code.
+        const map_entry *find(const std::uint32_t key, const std::uint32_t asid) {
+            map_entry &e = map[map_slot(key, asid)];
+            if (e.key == key && e.asid == asid) {
+                return &e;
+            }
+            const auto it = all.find(wide(key, asid));
+            if (it == all.end()) {
+                return nullptr;
+            }
+            e = { key, asid, it->second.first, it->second.second };
+            return &e;
+        }
+
+        std::uint32_t take_slot() {
+            if (free_slots.empty()) {
+                const int first = eka2l1_wasmjit_js_grow(SLOT_CHUNK);
+                if (first <= 0) {
+                    return 0;
+                }
+                for (int i = SLOT_CHUNK - 1; i >= 0; i--) {
+                    free_slots.push_back(static_cast<std::uint32_t>(first + i));
+                }
+            }
+            const std::uint32_t slot = free_slots.back();
+            free_slots.pop_back();
+            return slot;
+        }
+
+        // Everything compiled so far belongs to translations that are gone.
+        void sync(ARMul_State *cpu) {
+            if (gen == cpu->trans_gen) {
+                return;
+            }
+            gen = cpu->trans_gen;
+
+            const std::uint64_t now = clock_us();
+            if (g_settings.hold_after_flushes && last_flush && now - last_flush < FLUSH_NEAR_US) {
+                hold = std::min<std::uint64_t>(std::max<std::uint64_t>(hold * 2, HOLD_FIRST_US), HOLD_MOST_US);
+            } else {
+                hold = 0;
+            }
+            last_flush = now;
+            hold_until = now + hold;
+
+            if (!used_slots.empty()) {
+                eka2l1_wasmjit_js_release(used_slots.data(), static_cast<int>(used_slots.size()));
+                free_slots.insert(free_slots.end(), used_slots.rbegin(), used_slots.rend());
+                used_slots.clear();
+            }
+            clear_map();
+            asked = 0;
+            window_spent = 0;
+            warm.clear(); // their headers went with the translations
+            n.flushes++;
+            n.live = 0;
+        }
+
+        void publish() {
+            const std::uint64_t values[14] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
+                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained };
+            for (int i = 0; i < 14; i++) {
+                g_published[i].store(values[i], std::memory_order_relaxed);
+            }
+            published_regions = n.regions;
+        }
+    };
+
+    settings &tune() {
+        return g_settings;
+    }
+
+    void set_enabled(const bool on) {
+        g_wanted.store(on, std::memory_order_relaxed);
+    }
+
+    bool wanted() {
+        return g_wanted.load(std::memory_order_relaxed);
+    }
+
+    bool enabled() {
+        return g_wanted.load(std::memory_order_relaxed) && g_available.load(std::memory_order_relaxed) != 0;
+    }
+
+    bool available() {
+        return g_available.load(std::memory_order_relaxed) != 0;
+    }
+
+    counters totals() {
+        counters c;
+        std::uint64_t v[14];
+        for (int i = 0; i < 14; i++) {
+            v[i] = g_published[i].load(std::memory_order_relaxed);
+        }
+        c.regions = v[0];
+        c.region_insts = v[1];
+        c.module_bytes = v[2];
+        c.compile_us = v[3];
+        c.compile_us_max = v[4];
+        c.refused = v[5];
+        c.failed = v[6];
+        c.deferred = v[7];
+        c.flushes = v[8];
+        c.live = v[9];
+        c.calls = v[10];
+        c.insts = v[11];
+        c.modules = v[12];
+        c.chained = v[13];
+        return c;
+    }
+
+    const std::uint32_t *exit_counts() {
+        return g_exit_counts;
+    }
+
+    static state *create(ARMul_State *cpu) {
+        const int probe = decoder_matches() ? eka2l1_wasmjit_js_probe() : 0;
+        g_available.store(probe ? 1 : 0, std::memory_order_relaxed);
+        if (!probe) {
+            LOG_WARN(CPU_DYNCOM, "The recompiler cannot run here; guest code stays interpreted");
+            return nullptr;
+        }
+
+        static_assert(sizeof(r12l1::tlb_entry) == 16, "generated code indexes the TLB by 16 bytes");
+        static_assert(sizeof(std::uintptr_t) == 4, "generated code is for a 32-bit memory");
+
+        const auto address = [](const void *p) {
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p));
+        };
+
+        state *j = new state;
+        j->gen = cpu->trans_gen;
+        j->shared = probe == 2;
+        j->owner = pthread_self();
+        j->clear_map();
+
+        r12l1::tlb *tlb = cpu->mem_cache_;
+        j->where.cpu = address(cpu);
+        j->where.reg = address(&cpu->Reg[0]);
+        j->where.nflag = address(&cpu->NFlag);
+        j->where.zflag = address(&cpu->ZFlag);
+        j->where.cflag = address(&cpu->CFlag);
+        j->where.vflag = address(&cpu->VFlag);
+        j->where.tflag = address(&cpu->TFlag);
+        j->where.cpsr = address(&cpu->Cpsr);
+        j->where.num_to_execute = address(&cpu->NumInstrsToExecute);
+        j->where.tlb = address(&tlb->entries[0]);
+        j->where.page_bits = static_cast<std::uint32_t>(tlb->page_bits);
+        j->where.exit_counts = address(&g_exit_counts[0]);
+
+        // Generated code reaches the state's fields as offsets from Reg[0].
+        for (const std::uint32_t field : { j->where.nflag, j->where.zflag, j->where.cflag, j->where.vflag, j->where.tflag,
+                 j->where.cpsr, j->where.num_to_execute }) {
+            if (field < j->where.reg) {
+                delete j;
+                g_available.store(0, std::memory_order_relaxed);
+                return nullptr;
+            }
+        }
+
+        // The entry's fields as generated code reads them.
+        const r12l1::tlb_entry *first = &tlb->entries[0];
+        if (address(&first->read_addr) != j->where.tlb || address(&first->write_addr) != j->where.tlb + 4
+            || address(&first->host_base) != j->where.tlb + 12 || j->where.page_bits < 8 || j->where.page_bits > 20) {
+            delete j;
+            g_available.store(0, std::memory_order_relaxed);
+            return nullptr;
+        }
+        return j;
+    }
+
+    void slice_begin(ARMul_State *cpu) {
+        if (!g_wanted.load(std::memory_order_relaxed)) {
+            cpu->jit = nullptr;
+            return;
+        }
+
+        if (!cpu->jit_state) {
+            if (g_available.load(std::memory_order_relaxed) == 0 || !cpu->mem_cache_) {
+                cpu->jit = nullptr;
+                return;
+            }
+            cpu->jit_state = create(cpu);
+            if (!cpu->jit_state) {
+                return;
+            }
+        }
+
+        state *j = cpu->jit_state;
+        // The function table is the thread's own: compiled code can only be
+        // called from the thread that made it.
+        if (!pthread_equal(j->owner, pthread_self())) {
+            cpu->jit = nullptr;
+            return;
+        }
+
+        g_threshold = g_settings.threshold ? g_settings.threshold : 1;
+        g_warm = g_settings.batch_regions > 1 ? g_threshold / 2 : 0;
+        cpu->jit = j;
+    }
+
+    void slice_end(ARMul_State *cpu) {
+        state *j = cpu->jit_state;
+        if (!j || !cpu->jit) {
+            return;
+        }
+        // The counters are for people; they need not be fresh to the slice.
+        if (j->n.regions != j->published_regions || (++j->slices & 31) == 0) {
+            j->publish();
+        }
+    }
+
+    void destroy(ARMul_State *cpu) {
+        state *j = cpu->jit_state;
+        cpu->jit = nullptr;
+        cpu->jit_state = nullptr;
+        if (!j) {
+            return;
+        }
+        if (pthread_equal(j->owner, pthread_self()) && !j->used_slots.empty()) {
+            eka2l1_wasmjit_js_release(j->used_slots.data(), static_cast<int>(j->used_slots.size()));
+        }
+        delete j;
+    }
+
+    void warm(ARMul_State *cpu, block_header *h) {
+        state *j = cpu->jit;
+        if (j->gen != cpu->trans_gen) {
+            return; // hot() comes to terms with the new translations first
+        }
+        // Blocks of other processes wait here until their process gets a
+        // module of its own, which may be never: the oldest make room.
+        if (j->warm.size() >= WARM_MOST) {
+            j->warm.erase(j->warm.begin());
+        }
+        j->warm.push_back({ h, cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid });
+    }
+
+    bool hot(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
+        state *j = cpu->jit;
+        j->sync(cpu);
+
+        const std::uint32_t thumb = cpu->TFlag ? 1 : 0;
+        const std::uint32_t pc = cpu->Reg[15];
+        const std::uint32_t asid = cpu->instruction_cache_asid;
+
+        // Already a block of an earlier region?
+        if (const map_entry *e = j->find(pc | thumb, asid)) {
+            h->fn = HEADER_COMPILED | e->fn;
+            h->blk = e->blk;
+            return run(cpu, h, num_instrs);
+        }
+
+        const std::uint64_t now = clock_us();
+        if (now - j->window_start >= WINDOW_US) {
+            j->window_start = now;
+            j->window_spent = 0;
+        }
+        const bool put_off = g_settings.defer_all_but_one_in && (j->asked++ % g_settings.defer_all_but_one_in) != 0;
+        if (put_off || j->window_spent >= g_settings.window_us || now < j->hold_until) {
+            // Enough compiled for now (the game must get its frame out), or
+            // the translations are being thrown away faster than compiling
+            // pays. The block asks again after a few more entries.
+            h->fn = g_threshold > RETRY_AFTER ? g_threshold - RETRY_AFTER : 0;
+            j->n.deferred++;
+            return false;
+        }
+
+        // Whatever comes of it, the time is taken off this frame's allowance.
+        struct spent {
+            state *j;
+            std::uint64_t from;
+            std::uint64_t us() const {
+                return clock_us() - from;
+            }
+            ~spent() {
+                j->window_spent += us();
+            }
+        } timer{ j, now };
+
+        // One module: the region of this block, then those of the blocks
+        // that are on their way to being hot, each a function of its own.
+        // A region's blocks are entered in the map as soon as it is
+        // translated, so that the next region ends where this one begins.
+        struct member {
+            block_header *header;
+            std::uint32_t key;
+            std::uint32_t asid;
+            std::uint32_t entry_blk;
+            std::uint32_t slot;
+            std::vector<std::uint64_t> added; // what it put into the map
+        };
+        std::vector<member> members;
+        std::vector<module_function> functions;
+        std::size_t bytes = 0;
+        std::uint64_t insts = 0;
+
+        const auto translate = [&](block_header *header, const std::uint32_t key, const std::uint32_t space) {
+            const auto compiled = [j, space](const std::uint32_t block) {
+                return j->all.count(state::wide(block, space)) != 0;
+            };
+
+            region r;
+            if (!compile_region(cpu, key, j->where, g_settings, compiled, r)) {
+                header->fn = HEADER_NEVER;
+                j->n.refused++;
+                return false;
+            }
+            const std::uint32_t slot = j->take_slot();
+            if (!slot) {
+                header->fn = HEADER_NEVER;
+                j->n.failed++;
+                return false;
+            }
+
+            member m{ header, key, space, r.entry_blk, slot, {} };
+            for (const region::entry &e : r.entries) {
+                if (j->put(e.key, space, slot, e.blk)) {
+                    m.added.push_back(state::wide(e.key, space));
+                }
+            }
+            bytes += r.function.body.d.size();
+            insts += r.insts;
+            members.push_back(std::move(m));
+            functions.push_back(std::move(r.function));
+            return true;
+        };
+
+        const bool first = translate(h, pc | thumb, asid);
+
+        // The translator reads guest code as the running process sees it, so
+        // only blocks of this address space can come along.
+        std::vector<state::warm_block> later;
+        for (const state::warm_block &w : j->warm) {
+            if (w.header == h || (w.header->fn & HEADER_COMPILED)) {
+                continue; // this one, or dealt with since
+            }
+            if (j->all.count(state::wide(w.key, w.asid))) {
+                continue; // inside a region by now; its header finds that when it is hot
+            }
+            if (w.asid != asid || members.size() >= g_settings.batch_regions || bytes >= g_settings.batch_bytes) {
+                later.push_back(w);
+                continue;
+            }
+            translate(w.header, w.key, w.asid);
+        }
+        j->warm = std::move(later);
+
+        if (members.empty()) {
+            return false;
+        }
+
+        const int helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer));
+        const int standin_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&run_standin));
+        std::uint64_t module_bytes = 0;
+
+        // Hands the functions `from` to `to` to the host as one module.
+        const auto load = [&](const std::size_t from, const std::size_t to) {
+            std::vector<std::uint32_t> slots;
+            for (std::size_t i = from; i < to; i++) {
+                slots.push_back(members[i].slot);
+            }
+            const std::vector<module_function> part(functions.begin() + from, functions.begin() + to);
+            const std::vector<std::uint8_t> module = build_module(part, j->shared);
+            if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
+                    standin_helper)) {
+                return false;
+            }
+            module_bytes += module.size();
+            j->n.modules++;
+            return true;
+        };
+        const auto give_up = [&](const member &m) {
+            for (const std::uint64_t key : m.added) {
+                j->drop(key);
+            }
+            j->free_slots.push_back(m.slot);
+            m.header->fn = HEADER_NEVER;
+            j->n.failed++;
+        };
+        const auto link = [&](const member &m) {
+            j->used_slots.push_back(m.slot);
+            m.header->fn = HEADER_COMPILED | m.slot;
+            m.header->blk = m.entry_blk;
+            j->n.regions++;
+            j->n.live++;
+        };
+
+        bool first_linked = first;
+        if (load(0, members.size())) {
+            for (const member &m : members) {
+                link(m);
+            }
+        } else {
+            // The host would not have the module. One function of it may be
+            // to blame, so each gets a module of its own before it is given
+            // up on; a block that is given up on is not tried again.
+            for (std::size_t i = 0; i < members.size(); i++) {
+                if (members.size() > 1 && load(i, i + 1)) {
+                    link(members[i]);
+                } else {
+                    give_up(members[i]);
+                    if (i == 0) {
+                        first_linked = false;
+                    }
+                }
+            }
+        }
+
+        const std::uint64_t us = timer.us();
+        j->n.region_insts += insts;
+        j->n.module_bytes += module_bytes;
+        j->n.compile_us += us;
+        if (us > j->n.compile_us_max) {
+            j->n.compile_us_max = us;
+        }
+
+        return (first && first_linked) ? run(cpu, h, num_instrs) : false;
+    }
+
+    bool run(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
+        // Compiled code is user mode, little endian code. Anything else is
+        // the interpreter's. The mode is the interpreter's own field: a
+        // thread's status register comes from the kernel with the mode bits
+        // clear, and the interpreter never reads them.
+        if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
+            return false;
+        }
+
+        state *j = cpu->jit;
+        const std::uint32_t asid = cpu->instruction_cache_asid;
+        const std::uint32_t before = num_instrs;
+        std::uint32_t n = before;
+        std::uint32_t fn = h->fn & ~HEADER_COMPILED;
+        std::uint32_t blk = h->blk;
+        std::uint32_t chained = 0;
+
+        for (;; chained++) {
+            const std::uint32_t after = reinterpret_cast<jit_fn>(static_cast<std::uintptr_t>(fn))(n, blk);
+            if (after == n) {
+                // Nothing ran: the slice is nearly over, or the instruction
+                // at Reg[15] is the interpreter's.
+                break;
+            }
+            n = after;
+
+            // On to the function that has the block at the new Reg[15], when
+            // there is one, without a detour through the interpreter.
+            const std::uint32_t thumb = cpu->TFlag;
+            const std::uint32_t key = (cpu->Reg[15] & (thumb ? ~1U : ~3U)) | thumb;
+            const map_entry *e = j->find(key, asid);
+            if (!e) {
+                break;
+            }
+            fn = e->fn;
+            blk = e->blk;
+        }
+
+        j->n.calls++;
+        j->n.chained += chained;
+        j->n.insts += n - before;
+        num_instrs = n;
+        return n != before;
+    }
+}
+
+#endif
