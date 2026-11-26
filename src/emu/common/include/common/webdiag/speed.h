@@ -203,12 +203,6 @@ namespace eka2l1::webdiag {
     inline constexpr std::uint32_t SPEED_CALL_KINDS = 1024;
     inline constexpr std::uint32_t SPEED_CALL_LEARN = 256;
     inline constexpr std::uint32_t SPEED_CALL_SAMPLE = 32;
-    // Stand-ins are called far more often than system calls (Sega Rally's
-    // per pixel, millions a second), and a reading of the clock costs one to
-    // three microseconds on the web: one in 32 of them timed was a fifth of
-    // that game's work. One in 1024 still gives thousands of samples a
-    // second where it matters.
-    inline constexpr std::uint32_t SPEED_STANDIN_SAMPLE = 1024;
     inline constexpr std::uint64_t SPEED_CALL_QUICK_US = 2;
     inline constexpr std::uint64_t SPEED_CALL_SLOW_US = 200;
 
@@ -252,13 +246,6 @@ namespace eka2l1::webdiag {
     /// second must not teach "quick" to the slot of a system call that waits.
     inline speed_call_kinds speed_hooks;
 
-    /// And for the stand-ins (cpu/dyncom/standin.h), by their index. Their
-    /// time is the emulator's own work like a call's: host code that does
-    /// what guest code would have done. Left in the time of the guest's code,
-    /// it made the guest's code look slow in a game where stand-ins do most
-    /// of the work (Rayman 3: two thirds of its instructions), since the
-    /// instructions they stand in for are not counted as interpreted.
-    inline speed_call_kinds speed_standins;
 
     /// Lives for one system call: see above. `in_call` is kept for every call.
     struct speed_system_call_scope {
@@ -323,38 +310,6 @@ namespace eka2l1::webdiag {
 
             speed.calls.store(speed.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
-        }
-    };
-
-    /// Lives for one call of a stand-in. A stand-in never waits, and it is
-    /// called far more often than the system is (Sega Rally's per pixel,
-    /// millions of times a second): one call in SPEED_STANDIN_SAMPLE is timed,
-    /// and nothing else is done for the others. Its time is the emulator's
-    /// own work; it is not a call.
-    struct speed_standin_scope {
-        bool timed = false;
-        std::uint64_t started_us = 0;
-
-        speed_standin_scope()
-            : timed(speed_standins.pick(SPEED_STANDIN_SAMPLE)) {
-            if (timed) {
-                speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-                started_us = speed_clock_us();
-            }
-        }
-
-        speed_standin_scope(const speed_standin_scope &) = delete;
-        speed_standin_scope &operator=(const speed_standin_scope &) = delete;
-
-        ~speed_standin_scope() {
-            if (timed) {
-                const std::uint64_t now = speed_clock_us();
-                const std::uint64_t took = now > started_us ? now - started_us : 0;
-                speed.call_us.store(speed.call_us.load(std::memory_order_relaxed) + took * SPEED_STANDIN_SAMPLE, std::memory_order_relaxed);
-                speed.call_clock_ns.store(speed.call_clock_ns.load(std::memory_order_relaxed) + speed_clock_cost_ns() * SPEED_STANDIN_SAMPLE,
-                    std::memory_order_relaxed);
-                speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
-            }
         }
     };
 
