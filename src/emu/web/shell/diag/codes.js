@@ -40,6 +40,7 @@ export const CODES = {
   'few-cores': 'environment',
   'tab-was-hidden': 'environment',
   'main-thread-stalls': 'environment',
+  'adapted-to-device': 'environment',
   // network.js
   'relay-slow': 'network',
   'net-frames-dropped': 'network',
