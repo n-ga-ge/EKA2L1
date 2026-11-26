@@ -7,6 +7,7 @@
 //   page  -> eka2l1_web_net_peer(peer_id, present)    a room member came or went
 //   page  -> eka2l1_web_net_receive(src, data, len)   one frame from a member
 //   page <-  Module.eka2l1OnNetSend(dst, bytes)       one frame for a member (0 = all of them)
+//   page <-  the event "net-choice"                   a game asks which device, or no longer does
 //
 // The exports are called on the page's main thread, which must never wait for
 // the emulator: they copy their arguments into the link's queue and return.
@@ -49,14 +50,118 @@ namespace {
     control::json null_if_empty(const std::string &text) {
         return text.empty() ? control::json(nullptr) : control::json(text);
     }
+
+    void (*notify_page)(const char *event) = nullptr;
+
+    // /v1/net/choice: the guest asked the phone which device to connect to
+    // (the device selection notifier) and the room has more than one other
+    // member, so the player chooses on the page. The guest's request waits
+    // meanwhile; the page is told with the event "net-choice" whenever a
+    // request begins to wait or stops.
+    //
+    // GET   { "asks": <whether the page said that it asks its player>,
+    //         "request": <number, 0 when none waits>,
+    //         "devices": [{ "peer", "address", "name", "listening" }] }
+    //       The members that can be chosen now, lowest id first. `name` is
+    //       the device's Bluetooth name as its game set it; `listening` says
+    //       that its game waits for a connection (it hosts, or waits to be
+    //       called back).
+    // PATCH { "ask": bool }   the page has a chooser (or no longer). Until a
+    //       page says so no request waits: the answer is the member with the
+    //       lowest id, as before there was a chooser. Answers like GET.
+    // POST  { "request": <number>, "peer": <id> }    the player chose that member
+    //       { "request": <number>, "cancel": true }  the player cancelled: the
+    //                                                game gets KErrCancel
+    //       200 with the state as GET gives it; 409 "stale" when that request
+    //       no longer waits; 404 "no_peer" when the member is not in the room
+    //       (the request waits on).
+    //
+    // Answered on the control thread, which may take the kernel lock.
+    control::response choice_state() {
+        const epoc::bt::web::choice waiting = epoc::bt::web::pending_choice();
+
+        control::json::array devices;
+        for (const auto &device : waiting.devices) {
+            devices.push_back(control::json({ { "peer", device.id }, { "address", device.address },
+                { "name", device.name }, { "listening", device.listens } }));
+        }
+
+        return control::response::from_json({ { "asks", epoc::bt::web::page_asks() },
+            { "request", static_cast<double>(waiting.request) }, { "devices", devices } });
+    }
+
+    control::response choice_route(const control::request &req) {
+        if (req.method == "GET") {
+            return choice_state();
+        }
+
+        if ((req.method != "POST") && (req.method != "PATCH")) {
+            return control::response::error(405, "method_not_allowed", "only GET, PATCH and POST are supported");
+        }
+
+        control::json body;
+        try {
+            body = req.data();
+        } catch (const std::exception &) {
+            return control::response::error(400, "bad_request", "the body is not JSON");
+        }
+
+        if (req.method == "PATCH") {
+            if (!body.is_object() || !body.contains("ask") || !body["ask"].is_boolean()) {
+                return control::response::error(400, "bad_request", "the body must be { \"ask\": boolean }");
+            }
+
+            epoc::bt::web::set_page_asks(body["ask"].boolean());
+            return choice_state();
+        }
+
+        const bool has_peer = body.is_object() && body.contains("peer");
+        const bool cancel = body.is_object() && body.contains("cancel") && body["cancel"].is_boolean() && body["cancel"].boolean();
+
+        if (!body.is_object() || !body.contains("request") || !body["request"].is_number()
+            || (has_peer && !body["peer"].is_number()) || (has_peer == cancel)) {
+            return control::response::error(400, "bad_request",
+                "the body must be { \"request\": number } with either \"peer\": number or \"cancel\": true");
+        }
+
+        const double request = body["request"].number();
+        const double peer = has_peer ? body["peer"].number() : 0;
+
+        if ((request < 1) || (request > 4294967295.0) || (has_peer && ((peer < 1) || (peer > 255)))) {
+            return control::response::error(400, "bad_request", "\"request\" or \"peer\" is out of range");
+        }
+
+        switch (epoc::bt::web::answer_choice(static_cast<std::uint32_t>(request), static_cast<int>(peer))) {
+        case epoc::bt::web::ANSWER_DONE:
+            return choice_state();
+
+        case epoc::bt::web::ANSWER_NO_PEER:
+            return control::response::error(404, "no_peer", "that member is not in the room");
+
+        default:
+            return control::response::error(409, "stale", "no such request waits for a choice");
+        }
+    }
 }
 
 namespace eka2l1::web {
-    void net_setup() {
+    void net_setup(void (*notify)(const char *event)) {
         net_link::get().set_emitter(emit);
+
+        notify_page = notify;
+        epoc::bt::web::set_choice_notifier([]() {
+            if (notify_page) {
+                notify_page("net-choice");
+            }
+        });
     }
 
     bool net_route(const control::request &req, control::response &res) {
+        if (req.path == std::vector<std::string>{ "v1", "net", "choice" }) {
+            res = choice_route(req);
+            return true;
+        }
+
         const bool calls = (req.path == std::vector<std::string>{ "v1", "net", "trace" });
 
         if (!calls && (req.path != std::vector<std::string>{ "v1", "net" })) {
@@ -142,7 +247,7 @@ namespace eka2l1::web {
             peers.push_back(control::json({ { "id", peer.id },
                 { "address", peer.announced ? control::json(peer.address) : control::json(nullptr) },
                 { "name", peer.announced ? control::json(peer.name) : control::json(nullptr) },
-                { "linked", peer.linked } }));
+                { "linked", peer.linked }, { "listening", peer.listens } }));
         }
 
         control::json::array listeners;

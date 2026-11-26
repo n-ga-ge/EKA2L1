@@ -8,7 +8,11 @@
 #include <services/bluetooth/protocols/common.h>
 #include <services/bluetooth/protocols/web/stack.h>
 
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace eka2l1 {
     class io_system;
@@ -22,15 +26,91 @@ namespace eka2l1::epoc::bt::web {
     /// Register the link manager, L2CAP, RFCOMM and SDP, and start taking traffic.
     void add_protocols(socket_server *sock, midman *mm, const bool oldarch);
 
+    // --- Choosing a device ---
+    //
+    // A game may ask the phone which device to connect to: the device
+    // selection notifier, a list of the devices in range that the player
+    // picks from. Here the devices are the other members of the page's room.
+    // With one, that is the answer. With more, the player chooses on the
+    // page, and the guest's request waits for that as it waits for the
+    // phone's own dialog:
+    //
+    //   page            PATCH              set_page_asks(): this page has a chooser
+    //   guest thread    choose_peer()      the request is kept, the page told
+    //   page            GET /v1/net/choice reads who can be chosen
+    //   page            POST               answer_choice(), on the frontend's
+    //                                      control thread: kernel lock, the
+    //                                      stack's, then the request completes
+    //   guest thread    withdraw_choice()  the guest cancelled, or is gone
+    //
+    // One request waits at a time, as one dialog is on a phone's screen.
+
+    /// A room member the player may choose.
+    struct choice_device {
+        int id = 0;
+        std::string address;
+        std::string name; ///< The device's name as announced: a game's mark may be in front of the player's.
+        bool listens = false; ///< Its game waits for a connection (peer_info::listens).
+    };
+
+    /// The request that waits for the player.
+    struct choice {
+        std::uint32_t request = 0; ///< Counts the requests of the process; zero when none waits.
+        std::vector<choice_device> devices; ///< The members that can be chosen now, lowest id first.
+    };
+
+    enum choose_result {
+        CHOOSE_DONE, ///< `selected` is the device: there was only one.
+        CHOOSE_NOBODY, ///< Nobody else is in the room.
+        CHOOSE_ASKED, ///< The player was asked; `answer` will be called.
+        CHOOSE_BUSY ///< Another request waits already.
+    };
+
+    enum answer_result {
+        ANSWER_DONE,
+        ANSWER_STALE, ///< No such request waits (any more).
+        ANSWER_NO_PEER ///< That member is not there; the request waits on.
+    };
+
+    /// Called once with the member the player chose, or null when the player
+    /// cancelled. The kernel lock and the stack's are held.
+    using choice_answer = std::function<void(const peer_info *chosen)>;
+
+    /// Whether the request still waits: false once whoever asked is gone (a
+    /// game that ended with its question open). Called with the same locks.
+    using choice_wanted = std::function<bool()>;
+
     /**
-     * @brief Answer the guest's "choose a device" dialog.
+     * @brief Answer the guest's "choose a device" dialog, or put it to the player.
      *
-     * There is no dialog on the page yet, so the choice is the announced room
-     * member with the lowest id: the right one while a room has two players.
-     *
-     * @returns False when nobody is there to choose.
+     * Call on the guest's thread, with the kernel lock held. `answer` and
+     * `wanted` are kept only for CHOOSE_ASKED, until answer_choice() or
+     * withdraw_choice(), or until `wanted` says no.
      */
-    bool pick_peer(midman *mm, device_address &selected);
+    choose_result choose_peer(midman *mm, peer_info &selected, choice_answer answer, choice_wanted wanted);
+
+    /// The guest took its request back, or went away. Nothing is called.
+    void withdraw_choice();
+
+    /// What the page shows: the waiting request and the members now. A
+    /// request whose asker is gone is taken back here. Takes the kernel lock;
+    /// not for the page's main thread.
+    choice pending_choice();
+
+    /// The player's answer to request `request`: a member's id, or zero for
+    /// Cancel. Takes the kernel lock; not for the page's main thread.
+    answer_result answer_choice(const std::uint32_t request, const int peer_id);
+
+    /// How the page is told that a request began to wait or stopped waiting.
+    /// Called on any thread, with locks held: it must only queue.
+    void set_choice_notifier(void (*notify)());
+
+    /// Whether the page puts the question to its player. Until it says so
+    /// nothing ever waits: with several members the lowest id is the answer,
+    /// as it was before there was a chooser. A page says so once, when it
+    /// starts; a page that does not know of the chooser never does.
+    void set_page_asks(const bool asks);
+    bool page_asks();
 
     /**
      * @brief Set the phone's own Bluetooth switch to on (Series 60 1.x devices).
