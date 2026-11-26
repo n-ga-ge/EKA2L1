@@ -6,6 +6,7 @@ add_executable(eka2l1_web
         include/web/net.h
         include/web/persist.h
         include/web/slow.h
+        include/web/waits.h
         include/web/state.h
         src/diag.cpp
         src/diag_audio.cpp
@@ -16,6 +17,7 @@ add_executable(eka2l1_web
         src/net.cpp
         src/persist.cpp
         src/slow.cpp
+        src/waits.cpp
         src/state.cpp
         src/thread.cpp
         src/ui.cpp)

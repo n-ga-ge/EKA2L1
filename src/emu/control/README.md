@@ -136,6 +136,31 @@ out. 1 is off, which is how it starts, and nothing in the page sets it. Both
 answer `{ "factor", "threads": { "emulation" | "graphics" | "audio": { "on",
 "workUs", "waitUs", "waits" } } }`.
 
+`GET /v1/web/waits` and `PATCH /v1/web/waits` exist on the web frontend only
+and are a test instrument too (`src/emu/web/src/waits.cpp`,
+`common/webdiag/waits.h`): the account of the time the thread that runs the
+guest waits inside a frame without computing, and the switches that put the
+build's cures for such waits back to what they replaced, so that both can
+be measured in one session. `{ "wake": false }`: a draw command that returns
+something is run at the graphics thread's next animation frame instead of
+waking that thread. `{ "late": false }`: upstream's rules for the sleep
+after an update hold again (every update of a window sleeps until the
+emulated screen's next refresh, and an update of the frame buffer does when
+it comes between one and two refreshes after the one before) instead of the
+web build's, by which only an update that is ahead of the screen sleeps.
+`{ "readback": true }`: the screen is read back into the guest's frame
+buffer after each composition while it is at the guest's own size, as
+upstream does for EKA1 and the web build does not. `wake` and `late` start
+on and `readback` off, and nothing in the page sets them. Both requests
+answer `{ "wake", "late", "readback", "commands" and "commandsElsewhere": {
+"newBitmap" | "newTexture" | "newBuffer" | "newOther" | "readBitmap" |
+"readFramebuffer": { "count", "waitMs" } } (the commands waited for by the
+guest's thread, and by every other thread), "wakes": { "asked", "runs",
+"lists", "stops" }, "screenUpdate" and "windowUpdate": { "count", "sleeps",
+"sleepMs" }, "readbacksLeftOut", "after" and "timer": { "count", "ms" }
+(what the guest asked of the kernel's timers itself) }`, all totals since
+the page loaded.
+
 `GET /v1/net` exists on the web frontend only and reports the Bluetooth link
 between players (`src/emu/web/src/net.cpp`, `services/bluetooth/protocols/web`).
 The page owns the transport and hands the emulator whole frames; this endpoint
