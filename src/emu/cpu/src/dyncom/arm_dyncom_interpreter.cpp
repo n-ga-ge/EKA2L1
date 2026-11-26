@@ -341,20 +341,20 @@ static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
 // its first instruction always starts one. A routine with a hook anywhere in
 // the code its stand-in replaces is left to its own code, or the hook would
 // never be reached.
-static bool emit_standin_if_known(ARMul_State *cpu, const std::uint32_t addr) {
+static int emit_standin_if_known(ARMul_State *cpu, const std::uint32_t addr) {
     const int standin = eka2l1::arm::standin::find(cpu, addr);
     if (standin < 0) {
-        return false;
+        return -1;
     }
 
     for (const std::uint32_t hooked : cpu->hook_addrs) {
         if (eka2l1::arm::standin::covers(standin, addr & ~1U, hooked)) {
-            return false;
+            return -1;
         }
     }
 
     emit_hook_inst(cpu, addr, standin);
-    return true;
+    return standin;
 }
 
 enum accel_chain_op : std::uint8_t {
@@ -1981,6 +1981,7 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
     }
 
     ARM_INST_PTR prev_base = nullptr;
+    int standin = -1;
     while (ret == TransExtData::NON_BRANCH) {
         if (emit_hook_if_wanted(cpu, phys_addr)) {
             // The fused compare-and-branch expects the branch right behind the
@@ -1989,7 +1990,7 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
         }
 
         if (size == 0) {
-            emit_standin_if_known(cpu, phys_addr);
+            standin = emit_standin_if_known(cpu, phys_addr);
         }
 
         unsigned int inst_size = InterpreterTranslateInstruction(cpu, phys_addr, inst_base);
@@ -2020,6 +2021,22 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
     cpu->instruction_cache[cpu->make_instruction_cache_key(pc_start)] = bb_start;
 #if EKA2L1_DYNCOM_WASMJIT
     cpu->note_block(cpu->make_instruction_cache_key(pc_start), pc_start);
+    // A stand-in in front relies on the routine's code: the block is
+    // forgotten when any of that changes too, and translated again with the
+    // stand-in's code checked again.
+    if (standin >= 0) {
+        for (const eka2l1::arm::standin::stretch &part : eka2l1::arm::standin::routine_at(standin).code) {
+            if (!part.length) {
+                break;
+            }
+            const std::uint32_t from = (pc_start & ~1U) + part.offset;
+            for (std::uint32_t page = from >> 12; page <= (from + part.length - 1) >> 12; page++) {
+                if (page != (pc_start >> 12)) {
+                    cpu->blocks_by_page[page].push_back(cpu->make_instruction_cache_key(pc_start));
+                }
+            }
+        }
+    }
 #endif
 
     return KEEP_GOING;

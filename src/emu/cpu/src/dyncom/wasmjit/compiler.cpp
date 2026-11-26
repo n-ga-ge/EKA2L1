@@ -488,6 +488,7 @@ namespace eka2l1::arm::wasmjit {
             u32 regs_read_ = 0; // registers whose value at entry the code may read
             u32 regs_written_ = 0; // registers the code may write: stored at the exit
             u32 acc_bases_ = 0; // registers an access of this block went through, unchanged since
+            std::vector<std::pair<u32, u32>> standin_spans_; // code the stand-ins called in front of blocks rely on
             bool has_standin_ = false; // a stand-in is called: it wants every register in the state
             u32 blk_def_ = 0; // registers the block has written on every path so far
             u32 blk_loaded_ = 0; // registers the block has loaded from the state (settings::registers 2)
@@ -2896,6 +2897,15 @@ namespace eka2l1::arm::wasmjit {
             // A stand-in reads and writes the state: every register goes
             // there first (and is therefore loaded at entry, see build()).
             has_standin_ = limits_.registers == 1;
+            // The routine's code is what the function relies on too: a
+            // change to it must throw the function away (forget_code).
+            for (const standin::stretch &part : standin::routine_at(found).code) {
+                if (!part.length) {
+                    break;
+                }
+                const u32 from = (b.pc & ~1U) + static_cast<u32>(part.offset);
+                standin_spans_.emplace_back(from, from + part.length);
+            }
             for (int r = 0; limits_.registers == 1 && r < 15; r++) {
                 push_state(c);
                 c.get(L_R0 + r);
@@ -3255,6 +3265,14 @@ namespace eka2l1::arm::wasmjit {
                     }
                 }
                 out.spans.emplace_back(d.pc & ~1U, (d.pc & ~1U) + d.size);
+            }
+            for (const auto &span : standin_spans_) {
+                out.spans.push_back(span);
+                for (u32 page = span.first >> 12; page <= (span.second - 1) >> 12; page++) {
+                    if (std::find(out.pages.begin(), out.pages.end(), page) == out.pages.end()) {
+                        out.pages.push_back(page);
+                    }
+                }
             }
             std::sort(out.spans.begin(), out.spans.end());
             std::vector<std::pair<u32, u32>> merged;

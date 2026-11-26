@@ -203,9 +203,12 @@ namespace eka2l1::arm::wasmjit {
         // writes through any page the TLB has; one it has not goes to the
         // memory system, which refuses a page that may not be written. So a
         // miss is tried as the slow path would: the byte there is read and
-        // written back. When the write is refused the TLB is left as it was
-        // (the read put the page in), and the interpreter, which then runs
-        // the instruction, raises the fault.
+        // written back. When the write is refused, the entry the read put in
+        // is taken out again, so that the interpreter, which then runs the
+        // instruction, finds the TLB as it was before and raises the fault.
+        // (The byte is written back with the value just read; only the
+        // guest's thread writes guest memory while it runs, the kernel's
+        // calls included, so nothing can come in between.)
         std::uint32_t host_pointer_write(const std::uint32_t cpu_address, const std::uint32_t address) {
             ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
             r12l1::tlb *tlb = cpu->mem_cache_;
@@ -283,6 +286,7 @@ namespace eka2l1::arm::wasmjit {
         // same entry back. `pages_set` lists the pages that have a word.
         std::vector<std::uint32_t> pages;
         std::vector<std::uint32_t> pages_set;
+        std::vector<bool> listed; // by page: on pages_set
         std::uint32_t page_bits = 12;
 
         // Blocks halfway to being hot, whose regions go into the next module.
@@ -541,6 +545,7 @@ namespace eka2l1::arm::wasmjit {
         // The page table: two words for each page of the 32-bit address space.
         j->page_bits = j->where.page_bits;
         j->pages.assign(static_cast<std::size_t>(2) << (32 - j->page_bits), PAGE_ASK);
+        j->listed.assign(static_cast<std::size_t>(1) << (32 - j->page_bits), false);
         j->where.pages = address(j->pages.data());
         return j;
     }
@@ -611,21 +616,25 @@ namespace eka2l1::arm::wasmjit {
             if (offset & 1) {
                 return; // cannot be told from PAGE_ASK: such a page is always asked for
             }
-            std::uint32_t *words = &j->pages[static_cast<std::size_t>(page) * 2];
-            const bool had = words[0] != PAGE_ASK || words[1] != PAGE_ASK;
-            if (entry.read_addr == start) {
-                words[0] = offset;
+            const bool read = entry.read_addr == start;
+            const bool write = entry.write_addr == start;
+            if (!read && !write) {
+                return;
             }
-            if (entry.write_addr == start) {
-                words[1] = offset;
-            }
-            if (!had && (words[0] != PAGE_ASK || words[1] != PAGE_ASK)) {
+            // Listed first: a page with a word set is always on the list
+            // that pages_dropped() goes through.
+            if (!j->listed[page]) {
                 if (j->pages_set.size() >= PAGES_SET_MOST) {
                     pages_dropped(cpu); // a list that only grew: start again
-                    return;
                 }
                 j->pages_set.push_back(page);
+                j->listed[page] = true;
             }
+            // The entry says all there is about the page now (an entry put in
+            // again may have another protection).
+            std::uint32_t *words = &j->pages[static_cast<std::size_t>(page) * 2];
+            words[0] = read ? offset : PAGE_ASK;
+            words[1] = write ? offset : PAGE_ASK;
         }
     }
 
@@ -746,12 +755,7 @@ namespace eka2l1::arm::wasmjit {
     }
 
     void page_added(ARMul_State *cpu, const std::uint32_t address) {
-        if (cpu->jit_state) {
-            // The entry may have taken another protection: what was learnt
-            // of the page before goes first.
-            page_dropped(cpu, address);
-            learn_page(cpu, address);
-        }
+        learn_page(cpu, address);
     }
 
     void page_dropped(ARMul_State *cpu, const std::uint32_t address) {
@@ -769,6 +773,7 @@ namespace eka2l1::arm::wasmjit {
             for (const std::uint32_t page : j->pages_set) {
                 j->pages[static_cast<std::size_t>(page) * 2] = PAGE_ASK;
                 j->pages[static_cast<std::size_t>(page) * 2 + 1] = PAGE_ASK;
+                j->listed[page] = false;
             }
             j->pages_set.clear();
         }

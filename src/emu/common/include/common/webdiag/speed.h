@@ -214,8 +214,10 @@ namespace eka2l1::webdiag {
         bool quick = false;
         // For telling which calls are made most: the last number that came
         // here, and how many calls did (kept when the kind is learned again).
-        std::uint32_t number = 0;
-        std::uint64_t count = 0;
+        // Read by the diagnostics' thread, hence atomics (relaxed: only this
+        // thread writes them).
+        std::atomic<std::uint32_t> number{ 0 };
+        std::atomic<std::uint64_t> count{ 0 };
     };
 
     struct speed_call_kinds {
@@ -257,20 +259,20 @@ namespace eka2l1::webdiag {
         speed_call_kinds &kinds;
         speed_call_kind &kind;
         bool timed = false;
-        bool counted = true; // a call of the guest's, counted in `calls`
+        bool counts_as_call = true; // a call of the guest's, counted in `calls`
         std::uint64_t started_us = 0;
 
         explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls, const bool counted_as_call = true)
             : kinds(table)
             , kind(table.of(number))
-            , counted(counted_as_call) {
+            , counts_as_call(counted_as_call) {
             // The flag first: reading the clock takes long enough for a
             // sampler to see, and it is not the guest's code that runs then.
             // Only this thread writes the flag and the counts, so they are
             // loaded and stored, not added to under a lock.
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            kind.number = number;
-            kind.count++;
+            kind.number.store(number, std::memory_order_relaxed);
+            kind.count.store(kind.count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             timed = !kind.quick || kinds.pick();
 
             if (timed) {
@@ -313,7 +315,7 @@ namespace eka2l1::webdiag {
                 }
             }
 
-            if (counted) {
+            if (counts_as_call) {
                 speed.calls.store(speed.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             }
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);

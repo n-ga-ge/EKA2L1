@@ -102,8 +102,9 @@ namespace eka2l1::web {
             constexpr std::size_t SHOWN = 6;
             std::vector<std::pair<std::uint64_t, std::uint32_t>> seen;
             for (const webdiag::speed_call_kind &kind : webdiag::speed_calls.kinds) {
-                if (kind.count) {
-                    seen.emplace_back(kind.count, kind.number);
+                const std::uint64_t count = kind.count.load(std::memory_order_relaxed);
+                if (count) {
+                    seen.emplace_back(count, kind.number.load(std::memory_order_relaxed));
                 }
             }
             std::sort(seen.begin(), seen.end(), [](const auto &a, const auto &b) { return a.first > b.first; });

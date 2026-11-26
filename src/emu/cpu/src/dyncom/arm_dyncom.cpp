@@ -40,6 +40,10 @@ namespace eka2l1::arm {
         , ticks_executed_(0)
         , mem_cache_(page_bits) {
         state_ = std::make_unique<ARMul_State>(this, USER32MODE);
+#if EKA2L1_PLATFORM(WEB)
+        // The clock's cost is measured now, not in the guest's first call.
+        webdiag::speed_clock_cost_ns();
+#endif
         // Cache the data TLB on the state so the inline memory accessors can hit
         // it without needing the full dyncom_core definition in armstate.h.
         state_->mem_cache_ = &mem_cache_;

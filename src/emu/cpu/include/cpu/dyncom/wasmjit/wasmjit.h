@@ -141,8 +141,8 @@ namespace eka2l1::arm::wasmjit {
         std::uint64_t failed = 0; // modules the host rejected
         std::uint64_t deferred = 0; // compilations put off because enough time went into compiling just then
         std::uint64_t flushes = 0;
-        std::uint64_t live = 0;
-        std::uint64_t forgotten = 0; // functions thrown away because the code they came from changed // functions in the table now
+        std::uint64_t live = 0; // functions in the table now
+        std::uint64_t forgotten = 0; // functions thrown away because the code they came from changed
         std::uint64_t calls = 0; // entries from the interpreter
         std::uint64_t chained = 0; // steps from one compiled function straight to the next
         std::uint64_t insts = 0; // guest instructions run in compiled code
@@ -158,10 +158,6 @@ namespace eka2l1::arm::wasmjit {
 
     void slice_begin(ARMul_State *cpu);
 
-    // The interpreter's data TLB changed: a page was put in, one was taken
-    // out, or all were. The recompiler keeps a table of its own of the pages
-    // the TLB was told of (runtime.cpp, "The page table"); these keep it
-    // true. Called after the TLB itself was changed.
     // Guest code from `address` on, `size` bytes, changed: every compiled
     // function made from an instruction there goes, the rest stays, and the
     // generation the interpreter is about to move on by one is taken as
@@ -169,6 +165,10 @@ namespace eka2l1::arm::wasmjit {
     // and moves its generation on.
     void forget_code(ARMul_State *cpu, std::uint32_t address, std::uint32_t size);
 
+    // The interpreter's data TLB changed: a page was put in, one was taken
+    // out, or all were. The recompiler keeps a table of its own of the pages
+    // the TLB was told of (runtime.cpp, "The page table"); these keep it
+    // true. Called after the TLB itself was changed.
     void page_added(ARMul_State *cpu, std::uint32_t address);
     void page_dropped(ARMul_State *cpu, std::uint32_t address);
     void pages_dropped(ARMul_State *cpu);
