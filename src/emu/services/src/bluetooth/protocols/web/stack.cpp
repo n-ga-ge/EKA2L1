@@ -572,6 +572,11 @@ namespace eka2l1::epoc::bt::web {
         send_control(id, FRAME_CLOSE, 0, 0, &why, 1);
 
         drop_peer(id);
+
+        if (peer_info *dropped = find_peer(id)) {
+            dropped->link_dropped = true;
+        }
+
         note("acl-disconnect", BTLINK_MANAGER_PROTOCOL_ID, 0, id, epoc::error_none);
 
         return epoc::error_none;
@@ -602,7 +607,7 @@ namespace eka2l1::epoc::bt::web {
         // Calls that came before this listener (handle_connect) go to it, a
         // moment from now: whoever listens holds the listener by then.
         const bool awaited = std::any_of(waiting_calls_.begin(), waiting_calls_.end(), [&](const waiting_call &call) {
-            return (call.protocol == protocol) && (call.port == port);
+            return !call.setting_up && (call.protocol == protocol) && (call.port == port);
         });
 
         if (awaited) {
@@ -675,7 +680,7 @@ namespace eka2l1::epoc::bt::web {
         channels_.push_back(chan);
 
         // Without a link the call leaves when the link is there (see the
-        // header): LINK_SETUP_US from the first call that wanted it, one
+        // header): LINK_PAGE_US from the first call that wanted it, one
         // timer for the peer. A call that has left and is not answered yet is
         // as good as a link for this, its answer being milliseconds away.
         const int id = chan->peer;
@@ -689,7 +694,7 @@ namespace eka2l1::epoc::bt::web {
             peer_info *callee = find_peer(id);
 
             if (!callee->link_timer) {
-                callee->link_timer = start_timer(LINK_SETUP_US, [this, id]() {
+                callee->link_timer = start_timer(LINK_PAGE_US, [this, id]() {
                     if (peer_info *due = find_peer(id)) {
                         due->link_timer = 0;
                     }
@@ -946,6 +951,7 @@ namespace eka2l1::epoc::bt::web {
         for (auto &peer : peers_) {
             peer.announced = false;
             peer.linked = false;
+            peer.link_dropped = false;
         }
 
         epoch_ = (epoch_ % 0x7FFFFFFE) + 1;
@@ -1099,6 +1105,7 @@ namespace eka2l1::epoc::bt::web {
         const bool started_over = peer.announced && (peer.epoch != epoch);
         if (started_over) {
             drop_peer(src);
+            peer.link_dropped = false;
         }
 
         const bool first = !peer.announced;
@@ -1222,7 +1229,7 @@ namespace eka2l1::epoc::bt::web {
         // In the order they came.
         std::vector<waiting_call> admitted;
         for (auto it = waiting_calls_.begin(); it != waiting_calls_.end();) {
-            if ((it->protocol == protocol) && (it->port == port)) {
+            if (!it->setting_up && (it->protocol == protocol) && (it->port == port)) {
                 admitted.push_back(*it);
                 it = waiting_calls_.erase(it);
             } else {
@@ -1292,6 +1299,54 @@ namespace eka2l1::epoc::bt::web {
 
         end_waiting_call(src, conn);
 
+        // Between two phones a call takes time to arrive: the radio link is
+        // made first (the other phone is paged, a second or more), then the
+        // L2CAP channel and the RFCOMM session, and only then does the other
+        // phone's program hear of it. A caller that gives up in that time was
+        // never there. Here a call arrives as fast as the page link carries
+        // it, which is fine until one of the two drops the link: then each
+        // side takes down what it has with the other, and a call made in that
+        // moment is taken down with the rest a few milliseconds after it
+        // arrived. Xanadu Next trades cards that way. The joiner knocks, hangs
+        // up, drops the link and listens; the host hears the knock, calls
+        // back, and only then drops the link itself, which ends its own call,
+        // and calls again. The joiner accepted the first call here, lost it at
+        // once, and never looked at the second. So after a dropped link a call
+        // takes the time of a new link before anything here hears of it, and
+        // the caller's CLOSE in that time ends it unseen (handle_close).
+        //
+        // Peers that never dropped a link are not held: their calls arrive as
+        // they always did. A stopped emulator does not hold either, its timers
+        // stand still.
+        const ntimer *timing = kern_ ? kern_->get_ntimer() : nullptr;
+
+        if (peer->link_dropped && !peer->linked && timing && !timing->is_paused() && (waiting_calls_.size() < MAX_WAITING_CALLS)) {
+            waiting_call call{ src, conn, protocol, port, 0, true, confirms };
+
+            call.timer = start_timer(LINK_SETUP_US, [this, src, conn, protocol, port, confirms]() {
+                const auto found = std::find_if(waiting_calls_.begin(), waiting_calls_.end(), [&](const waiting_call &waiting) {
+                    return (waiting.peer == src) && (waiting.conn == conn);
+                });
+
+                if (found != waiting_calls_.end()) {
+                    waiting_calls_.erase(found);
+                    call_arrived(src, conn, protocol, port, confirms);
+                }
+            });
+
+            if (call.timer) {
+                waiting_calls_.push_back(call);
+                note("link-setup", protocol, port, src, epoc::error_none);
+
+                return;
+            }
+        }
+
+        call_arrived(src, conn, protocol, port, confirms);
+    }
+
+    void stack::call_arrived(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
+        const bool confirms) {
         if (const std::shared_ptr<listener> lis = find_listener(protocol, port)) {
             admit_call(lis, src, conn, confirms);
             return;
@@ -1308,7 +1363,7 @@ namespace eka2l1::epoc::bt::web {
         //
         // A stopped emulator refuses at once, as it always did: its guest
         // will not listen in time, and its timers stand still.
-        waiting_call call{ src, conn, protocol, port, 0, confirms };
+        waiting_call call{ src, conn, protocol, port, 0, false, confirms };
         const ntimer *timing = kern_ ? kern_->get_ntimer() : nullptr;
 
         if (timing && !timing->is_paused() && (waiting_calls_.size() < MAX_WAITING_CALLS)) {
@@ -1576,6 +1631,10 @@ namespace eka2l1::epoc::bt::web {
 
         if (!connected) {
             set_linked(src, false);
+        }
+
+        if (peer_info *peer = find_peer(src)) {
+            peer->link_dropped = true;
         }
 
         note("acl-down", BTLINK_MANAGER_PROTOCOL_ID, 0, src, epoc::error_disconnected);

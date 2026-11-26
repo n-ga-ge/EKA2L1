@@ -117,8 +117,12 @@ namespace eka2l1::epoc::bt::web {
     /// How long a call for a port without a listener waits for one before it
     /// is refused (stack::handle_connect).
     static constexpr std::int64_t LISTEN_GRACE_US = 1500 * 1000;
-    /// How long a call takes to bring up a link that is not there: see connect().
-    static constexpr std::int64_t LINK_SETUP_US = 500 * 1000;
+    /// How long a call takes to leave when it has to bring up a link that is
+    /// not there: see connect(). The caller's part of a link's setup.
+    static constexpr std::int64_t LINK_PAGE_US = 500 * 1000;
+    /// How long a call takes to arrive when the two have to make a link again
+    /// after one of them dropped it (stack::handle_connect). The callee's part.
+    static constexpr std::int64_t LINK_SETUP_US = 300 * 1000;
     /// How long a link that the other side dropped is still there on this
     /// side: see handle_close(). Between two phones the one that drops a link
     /// sends LMP_detach and both keep the link for some poll intervals more,
@@ -208,6 +212,7 @@ namespace eka2l1::epoc::bt::web {
         int id = 0;
         bool announced = false; ///< We have its address and name.
         bool linked = false; ///< A connection was made with it, and no side dropped the link since.
+        bool link_dropped = false; ///< One of the two dropped the link at some time in this run of its guest.
         std::uint64_t link_timer = 0; ///< Runs while a call of ours is bringing the link up.
         /// The connections of a link drop by the peer whose last frame has not come: which side opened each, and its number.
         std::vector<std::pair<bool, std::uint32_t>> detaching;
@@ -332,14 +337,16 @@ namespace eka2l1::epoc::bt::web {
         std::vector<timer> timers_;
         int timer_event_ = -1;
 
-        /// A call for a port that nobody listens on yet.
+        /// A call that has not reached a listener: the link for it is still
+        /// being made (`setting_up`), or nobody listens on its port yet.
         struct waiting_call {
             int peer;
             std::uint32_t conn;
             std::uint16_t protocol;
             std::uint16_t port;
             std::uint64_t timer;
-            bool confirms; ///< The caller will confirm an ACCEPT.
+            bool setting_up = false;
+            bool confirms = false; ///< The caller will confirm an ACCEPT.
         };
 
         std::vector<waiting_call> waiting_calls_;
@@ -385,6 +392,8 @@ namespace eka2l1::epoc::bt::web {
         /// Send the CONNECT of a call of ours and start waiting for its answer.
         /// False when it could not be sent.
         bool place_call(const std::shared_ptr<channel> &chan);
+        void call_arrived(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
+            const bool confirms);
         void admit_waiting_calls(const std::uint16_t protocol, const std::uint16_t port);
         void end_waiting_calls(const int peer);
         bool end_waiting_call(const int peer, const std::uint32_t conn);
@@ -489,7 +498,7 @@ namespace eka2l1::epoc::bt::web {
         /// Call a listener of the device at `addr`. With a link to it the call
         /// leaves at once. Without one the link has to come up first, which
         /// between two phones takes a second or more (the other phone is paged)
-        /// and here LINK_SETUP_US: the call leaves after that, and calls made
+        /// and here LINK_PAGE_US: the call leaves after that, and calls made
         /// meanwhile leave with it, or sooner when the link comes up by a call
         /// of the other side. Programs count on that time: ONE's host
         /// calls a challenger back and asks for the link to be dropped in the
