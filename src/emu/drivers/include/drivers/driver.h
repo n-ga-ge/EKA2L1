@@ -78,11 +78,7 @@ namespace eka2l1::drivers {
             if (!base_) {
                 renew();
             } else if (size_ >= max_cap_) {
-                command *grown = new command[max_cap_ * 2];
-                std::copy(base_, base_ + size_, grown);
-                delete[] base_;
-                base_ = grown;
-                max_cap_ *= 2;
+                reserve(max_cap_ * 2);
             }
 
             command *res = base_ + size_;
@@ -91,6 +87,24 @@ namespace eka2l1::drivers {
             size_++;
 
             return res;
+        }
+
+        /// Room for at least `count` commands, keeping the ones there.
+        void reserve(const std::size_t count) {
+            if (!base_ || (count <= max_cap_)) {
+                return;
+            }
+
+            std::size_t room = max_cap_;
+            while (room < count) {
+                room *= 2;
+            }
+
+            command *grown = new command[room];
+            std::copy(base_, base_ + size_, grown);
+            delete[] base_;
+            base_ = grown;
+            max_cap_ = room;
         }
 
         void renew() {
