@@ -79,6 +79,16 @@ namespace eka2l1::web {
                     tune.link = body["link"].number() != 0;
                 }
                 take("registers", tune.registers, 0, 2);
+                if (body["selfLoops"].is_boolean()) {
+                    tune.self_loops = body["selfLoops"].boolean();
+                } else if (body["selfLoops"].is_number()) {
+                    tune.self_loops = body["selfLoops"].number() != 0;
+                }
+                if (body["directState"].is_boolean()) {
+                    tune.direct_state = body["directState"].boolean();
+                } else if (body["directState"].is_number()) {
+                    tune.direct_state = body["directState"].number() != 0;
+                }
                 if (body["pageTable"].is_boolean()) {
                     tune.page_table = body["pageTable"].boolean();
                 } else if (body["pageTable"].is_number()) {

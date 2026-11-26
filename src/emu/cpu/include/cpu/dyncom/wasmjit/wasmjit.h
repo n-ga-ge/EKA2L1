@@ -97,7 +97,13 @@ namespace eka2l1::arm::wasmjit {
         //   2  in the state: a block loads a register the first time it
         //      reads it and writes every new value through, and nothing is
         //      carried in locals from one block to the next
-        std::uint32_t registers = 1;
+        std::uint32_t registers = 2;
+        // The processor state is addressed by a constant, not through a
+        // local that holds its address.
+        bool direct_state = true;
+        // A block that branches to its own start is a loop of its own in
+        // the function, and that branch does not go round the dispatcher.
+        bool self_loops = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
