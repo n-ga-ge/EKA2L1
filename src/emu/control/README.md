@@ -136,6 +136,23 @@ out. 1 is off, which is how it starts, and nothing in the page sets it. Both
 answer `{ "factor", "threads": { "emulation" | "graphics" | "audio": { "on",
 "workUs", "waitUs", "waits" } } }`.
 
+`GET /v1/web/input` and `PATCH /v1/web/input` exist on the web frontend only
+(`src/emu/web/src/input.cpp`, `web/input.h`). There a key or a touch, from
+the page's exports and from `POST /v1/input/key` and `/v1/input/touch` alike,
+is copied into a queue, and a thread of its own hands the queue to the window
+server: the page's thread must not wait for the emulator's lock. So a key
+request is answered once its events are queued, not once the guest has them.
+`GET` answers `{ "direct", "thread", "attached", "queued", "posted",
+"delivered", "dropped": { "full", "detached", "stale" }, "held", "delay": {
+"count", "meanUs", "maxUs", "classes", "recentUs" } }`: `held` lists the
+scancodes the guest was last given as down, and `delay` is the time from the
+call that handed an event in to the event being in the guest's queue. `PATCH`
+is for tests: `{ "reset": true }` starts the counters over, and `{ "direct":
+true }` makes the calling thread deliver the events itself, as the build did
+before it had the queue (in Firefox that froze the page when a key met a
+pixel read). A frontend opts in with `native_frontend::input`; without it the
+control API hands its events to the window server directly, as before.
+
 `GET /v1/net` exists on the web frontend only and reports the Bluetooth link
 between players (`src/emu/web/src/net.cpp`, `services/bluetooth/protocols/web`).
 The page owns the transport and hands the emulator whole frames; this endpoint

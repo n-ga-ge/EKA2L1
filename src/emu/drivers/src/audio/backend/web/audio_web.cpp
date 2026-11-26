@@ -79,8 +79,10 @@ namespace eka2l1::drivers {
 
     void web_audio_driver::set_output_sample_rate(const std::uint32_t rate) {
         if (rate) {
-            std::lock_guard<std::recursive_mutex> guard(streams_lock_);
-            ring_.sample_rate = rate;
+            // No lock: this is called on the page's thread, which must never
+            // wait for the emulator, and the stream lock is held for as long
+            // as a mix takes. The mixer reads the rate once per block.
+            __atomic_store_n(&ring_.sample_rate, rate, __ATOMIC_RELAXED);
         }
     }
 
