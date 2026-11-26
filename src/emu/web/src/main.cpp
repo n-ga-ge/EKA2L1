@@ -422,7 +422,7 @@ int main(int argc, char **argv) {
 
     setup_control();
     state.input.start();
-    web::net_setup();
+    web::net_setup(notify_page);
     web::diag_setup(state);
     web::exits_setup(notify_page);
 
