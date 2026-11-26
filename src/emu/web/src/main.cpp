@@ -12,11 +12,14 @@
 //   page <-  Module.eka2l1OnResponse(id, status, contentType, bodyBytes)
 //
 // Input has its own direct entry points so key presses are not queued behind a
-// long-running request. Multiplayer has its own too (net.cpp): frames between
-// players must not wait behind one either.
+// long-running request; they queue the event for a thread of its own
+// (web/input.h), because the page's thread must not wait for the emulator.
+// Multiplayer has its own too (net.cpp): frames between players must not wait
+// behind a request either.
 
 #include <web/diag.h>
 #include <web/diag_exits.h>
+#include <web/input.h>
 #include <web/net.h>
 #include <web/persist.h>
 #include <web/recompiler.h>
@@ -246,11 +249,29 @@ namespace {
             }
         };
         frontend.changed = [](control::native_change) { notify_page("changed"); };
+        // The control API's keys and touches join the page's in one queue.
+        frontend.input = [](const drivers::input_event &event) { state.input.post(event); };
 
         state.control_backend = std::make_shared<control::native_backend>(std::move(frontend));
         state.control_service = std::make_unique<control::service>([](control::request req, control::completion done) {
             std::lock_guard<std::recursive_mutex> guard(state.control_mutex);
-            done(state.control_backend->handle(req));
+
+            // A rescan of the devices restarts the guest without asking the
+            // frontend, so the window server is taken from the input queue
+            // here, as close_session() and boot_device() do, and looked up
+            // again afterwards: a rescan that found nothing restarted nothing.
+            const bool rescan = (req.method == "POST") && (req.path == std::vector<std::string>{ "v1", "devices", "rescan" });
+            if (rescan) {
+                state.input.detach();
+            }
+
+            control::response res = state.control_backend->handle(req);
+
+            if (rescan) {
+                state.find_window_server();
+            }
+
+            done(std::move(res));
         });
     }
 }
@@ -274,12 +295,15 @@ EMSCRIPTEN_KEEPALIVE void eka2l1_web_request(int id, const char *method, const c
     queue_signal.notify_one();
 }
 
+// A key or a touch from the page. Called on the page's main thread, which
+// must never wait for the emulator: they copy the event into the input queue
+// and return; its thread hands it to the guest (web/input.h).
 EMSCRIPTEN_KEEPALIVE void eka2l1_web_key(int scancode, int down) {
-    state.press_key(scancode, down != 0);
+    state.input.post_key(scancode, down != 0);
 }
 
 EMSCRIPTEN_KEEPALIVE void eka2l1_web_touch(int x, int y, int action, int pointer_id) {
-    state.touch(x, y, action, pointer_id);
+    state.input.post_touch(x, y, action, pointer_id);
 }
 
 // Mirror the kept part of the data tree (see persist.h) to persistent storage
@@ -396,6 +420,7 @@ int main(int argc, char **argv) {
     notify_page("boot:graphics");
 
     setup_control();
+    state.input.start();
     web::net_setup();
     web::diag_setup(state);
     web::exits_setup(notify_page);
@@ -430,7 +455,8 @@ int main(int argc, char **argv) {
         control::response written;
         if (write_piece(pending.request, written) || web::net_route(pending.request, written)
             || web::diag_route(pending.request, written) || web::exits_route(pending.request, written)
-            || web::recompiler_route(pending.request, written) || web::slow_route(pending.request, written)) {
+            || web::recompiler_route(pending.request, written) || web::slow_route(pending.request, written)
+            || web::input_route(state.input, pending.request, written)) {
             deliver(id, written);
             continue;
         }

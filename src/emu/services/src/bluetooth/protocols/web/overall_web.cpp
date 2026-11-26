@@ -4,6 +4,7 @@
 #include <services/bluetooth/protocols/web/midman_web.h>
 #include <services/bluetooth/protocols/web/overall_web.h>
 #include <services/bluetooth/protocols/web/socket_web.h>
+#include <services/centralrepo/repo.h>
 #include <services/socket/server.h>
 
 #include <common/log.h>
@@ -81,6 +82,25 @@ namespace eka2l1::epoc::bt::web {
 
         settings->write_file(text.data(), 2, static_cast<std::uint32_t>(text.size()));
         settings->close();
+    }
+
+    void switch_bluetooth_on(central_repo &repo) {
+        // KCRUidBluetoothPowerState, KBtPowerState; EBTPowerOn.
+        static constexpr std::uint32_t POWER_STATE_REPO = 0x10204DA9;
+        static constexpr std::uint32_t POWER_STATE_KEY = 1;
+        static constexpr std::uint64_t POWER_ON = 1;
+
+        if (repo.uid != POWER_STATE_REPO) {
+            return;
+        }
+
+        central_repo_entry *power = repo.find_entry(POWER_STATE_KEY);
+        if (!power || (power->data.etype != central_repo_entry_type::integer)) {
+            LOG_WARN(SERVICE_BLUETOOTH, "The phone has no Bluetooth power setting; games may find Bluetooth switched off");
+            return;
+        }
+
+        power->data.intd = POWER_ON;
     }
 
     std::unique_ptr<midman> make_midman() {

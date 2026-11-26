@@ -136,6 +136,23 @@ out. 1 is off, which is how it starts, and nothing in the page sets it. Both
 answer `{ "factor", "threads": { "emulation" | "graphics" | "audio": { "on",
 "workUs", "waitUs", "waits" } } }`.
 
+`GET /v1/web/input` and `PATCH /v1/web/input` exist on the web frontend only
+(`src/emu/web/src/input.cpp`, `web/input.h`). There a key or a touch, from
+the page's exports and from `POST /v1/input/key` and `/v1/input/touch` alike,
+is copied into a queue, and a thread of its own hands the queue to the window
+server: the page's thread must not wait for the emulator's lock. So a key
+request is answered once its events are queued, not once the guest has them.
+`GET` answers `{ "direct", "thread", "attached", "queued", "posted",
+"delivered", "dropped": { "full", "detached", "stale" }, "held", "delay": {
+"count", "meanUs", "maxUs", "classes", "recentUs" } }`: `held` lists the
+scancodes the guest was last given as down, and `delay` is the time from the
+call that handed an event in to the event being in the guest's queue. `PATCH`
+is for tests: `{ "reset": true }` starts the counters over, and `{ "direct":
+true }` makes the calling thread deliver the events itself, as the build did
+before it had the queue (in Firefox that froze the page when a key met a
+pixel read). A frontend opts in with `native_frontend::input`; without it the
+control API hands its events to the window server directly, as before.
+
 `GET /v1/net` exists on the web frontend only and reports the Bluetooth link
 between players (`src/emu/web/src/net.cpp`, `services/bluetooth/protocols/web`).
 The page owns the transport and hands the emulator whole frames; this endpoint
@@ -146,11 +163,11 @@ shows what the emulator makes of them:
 | `link` | `up`, `self` (our id in the room, 0 while down), `name` (the device name the page gave), `thread` (whether the link's thread was started: it is not until the link first comes up), `dropped` (frames thrown away because the emulator fell more than 8 MB behind; every connection is reset when that happens). |
 | `attached` | Whether a guest is running and has a Bluetooth stack. Without one the lists below are empty and `address` is null. |
 | `address` | The device's Bluetooth address, `aa:bb:cc:dd:ee:ff`. A new one for every start of the emulator. |
-| `peers[]` | `id`, and `address` and `name` once that member's emulator has announced itself (null before). |
+| `peers[]` | `id`, and `address` and `name` once that member's emulator has announced itself (null before); `linked`: a connection was made with it and neither guest has dropped the link since (`KLMDisconnectACL`). |
 | `listeners[]` | `protocol` (`l2cap` or `rfcomm`), `port`, `queued` (connections not yet accepted by the guest), `accepting` (the guest has an accept pending). L2CAP port 1 is the guest's own service discovery server. |
 | `connections[]` | `peer`, `id` and `initiator` (which together name a connection), `protocol`, `port`, `state` (`connecting`, `queued`, `open`, `closed`), `txBytes`, `rxBytes`, `rxQueued` (received and not yet read by the guest). |
 | `totals` | `framesIn`, `framesOut` (since the page loaded), and for the running guest `badFrames`, `seqErrors`, `connectsIn`, `connectsOut`, `refused`, `inquiries`, `selections`, `sdpQueries`. |
-| `events[]` | The last 32 operations: `ms` (since the guest started), `op` (`bind`, `listen`, `unlisten`, `accept`, `incoming`, `connect`, `send`, `shutdown`, `close`, `inquiry`, `select`, `sdp-connect`, `sdp-query`, `link-up`, `link-down`, `peer-join`, `peer-announce`, `peer-leave`, `overflow`), `protocol`, `port`, `peer` and `result`, a Symbian error code (0 is success, -36 a lost connection, -34 nobody to connect to, -25 the other side closed). |
+| `events[]` | The last 32 operations: `ms` (since the guest started), `op` (`bind`, `listen`, `unlisten`, `accept`, `incoming`, `connect`, `send`, `shutdown`, `close`, `inquiry`, `select`, `sdp-connect`, `sdp-query`, `set-name`, `acl-disconnect` (the guest dropped the link to a device; `peer` 0 for an address nobody has), `acl-down` (the other guest dropped it), `link-up`, `link-down`, `peer-join`, `peer-announce`, `peer-leave`, `overflow`), `protocol`, `port`, `peer` and `result`, a Symbian error code (0 is success, -36 a lost connection or a dropped link, -34 nobody to connect to, -25 the other side closed, -1 no link to drop). |
 
 ## Looking into the guest, and enhancement profiles
 

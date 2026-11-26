@@ -3,6 +3,7 @@
 # the page through the control API instead of JNI.
 add_executable(eka2l1_web
         include/web/diag.h
+        include/web/input.h
         include/web/net.h
         include/web/persist.h
         include/web/recompiler.h
@@ -13,6 +14,7 @@ add_executable(eka2l1_web
         src/diag_exits.cpp
         src/diag_graphics.cpp
         src/diag_speed.cpp
+        src/input.cpp
         src/main.cpp
         src/net.cpp
         src/persist.cpp

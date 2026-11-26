@@ -5,6 +5,7 @@
 
 #include <common/bytes.h>
 #include <common/log.h>
+#include <kernel/kernel.h>
 #include <kernel/thread.h>
 #include <utils/err.h>
 
@@ -82,7 +83,68 @@ namespace eka2l1::epoc::bt::web {
         const std::lock_guard<std::mutex> guard(stack_->lock());
 
         stack_->totals().sdp_queries++;
+
+        // An N-Gage asks another N-Gage, which has a record of its own that
+        // the other emulator's SDP server does not hold (sdp_system.h). This
+        // firmware's agent sends every request as an encoded query.
+        // A query that comes while another is on its way is refused as busy
+        // by the base, and must leave what is known of that one alone.
+        if (!current_query_notify_.empty()) {
+            sdp_inet_net_database::query(query_data, query_size, result_buffer, complete_info);
+            return;
+        }
+
+        if ((type == SDP_QUERY_ENCODED) && complete_info.requester
+            && complete_info.requester->get_kernel_object_owner()->is_eka1()) {
+            const sdp_encoded_query *encoded = reinterpret_cast<const sdp_encoded_query *>(query_data);
+            const std::uint8_t *params = reinterpret_cast<const std::uint8_t *>(query_data) + sizeof(sdp_encoded_query);
+            const std::size_t params_size = query_size - sizeof(sdp_encoded_query);
+
+            if ((encoded->pdu_id_ == SDP_PDU_SERVICE_ATTRIBUTE_REQUEST) && sdp_system::asks_record(params, params_size)) {
+                answer_from_system_record(encoded->query_type_, params, params_size, result_buffer, complete_info);
+                return;
+            }
+
+            asked_ = (encoded->pdu_id_ == SDP_PDU_SERVICE_SEARCH_REQUEST) ? sdp_system::read_search(params, params_size)
+                                                                          : sdp_system::search();
+        } else if (type != SDP_QUERY_RETRIEVE_RESULT_BUFFER) {
+            asked_ = sdp_system::search();
+        }
+
         sdp_inet_net_database::query(query_data, query_size, result_buffer, complete_info);
+    }
+
+    // A request for the attributes of the phone's own record does not cross:
+    // the answer is made here, and reaches the guest the way one from the
+    // other phone does.
+    void sdp_web_net_database::answer_from_system_record(const std::uint32_t type, const std::uint8_t *params,
+        const std::size_t size, epoc::des8 *result_buffer, epoc::notify_info &complete_info) {
+        const int peer = channel_ ? channel_->peer : 0;
+
+        // The record is the other phone's: without a connection to its
+        // service discovery there is nobody to have it.
+        if (!channel_ || (channel_->state != channel::STATE_OPEN)) {
+            stack_->note("sdp-query", SDP_PROTOCOL_ID, SDP_PORT, peer, epoc::error_not_ready);
+            complete_info.complete(epoc::error_not_ready);
+            return;
+        }
+
+        current_query_notify_ = complete_info;
+        provided_result_ = result_buffer;
+        store_to_temp_buffer_ = (type & SDP_QUERY_STORE_TO_NETDB_BUFFER_FIRST_FLAG);
+        asked_ = sdp_system::search();
+
+        std::vector<std::uint8_t> answer;
+        const std::uint16_t error = sdp_system::answer_attributes(params, size, answer);
+
+        if (error != sdp_system::ERROR_NONE) {
+            // As an ErrorResponse from the other phone ends the query.
+            stack_->note("sdp-query", SDP_PROTOCOL_ID, SDP_PORT, peer, error);
+            current_query_notify_.complete(error);
+            return;
+        }
+
+        finish_query(answer.data(), static_cast<std::uint32_t>(answer.size()));
     }
 
     void sdp_web_net_database::cancel() {
@@ -208,8 +270,20 @@ namespace eka2l1::epoc::bt::web {
             return;
         }
 
+        case SDP_PDU_SERVICE_SEARCH_RESPONSE: {
+            // The other phone's own record belongs in this list too.
+            std::vector<std::uint8_t> amended(param, param + param_len);
+
+            if (sdp_system::add_to_search_answer(asked_, amended)) {
+                finish_query(amended.data(), static_cast<std::uint32_t>(amended.size()));
+            } else {
+                finish_query(param, param_len);
+            }
+
+            return;
+        }
+
         case SDP_PDU_SERVICE_ATTRIBUTE_RESPONSE:
-        case SDP_PDU_SERVICE_SEARCH_RESPONSE:
             finish_query(param, param_len);
             return;
 
