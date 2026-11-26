@@ -180,12 +180,31 @@ namespace eka2l1::arm::wasmjit {
         // three tags, is used; otherwise the memory system is asked, as the
         // interpreter's slow path asks it up to the point where that would
         // raise a fault, and puts the page in the TLB.
+        // The state's address, with the access's size in its low two bits
+        // (1, 2, 4 or 8 bytes): compiler.cpp, push_host_ptr.
+        ARMul_State *state_of(const std::uint32_t tagged) {
+            return reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(tagged & ~3U));
+        }
+
+        // Whether an access that the TLB does not serve runs into the next
+        // page: the interpreter's slow path then asks the memory system for
+        // the whole access, which may refuse it for the second page; that
+        // is left to the interpreter, which repeats the instruction.
+        bool runs_over(const ARMul_State *cpu, const std::uint32_t tagged, const std::uint32_t address) {
+            const std::uint32_t size = 1U << (tagged & 3);
+            const std::uint32_t mask = static_cast<std::uint32_t>(cpu->mem_cache_->page_mask);
+            return (address & mask) + size > mask + 1;
+        }
+
         std::uint32_t host_pointer(const std::uint32_t cpu_address, const std::uint32_t address) {
-            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            ARMul_State *cpu = state_of(cpu_address);
             r12l1::tlb *tlb = cpu->mem_cache_;
 
             std::uint8_t *host = tlb->lookup(address);
             if (!host) {
+                if (runs_over(cpu, cpu_address, address)) {
+                    return 0;
+                }
                 core *parent = cpu->parent();
                 std::uint8_t unused = 0;
                 if (!parent || !parent->read_8bit || !parent->read_8bit(address, &unused)) {
@@ -210,18 +229,25 @@ namespace eka2l1::arm::wasmjit {
         // guest's thread writes guest memory while it runs, the kernel's
         // calls included, so nothing can come in between.)
         std::uint32_t host_pointer_write(const std::uint32_t cpu_address, const std::uint32_t address) {
-            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            ARMul_State *cpu = state_of(cpu_address);
             r12l1::tlb *tlb = cpu->mem_cache_;
 
             std::uint8_t *host = tlb->lookup(address);
             if (!host) {
+                if (runs_over(cpu, cpu_address, address)) {
+                    return 0;
+                }
                 core *parent = cpu->parent();
                 std::uint8_t byte = 0;
+                // What the interpreter's refused write leaves: the TLB as it
+                // was, the entry the read below may push out included.
+                r12l1::tlb_entry &slot = tlb->entries[(address >> tlb->page_bits) & (r12l1::TLB_ENTRY_COUNT - 1)];
+                const r12l1::tlb_entry before = slot;
                 if (!parent || !parent->read_8bit || !parent->write_8bit || !parent->read_8bit(address, &byte)) {
                     return 0;
                 }
                 if (!parent->write_8bit(address, &byte)) {
-                    tlb->make_dirty(address);
+                    slot = before;
                     page_dropped(cpu, address);
                     return 0;
                 }
@@ -523,6 +549,13 @@ namespace eka2l1::arm::wasmjit {
             }
         }
 
+        // The helpers find the access's size in the state address's low bits.
+        if (j->where.cpu & 3) {
+            delete j;
+            g_available.store(0, std::memory_order_relaxed);
+            return nullptr;
+        }
+
         // Generated code reaches the state's fields as offsets from Reg[0].
         for (const std::uint32_t field : { j->where.nflag, j->where.zflag, j->where.cflag, j->where.vflag, j->where.tflag,
                  j->where.cpsr, j->where.num_to_execute }) {
@@ -720,7 +753,7 @@ namespace eka2l1::arm::wasmjit {
         // here: the translations changed under it (the call was an IMB_Range,
         // say), or the processor is no longer where compiled code may run.
         std::uint32_t system_call(const std::uint32_t cpu_address, const std::uint32_t number, const std::uint32_t executed) {
-            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            ARMul_State *cpu = state_of(cpu_address);
             const std::uint32_t gen = cpu->trans_gen;
 
             cpu->NumInstrsToExecute = executed >= cpu->NumInstrsToExecute ? 0 : cpu->NumInstrsToExecute - executed;

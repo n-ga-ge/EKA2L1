@@ -537,7 +537,7 @@ namespace eka2l1::arm::wasmjit {
             bool sets_flags(const dinst &d) const;
             bool carry_into_capture(const dinst &d) const;
             bool push_shifter(const dinst &d, bool want_carry, shifter_carry &sc);
-            void push_host_ptr(bool write, int k, const dinst &d);
+            void push_host_ptr(bool write, int k, const dinst &d, u32 size = 4);
             result gen_inst(const dinst &d, int k, const dinst *prev);
             result gen_body(const dinst &d, int k);
             result gen_dp(const dinst &d, int k);
@@ -1656,12 +1656,15 @@ namespace eka2l1::arm::wasmjit {
         // (Remembering the last pages in locals, in front of the TLB, was
         // tried: no faster where it hit, and slower where two pointers took
         // turns at one slot.)
-        void compiler::push_host_ptr(const bool write, const int k, const dinst &d) {
+        void compiler::push_host_ptr(const bool write, const int k, const dinst &d, const u32 size) {
             const u32 bits = at_.page_bits;
             const u32 mask = (1U << bits) - 1;
+            // The helpers learn the access's size from the low bits of the
+            // state's address, which is a multiple of four (runtime.cpp).
+            const u32 size_code = size >= 8 ? 3 : size >= 4 ? 2 : size >= 2 ? 1 : 0;
 
             const auto ask = [&]() {
-                c.i32c(at_.cpu);
+                c.i32c(at_.cpu | size_code);
                 c.get(L_A);
                 c.call(write ? FUNC_HELPER_WRITE : FUNC_HELPER);
                 c.tee(L_P);
@@ -1683,6 +1686,19 @@ namespace eka2l1::arm::wasmjit {
                 c.tee(L_P);
                 c.i32c(1);
                 c.o(op::I32_AND);
+                if (size > 1) {
+                    // An access that runs into the next page is the TLB's
+                    // and the memory system's to decide, as for the
+                    // interpreter: the page table knows pages the TLB may
+                    // have let go of, and the next page may be one the
+                    // memory system refuses.
+                    c.get(L_A);
+                    c.i32c(mask);
+                    c.o(op::I32_AND);
+                    c.i32c((1U << bits) - size);
+                    c.o(op::I32_GT_U);
+                    c.o(op::I32_OR);
+                }
                 c.if_(T_I32);
                 ask();
                 c.else_();
@@ -2152,8 +2168,10 @@ namespace eka2l1::arm::wasmjit {
                 }
             };
 
+            const u32 access_size = (idx == IDX_LDRB || idx == IDX_STRB || idx == IDX_LDRSB) ? 1
+                : (idx == IDX_LDRH || idx == IDX_STRH || idx == IDX_LDRSH) ? 2 : 4;
             if (load) {
-                push_host_ptr(false, k, d);
+                push_host_ptr(false, k, d, access_size);
                 switch (idx) {
                 case IDX_LDRB:
                     c.i32_load8_u(0);
@@ -2190,7 +2208,7 @@ namespace eka2l1::arm::wasmjit {
                 return R_OK;
             }
 
-            push_host_ptr(true, k, d);
+            push_host_ptr(true, k, d, access_size);
             c.set(L_P);
             write_base();
             c.get(L_P);
