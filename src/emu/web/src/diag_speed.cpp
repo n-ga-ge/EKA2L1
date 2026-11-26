@@ -46,6 +46,11 @@
 //                 (counted in, a game on an idle machine had 3.6% of its
 //                 timers more than 20 ms late). An event that was asked for
 //                 with a time already past counts as late by that much.
+//   recompiler    the ARM to WebAssembly recompiler: whether it is `on` and
+//                 `available` in this browser, and its counters (web/recompiler.h).
+//                 `instructions` of it are the guest instructions that ran as
+//                 compiled code; the rest of `instructions` above was
+//                 interpreted.
 //   cache         the interpreter's translation cache: `bytes` in use of
 //                 `sizeBytes`, `blocks` of guest code translated, `flushes`
 //                 (emptied because it was full) and `clears` (emptied on
@@ -72,6 +77,7 @@
 //                 that draws faster is put to sleep, which shows as idle time.
 
 #include <web/diag.h>
+#include <web/recompiler.h>
 #include <web/state.h>
 
 #include <common/webdiag/slow.h>
@@ -121,6 +127,7 @@ namespace eka2l1::web {
                             { "lateUs", number(counters.timers_late_us) },
                             { "maxLateUs", number(counters.timers_max_late_us) },
                             { "lateOver", late_over } }) },
+            { "recompiler", recompiler_state() },
             { "cache", control::json({ { "bytes", number(counters.cache_bytes) },
                            { "sizeBytes", static_cast<double>(TRANS_CACHE_SIZE) },
                            { "blocks", number(counters.cache_blocks) },

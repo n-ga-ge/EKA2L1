@@ -11,6 +11,7 @@
 #endif
 #include <cpu/arm_interface.h>
 #include <cpu/dyncom/standin.h>
+#include <cpu/dyncom/wasmjit/wasmjit.h>
 #include <kernel/codeseg.h>
 #include <kernel/kernel.h>
 #include <kernel/process.h>
@@ -177,6 +178,25 @@ namespace eka2l1::enhance {
         if (!cpu) {
             throw api_error(409, "no_device", "no device is booted");
         }
+
+#if EKA2L1_DYNCOM_WASMJIT
+        // Compiled code stores the program counter only where it leaves a
+        // compiled function, so samples of it would all land on a few
+        // addresses. The guest is interpreted while it is sampled: the
+        // histogram then says where the guest's instructions are, which is
+        // what it is asked for. The switch takes effect with the guest's
+        // next time slice, hence the short wait.
+        struct interpreted {
+            bool was = arm::wasmjit::wanted();
+            interpreted() {
+                arm::wasmjit::set_enabled(false);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+            ~interpreted() {
+                arm::wasmjit::set_enabled(was);
+            }
+        } while_sampling;
+#endif
 
         // Read the program counter and the link register as fast as this
         // thread can, while the guest runs on its own. The reads race with the
