@@ -13,6 +13,7 @@
 namespace eka2l1 {
     class io_system;
     class socket_server;
+    struct central_repo;
 }
 
 namespace eka2l1::epoc::bt::web {
@@ -42,6 +43,21 @@ namespace eka2l1::epoc::bt::web {
      * with it on. Call once the device's drives are mounted, before the guest runs.
      */
     void switch_bluetooth_on(io_system *io);
+
+    /**
+     * @brief The same for a phone with the Bluetooth engine of S60 3rd Edition and later.
+     *
+     * There the switch is a central repository setting (0x10204DA9, key 1) that
+     * the engine's settings library (btengsettings.dll) reads for a game. A
+     * game's runtime that finds it off asks the engine's server to switch the
+     * radio on, and to switch it off again when the game ends: that server is
+     * the phone's own program and has no radio here. With the setting on,
+     * neither request is made. Call for every repository the central
+     * repository server loads (its initializer): the value is set in the
+     * loaded copy, whatever the phone's drive holds, and other repositories
+     * are left alone.
+     */
+    void switch_bluetooth_on(central_repo &repo);
 
     /// The state of the link and of the running guest's stack, for GET /v1/net.
     void diagnose(diagnostics &out);

@@ -36,6 +36,7 @@ add_library(epocservs
         include/services/bluetooth/bt.h
         include/services/bluetooth/btman.h
         include/services/bluetooth/btmidman.h
+        include/services/bluetooth/btprops.h
         include/services/centralrepo/centralrepo.h
         include/services/centralrepo/common.h
         include/services/centralrepo/repo.h
@@ -201,6 +202,7 @@ add_library(epocservs
         src/bluetooth/bt.cpp
         src/bluetooth/btman.cpp
         src/bluetooth/btmidman.cpp
+        src/bluetooth/btprops.cpp
         src/centralrepo/centralrepo.cpp
         src/centralrepo/cre.cpp
         src/centralrepo/repo.cpp

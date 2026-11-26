@@ -18,9 +18,11 @@
  */
 
 #include <services/bluetooth/btman.h>
+#include <services/bluetooth/btprops.h>
 #include <services/bluetooth/protocols/overall.h>
 #include <services/socket/server.h>
 
+#include <common/platform.h>
 #include <config/config.h>
 #include <system/epoc.h>
 #include <utils/err.h>
@@ -49,6 +51,13 @@ namespace eka2l1 {
         if (ssock) {
             epoc::bt::add_bluetooth_stack_protocols(ssock, mid_.get(), is_oldarch());
         }
+
+#if EKA2L1_PLATFORM(WEB)
+        // Only the web build was tried with a game that uses them.
+        if (!is_oldarch()) {
+            epoc::bt::define_stack_properties(kern);
+        }
+#endif
     }
 
     void btman_server::connect(service::ipc_context &context) {
