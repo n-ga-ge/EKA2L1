@@ -27,6 +27,7 @@
 
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/speed.h>
+#include <common/webdiag/waits.h>
 #endif
 
 #include <functional>
@@ -137,6 +138,14 @@ namespace eka2l1::kernel {
             if (kern->should_core_idle_when_inactive()) {
                 kern->unlock();
 #if EKA2L1_PLATFORM(WEB)
+                // A timer event that is due already (a wait of zero) is run
+                // here, with the kernel free as the timer thread has it,
+                // instead of waiting for that thread to wake up and wake
+                // this one (common/webdiag/waits.h, `due`).
+                if (webdiag::waits.due.load(std::memory_order_relaxed)) {
+                    webdiag::waits.due_runs.fetch_add(1, std::memory_order_relaxed);
+                    timing->advance();
+                }
                 webdiag::speed.idle.begin();
 #endif
                 idle_event.wait();
