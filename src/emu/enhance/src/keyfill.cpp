@@ -83,10 +83,18 @@ namespace eka2l1::enhance {
             return 0;
         }
 
-        // One row of key pixels, written from as far as a span needs.
-        std::vector<std::uint8_t> row(std::size_t(target.width) * size);
-        for (std::uint32_t x = 0; x < target.width; x++) {
-            std::memcpy(row.data() + std::size_t(x) * size, &raw, size);
+        // One row of key pixels, written from as far as a span needs. It is
+        // kept between calls: a profile without an end hook fills after every
+        // triangle. Only the thread that runs the guest comes here.
+        static std::vector<std::uint8_t> row;
+        static std::uint32_t row_raw = 0, row_size = 0;
+        if (row.size() != std::size_t(target.width) * size || row_raw != raw || row_size != size) {
+            row.resize(std::size_t(target.width) * size);
+            for (std::uint32_t x = 0; x < target.width; x++) {
+                std::memcpy(row.data() + std::size_t(x) * size, &raw, size);
+            }
+            row_raw = raw;
+            row_size = size;
         }
 
         const float width = static_cast<float>(target.width);

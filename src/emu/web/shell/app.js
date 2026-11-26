@@ -41,7 +41,7 @@
 // origin. loader.js fetches and keeps them; this file installs them.
 
 import { Backdrop } from './backdrop.js';
-import { Diagnostics } from './diag/core.js';
+import { Diagnostics, checkedFindings } from './diag/core.js';
 import { endedStatus } from './diag/errors.js';
 import { helpLink } from './diag/help.js';
 import { setupHud } from './diag/hud.js';
@@ -54,6 +54,7 @@ import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from '.
 import { PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile } from './ngage2.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
+import { SPEED_MODE, enhanceScale, enhanceScales, speedModeFacts, speedModeStart, speedModeStep } from './speedmode.js';
 import { downloadBlob, exportFileName, exportSaves, importSaves, listSaves } from './saves.js';
 import { saveSettings, settings } from './settings.js';
 import { detectSupport } from './support.js';
@@ -878,11 +879,10 @@ function applyDisplay() {
 // number is that many times the game's own resolution, 'auto' follows the
 // canvas. Everything else the game shows is drawn at that size too: `flat`
 // says how its menus, text, logos and the 2D over its 3D are enlarged.
-const ENHANCE_SCALES = [
-  { id: 'off', scale: 0, label: 'Off' },
-  ...[2, 3, 4].map((n) => ({ id: String(n), scale: n, label: `${n}×` })),
-  { id: 'auto', scale: 'auto', label: 'Match the display' },
-];
+// At 1 the picture stays the game's own and only the work moves to the
+// graphics card: the speed mode, which the page may switch on by itself for
+// a game the catalogue allows it for (speedmode.js has the choices and the
+// decision).
 
 const ENHANCE_FILTERS = [
   { id: 'nearest', label: 'Sharp', hint: 'Textures keep their own pixels, as the game shows them.' },
@@ -905,6 +905,8 @@ const ENHANCE_FLATS = [
 //   loaded   whether it took it
 //   sent     the { scale, filter } it was last told
 //   answer   its last answer (as GET /v1/enhance gives it), or null
+//   auto     whether the page switched the speed mode on by itself, and why
+//            (a speedModeStep state)
 page.enhance = null;
 let enhanceHeld = false; // the emulator holds a profile this page gave it
 let enhanceWork = Promise.resolve();
@@ -921,8 +923,10 @@ function enhanceChanged() {
 }
 
 function enhanceChoice() {
+  const scales = enhanceScales(Boolean(page.enhance && page.enhance.speed));
   return {
-    scale: ENHANCE_SCALES.find((item) => item.id === settings.display.enhance) || ENHANCE_SCALES[0],
+    scales,
+    scale: scales.find((item) => item.id === settings.display.enhance) || scales[0],
     filter: ENHANCE_FILTERS.find((item) => item.id === settings.display.enhanceFilter) || ENHANCE_FILTERS[0],
     flat: ENHANCE_FLATS.find((item) => item.id === settings.display.enhanceFlat) || ENHANCE_FLATS[0],
   };
@@ -948,8 +952,9 @@ function followEnhancement() {
   }
   if (!wanted) return;
 
-  const enhance = { ...wanted, state: 'loading', profile: null, launch: 0, loaded: false, sent: null, answer: null };
+  const enhance = { ...wanted, state: 'loading', profile: null, launch: 0, loaded: false, sent: null, answer: null, auto: speedModeStart() };
   page.enhance = enhance;
+  watchSpeed();
   lookUpEnhancement(wanted.engine).then((profile) => {
     if (page.enhance !== enhance) return;
     if (profile) enhance.profile = profile;
@@ -959,13 +964,60 @@ function followEnhancement() {
   });
 }
 
+// The speed mode by itself: every few seconds, while the visitor's choice is
+// the default and the game is one the catalogue allows it for, the
+// diagnostics are asked whether the device sets the game's pace, and when it
+// does the 3D is handed to the graphics card (speedmode.js says when
+// exactly). The decision is kept with the game for the session.
+let speedWatch = null;
+function watchSpeed() {
+  if (speedWatch) return;
+  speedWatch = setInterval(async () => {
+    const enhance = page.enhance;
+    if (!enhance || !enhance.speed || enhance.auto.on || enhanceChoice().scale.id !== 'off') return;
+    if (!page.diag || !page.app || page.paused || page.ended || document.hidden) return;
+    let collected;
+    try {
+      // Whether the profile knows this copy of the game is only known once
+      // the game has loaded its code.
+      await refreshEnhance();
+      collected = await speedFindings();
+    } catch (error) {
+      console.warn('speed mode: the diagnostics did not answer', error);
+      return;
+    }
+    if (page.enhance !== enhance || enhance.auto.on) return;
+    enhance.auto = speedModeStep(enhance.auto, speedModeFacts(enhance, page.support, collected));
+    if (!enhance.auto.on) return;
+    console.log(`speed mode: this game's 3D is now drawn by the graphics card (${enhance.auto.why})`);
+    applyEnhance();
+    enhanceChanged();
+  }, SPEED_MODE.checkMs);
+}
+
+// What the decision reads of the diagnostics, in the shape of
+// Diagnostics.collect(). Only the sections it needs: the whole of collect()
+// also asks the relay and the browser's storage, which is for when somebody
+// looks at the dialog.
+async function speedFindings() {
+  const ctx = page.diag.context();
+  const sections = [];
+  for (const section of page.diag.sections) {
+    if (!SPEED_MODE.sections.includes(section.id) || !section.collect) continue;
+    const data = await section.collect(ctx);
+    if (data === null || data === undefined) continue;
+    sections.push({ id: section.id, data, findings: checkedFindings(section, data) });
+  }
+  return { sections, findings: sections.flatMap((entry) => entry.findings) };
+}
+
 // Hands the emulator the profile (once per launch) and the visitor's choice.
 function applyEnhance() {
   const enhance = page.enhance;
   if (!page.emu || !page.app || !enhance || !enhance.profile) return;
   const launch = launches;
   const choice = enhanceChoice();
-  const wanted = { scale: choice.scale.scale, filter: choice.filter.id, flat: choice.flat.id };
+  const wanted = { scale: enhanceScale(choice.scale, enhance.auto), filter: choice.filter.id, flat: choice.flat.id };
 
   enhanceRequest(async () => {
     if (page.enhance !== enhance || !page.app || launch !== launches) return;
@@ -1029,30 +1081,48 @@ function renderEnhance() {
   const enhance = page.enhance;
   const choice = enhanceChoice();
   const fill = (select, items, chosen) => {
-    if (!select.options.length) select.replaceChildren(...items.map((item) => el('option', { value: item.id }, item.label)));
+    // The sizes on offer differ from game to game.
+    const ids = items.map((item) => item.id).join(' ');
+    if (select.dataset.items !== ids) {
+      select.replaceChildren(...items.map((item) => el('option', { value: item.id }, item.label)));
+      select.dataset.items = ids;
+    }
     select.value = chosen.id;
+    select.dataset.shown = chosen.id;
   };
-  fill($('enhance-select'), ENHANCE_SCALES, choice.scale);
+  fill($('enhance-select'), choice.scales, choice.scale);
   fill($('enhance-filter-select'), ENHANCE_FILTERS, choice.filter);
   fill($('enhance-flat-select'), ENHANCE_FLATS, choice.flat);
 
   $('enhance-settings').hidden = !enhance;
   if (!enhance) return;
   $('enhance-beta').hidden = !enhance.beta;
-  // The textures only matter while the 3D is drawn again.
-  $('enhance-filter-select').disabled = choice.scale.id === 'off';
-  $('enhance-flat-select').disabled = choice.scale.id === 'off';
+  // What the emulator is asked for: nothing (0), the speed mode (1), or the
+  // 3D drawn larger. The textures only matter while the graphics card draws
+  // the 3D, and how the flat picture is enlarged only when it is.
+  const scale = enhanceScale(choice.scale, enhance.auto);
+  $('enhance-filter-select').disabled = scale === 0;
+  $('enhance-flat-select').disabled = scale === 0 || scale === 1;
 
   const { width, height } = page.screen;
   const flat = 'Its menus, text and logos are drawn at that size too.';
-  $('enhance-hint').textContent = choice.scale.id === 'off' ? `The game draws its 3D itself at ${width}×${height}, as on the phone.`
-    : choice.scale.id === 'auto' ? `The game's 3D is drawn again by the graphics card, at the size the picture is shown at. ${flat}`
-      : `The game's 3D is drawn again by the graphics card at ${choice.scale.scale} times the size, ${width * choice.scale.scale}×${height * choice.scale.scale}. ${flat}`;
-  $('enhance-filter-hint').textContent = choice.scale.id === 'off' ? '' : choice.filter.hint;
-  $('enhance-flat-hint').textContent = choice.scale.id === 'off' ? '' : choice.flat.hint;
+  const itself = `The game draws its 3D itself at ${width}×${height}, as on the phone.`;
+  const software = Boolean(page.support && page.support.webgl && page.support.webgl.software);
+  $('enhance-hint').textContent = scale === 1 && choice.scale.id === 'off'
+    ? `Switched on by itself: this device is too slow for the game's own drawing, so the graphics card draws the game's 3D, at the game's own ${width}×${height}. The picture stays the same and the game runs faster. Choose Off to have the game draw it itself.`
+    : scale === 1 ? `The graphics card draws the game's 3D at the game's own ${width}×${height}, so the emulated phone need not: the picture stays the same, and the game runs faster on a slow device.`
+      : scale === 0 && enhance.speed && choice.scale.id === 'off'
+        ? `${itself} ${software ? 'On a device too slow for that the graphics card can take the 3D over, but this browser draws without one (software rendering), so that stays off.'
+          : 'If this device turns out too slow for that, the graphics card takes the 3D over at the same size, which is faster.'}`
+        : scale === 0 ? itself
+          : choice.scale.id === 'auto' ? `The game's 3D is drawn again by the graphics card, at the size the picture is shown at. ${flat}`
+            : `The game's 3D is drawn again by the graphics card at ${choice.scale.scale} times the size, ${width * choice.scale.scale}×${height * choice.scale.scale}. ${flat}`;
+  $('enhance-filter-hint').textContent = scale === 0 ? '' : choice.filter.hint;
+  $('enhance-flat-hint').textContent = scale === 0 || scale === 1 ? '' : choice.flat.hint;
 
   $('enhance-note').textContent = [
-    enhance.beta ? 'Beta: nobody has played this game through this way yet, so parts of the picture may be missing or wrong.' : '',
+    // The speed mode is only offered where the picture was seen right.
+    enhance.beta && scale !== 1 ? 'Beta: nobody has played this game through this way yet, so parts of the picture may be missing or wrong.' : '',
     enhance.note].filter(Boolean).join(' ');
   $('enhance-state').textContent = enhance.state === 'loading' ? 'Fetching what this game needs for it…'
     : enhance.state === 'failed' ? 'Not available: what this game needs for it could not be loaded.'
@@ -1091,7 +1161,10 @@ function wireDisplayDialog() {
     settings.display.filter = $('filter-select').value;
     settings.display.resolution = $('resolution-select').value;
     settings.display.fill = $('fill-select').value;
-    settings.display.enhance = $('enhance-select').value;
+    // A choice this game does not offer (the speed mode, for a game that
+    // does not allow it) is shown as the default and kept as it is, unless
+    // the visitor chose something here.
+    if ($('enhance-select').value !== $('enhance-select').dataset.shown) settings.display.enhance = $('enhance-select').value;
     settings.display.enhanceFilter = $('enhance-filter-select').value;
     settings.display.enhanceFlat = $('enhance-flat-select').value;
     saveSettings();

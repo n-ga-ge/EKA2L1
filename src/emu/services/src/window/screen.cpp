@@ -519,13 +519,18 @@ namespace eka2l1::epoc {
         eka2l1::drivers::command_list retrieved = builder.retrieve_command_list();
         driver->submit_command_list(retrieved);
 
+        // What a compositor made of the screen texture is not the guest's
+        // picture any more (src/emu/enhance: the game's 3D drawn by the GPU),
+        // so it is not read back into the guest's buffer, also not at a scale
+        // of one, where the texture has the buffer's size.
+        bool composed = false;
         if (performed) {
             if (screen_compositor *const composing = compositor.load()) {
-                composing->compose_redrawn(this, driver);
+                composed = composing->compose_redrawn(this, driver);
             }
         }
 
-        if (performed && sync_screen_buffer && (display_scale_factor == 1.0f)) {
+        if (performed && !composed && sync_screen_buffer && (display_scale_factor == 1.0f)) {
             sync_screen_buffer_data(driver);
         }
 
