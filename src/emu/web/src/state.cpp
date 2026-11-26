@@ -192,9 +192,17 @@ namespace eka2l1::web {
         builder.load_backup_state();
     }
 
+    void emulator::find_window_server() {
+        kernel_system *kern = symsys ? symsys->get_kernel_system() : nullptr;
+        winserv = kern ? reinterpret_cast<eka2l1::window_server *>(kern->get_by_name<service::server>(
+            eka2l1::get_winserv_name_by_epocver(symsys->get_symbian_version_use()))) : nullptr;
+
+        // The guest that runs now takes the keys, or nobody does.
+        input.attach(winserv);
+    }
+
     void emulator::on_system_reset(system *the_sys) {
-        winserv = reinterpret_cast<eka2l1::window_server *>(the_sys->get_kernel_system()->get_by_name<service::server>(
-            eka2l1::get_winserv_name_by_epocver(symsys->get_symbian_version_use())));
+        find_window_server();
 
         if (stage_two_inited) {
             register_draw_callback();
@@ -315,34 +323,5 @@ namespace eka2l1::web {
 
         stage_two_inited = true;
         return true;
-    }
-
-    void emulator::press_key(int scancode, bool down) {
-        if (!winserv) {
-            return;
-        }
-
-        drivers::input_event evt;
-        evt.type_ = drivers::input_event_type::key_raw;
-        evt.key_.state_ = down ? drivers::key_state::pressed : drivers::key_state::released;
-        evt.key_.code_ = scancode;
-        winserv->queue_input_from_driver(evt);
-    }
-
-    void emulator::touch(int x, int y, int action, int pointer_id) {
-        if (!winserv) {
-            return;
-        }
-
-        drivers::input_event evt;
-        evt.type_ = drivers::input_event_type::touch;
-        evt.mouse_.pos_x_ = x;
-        evt.mouse_.pos_y_ = y;
-        evt.mouse_.pos_z_ = 0;
-        evt.mouse_.mouse_id = static_cast<std::uint32_t>(pointer_id);
-        evt.mouse_.button_ = drivers::mouse_button::mouse_button_left;
-        evt.mouse_.action_ = static_cast<drivers::mouse_action>(action);
-        evt.mouse_.raw_screen_pos_ = false;
-        winserv->queue_input_from_driver(evt);
     }
 }

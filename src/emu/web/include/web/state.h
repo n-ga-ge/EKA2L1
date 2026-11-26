@@ -18,6 +18,7 @@
 #include <control/service.h>
 #include <drivers/sensor/sensor.h>
 #include <system/epoc.h>
+#include <web/input.h>
 
 namespace eka2l1 {
     class window_server;
@@ -79,6 +80,10 @@ namespace eka2l1::web {
 
         std::unique_ptr<std::thread> os_thread;
 
+        // Keys and touches from the page, and the thread that hands them to
+        // the window server (web/input.h).
+        input_queue input;
+
         // Serializes control requests with boot/launch/close.
         std::recursive_mutex control_mutex;
         std::shared_ptr<control::native_backend> control_backend;
@@ -88,6 +93,9 @@ namespace eka2l1::web {
         bool stage_two();
 
         void on_system_reset(system *the_sys);
+        /// Looks the guest's window server up again and gives it to the input
+        /// queue: after a reset, and after one that may have failed half-way.
+        void find_window_server();
         void register_draw_callback();
         void draw(drivers::graphics_command_builder &builder, epoc::screen *scr);
 
@@ -96,7 +104,5 @@ namespace eka2l1::web {
         bool boot_device(int index);
         void close_session();
 
-        void press_key(int scancode, bool down);
-        void touch(int x, int y, int action, int pointer_id);
     };
 }

@@ -280,6 +280,9 @@ export class Eka2l1 {
     return hostPath;
   }
 
+  // A key transition for the guest. The call only queues it: the emulator
+  // hands it to the game on a thread of its own, in the order of the calls,
+  // so this never waits (GET /v1/web/input says how long a key takes).
   key(scancode, down) {
     this.module._eka2l1_web_key(scancode, down ? 1 : 0);
   }

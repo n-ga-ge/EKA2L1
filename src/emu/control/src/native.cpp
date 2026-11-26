@@ -255,6 +255,12 @@ namespace eka2l1::control {
                 pointers.emplace_back(id);
             return { { "heldKeys", keys }, { "heldPointers", pointers }, { "acceleration", acceleration } };
         }
+        void deliver(window_server *server, drivers::input_event &event) {
+            if (frontend.input)
+                frontend.input(event);
+            else
+                server->queue_input_from_driver(event);
+        }
         void key(std::uint32_t scan, bool down) {
             auto *server = windows();
             require(server, "no_device", "no device is booted", 409);
@@ -262,7 +268,7 @@ namespace eka2l1::control {
             event.type_ = drivers::input_event_type::key_raw;
             event.key_.code_ = scan;
             event.key_.state_ = down ? drivers::key_state::pressed : drivers::key_state::released;
-            server->queue_input_from_driver(event);
+            deliver(server, event);
             if (down)
                 held_keys.insert(scan);
             else
@@ -294,7 +300,7 @@ namespace eka2l1::control {
             event.mouse_.action_ = action == "down" ? drivers::mouse_action_press : action == "up" ? drivers::mouse_action_release
                                                                                                    : drivers::mouse_action_repeat;
             event.mouse_.raw_screen_pos_ = true;
-            server->queue_input_from_driver(event);
+            deliver(server, event);
             if (action == "up")
                 held_pointers.erase(int(id));
             else

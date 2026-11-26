@@ -1534,9 +1534,12 @@ async function setPaused(paused, byUser) {
   if (!page.emu || !page.app || page.paused === paused) return;
   if (byUser) page.userPaused = paused;
 
+  // The keys held now are released in the game before it is paused: from
+  // then on nothing is sent to it (see the Input's send), and a key left
+  // down would be down for the game, and repeating, when it goes on.
+  if (paused) page.input.releaseAll();
   page.paused = paused;
   if (paused) {
-    page.input.releaseAll();
     await page.emu.pause();
     if (page.emu.audio) page.emu.audio.suspend();
     overlay.textContent = 'Paused';
