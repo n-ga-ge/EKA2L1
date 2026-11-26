@@ -18,6 +18,8 @@
 //   5 DATA      u32 conn, u16 seq, payload (at most 16 KiB)
 //               flags: bit0 FROM_INITIATOR, bit1 MORE (the packet continues)
 //   6 CLOSE     u32 conn, u8 reason       flags: bit0 FROM_INITIATOR
+//               reason 5 (LINK): the sender dropped its link to the receiver;
+//               one for each connection between the two, then one with conn 0
 //   7 CREDIT    reserved
 //
 // ANNOUNCE says who an emulator is. It is broadcast when the link comes up and
@@ -85,7 +87,13 @@ namespace eka2l1::epoc::bt::web {
         CLOSE_RESET = 1, ///< Given up: a cancelled or timed-out connect, a listener that went away.
         CLOSE_OVERFLOW = 2,
         CLOSE_SEQUENCE = 3,
-        CLOSE_UNKNOWN = 4 ///< Answer to a frame for a connection the receiver does not have.
+        CLOSE_UNKNOWN = 4, ///< Answer to a frame for a connection the receiver does not have.
+        /// The sender dropped its whole link to the receiver (a guest's ACL
+        /// disconnect). One for each connection the sender had with it, then
+        /// one with connection number 0, which no connection has: the link
+        /// itself. A build that does not know the reason takes the first kind
+        /// for a broken connection and finds nothing for the second.
+        CLOSE_LINK = 5
     };
 
     static constexpr std::size_t MAX_DATA_PAYLOAD = 16 * 1024;
@@ -167,6 +175,7 @@ namespace eka2l1::epoc::bt::web {
     struct peer_info {
         int id = 0;
         bool announced = false; ///< We have its address and name.
+        bool linked = false; ///< A connection was made with it, and no side dropped the link since.
         std::uint32_t epoch = 0;
         device_address address{};
         std::string name;
@@ -178,6 +187,7 @@ namespace eka2l1::epoc::bt::web {
             bool announced;
             std::string address;
             std::string name;
+            bool linked; ///< A connection was made with it and the link was not dropped since.
         };
 
         struct listener_entry {
@@ -286,9 +296,13 @@ namespace eka2l1::epoc::bt::web {
         bool emit(const int dst, const std::vector<std::uint8_t> &frame);
 
         /// Close a channel from our side of things and tell whoever holds it.
-        void drop(const std::shared_ptr<channel> &chan, const int error, const bool keep_data);
+        /// `stays_queued`: one that the guest has not accepted yet waits for
+        /// its accept all the same, as one that the other side closed does.
+        void drop(const std::shared_ptr<channel> &chan, const int error, const bool keep_data, const bool stays_queued = false);
         void drop_peer(const int id);
         void drop_everything();
+
+        void set_linked(const int peer, const bool linked);
 
         void handle_announce(const int src, const std::uint8_t *body, const std::size_t size);
         void handle_connect(const int src, const std::uint8_t *body, const std::size_t size);
@@ -390,6 +404,19 @@ namespace eka2l1::epoc::bt::web {
 
         /// The holder is finished with the channel. Tells the peer if it was open.
         void release(const std::shared_ptr<channel> &chan, const close_reason reason);
+
+        /// The guest's KLMDisconnectACL: drop the link with the device at
+        /// `addr`, as a phone drops the radio link under every L2CAP and RFCOMM
+        /// connection to it. A link is there from the first connection made
+        /// with a peer, in either direction, until one of the two drops it or
+        /// the peer goes; a phone also drops one that was idle for a while,
+        /// which is not done here. Every connection with the peer ends with
+        /// KErrDisconnected on both sides: pending reads complete with it,
+        /// later reads and writes get it, and so does a connect of ours that
+        /// was not answered yet. Listeners stay, here and there. Returns
+        /// KErrNotFound when there is no link with such a device, as the
+        /// phone's stack does.
+        int disconnect_link(const device_address &addr);
 
         std::uint64_t start_timer(const std::int64_t microseconds, std::function<void()> fire);
         void stop_timer(std::uint64_t &id);

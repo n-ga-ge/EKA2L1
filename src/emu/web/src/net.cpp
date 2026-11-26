@@ -72,7 +72,8 @@ namespace eka2l1::web {
         for (const auto &peer : diag.peers) {
             peers.push_back(control::json({ { "id", peer.id },
                 { "address", peer.announced ? control::json(peer.address) : control::json(nullptr) },
-                { "name", peer.announced ? control::json(peer.name) : control::json(nullptr) } }));
+                { "name", peer.announced ? control::json(peer.name) : control::json(nullptr) },
+                { "linked", peer.linked } }));
         }
 
         control::json::array listeners;
