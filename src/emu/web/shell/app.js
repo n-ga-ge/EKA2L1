@@ -31,6 +31,11 @@
 //   ?memory=<MB>  the heap's ceiling, 1024 (default) to 2048; an N-Gage 2.0
 //                 game gets 2048 without asking, which its phone needs
 //   ?diag=1|0     show or hide the performance overlay (see diag/hud.js)
+//   ?jit=0|1      switch the recompiler off or on: the game's ARM code is
+//                 then interpreted, or compiled to WebAssembly. It is on
+//                 without the parameter (the emulator's own default); the
+//                 diagnostics say which one ran (diag/speed.js).
+//                 ?jitset=threshold:200,... sets its limits, for measurements
 //   ?standins=0   run every guest routine as the guest's own code: none is
 //                 replaced by host code (for telling a fault of a stand-in
 //                 from one of the game, and for measuring what they gain)
@@ -457,7 +462,7 @@ function wireSetup() {
     const link = shareLink();
     if (link) {
       const next = new URL(link);
-      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room', 'standins']) {
+      for (const key of ['log', 'persist', 'touch', 'fps', 'diag', 'room', 'standins', 'jit']) {
         if (params.has(key)) next.searchParams.set(key, params.get(key));
       }
       history.replaceState(null, '', next);
@@ -2014,6 +2019,20 @@ async function main() {
   // ?log=<filter> turns emulator logging up, e.g. ?log=*:info or ?log=*:trace.
   if (params.get('log')) {
     await emu.call('PATCH', '/v1/config', { logFilter: params.get('log') });
+  }
+
+  // ?jit=1 or ?jit=0 switches the recompiler; anything else leaves it as the
+  // emulator starts it. A build without it answers 404, which changes nothing.
+  // ?jitset=name:number,... sets the recompiler's limits for a measurement
+  // (web/recompiler.h in the fork names them).
+  const limits = {};
+  for (const pair of (params.get('jitset') || '').split(',')) {
+    const [name, value] = pair.split(':');
+    if (name && Number.isFinite(Number(value))) limits[name] = Number(value);
+  }
+  if (params.get('jit') === '1' || params.get('jit') === '0' || Object.keys(limits).length) {
+    const on = params.get('jit') === '1' ? { on: true } : params.get('jit') === '0' ? { on: false } : {};
+    await emu.request('PUT', '/v1/web/recompiler', { ...on, ...limits });
   }
 
   // ?standins=0 switches the host stand-ins for guest routines off, before

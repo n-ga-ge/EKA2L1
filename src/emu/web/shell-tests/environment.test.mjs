@@ -11,7 +11,7 @@ import test from 'node:test';
 import { CHECK, buildModule, checksum, clockGrain, jsEngine, measure, pickEngine, seed, verify, wasmEngine } from '../shell/diag/bench-worker.js';
 import { CODES } from '../shell/diag/codes.js';
 import { checkedFindings } from '../shell/diag/core.js';
-import environment, { BUSY_THREADS, GAME_NEEDS, REFERENCE_MIPS, SLOW, STALLS, adaptedFinding, hiddenTime, score, stallSummary } from '../shell/diag/environment.js';
+import environment, { BUSY_THREADS, GAME_NEEDS, REFERENCE_MIPS, SLOW, SLOW_INTERPRETED, STALLS, adaptedFinding, hiddenTime, score, stallSummary, warnBelow } from '../shell/diag/environment.js';
 
 // What collect() returns on a machine with nothing wrong, changed by `over`.
 const data = (over = {}) => ({
@@ -59,15 +59,28 @@ test('every finding is one of this section, and survives the report', () => {
 
 test('device-slow: by how far below the reference', () => {
   assert.deepEqual(environment.findings(data({ bench: bench(SLOW.warn) })), []);
-  const warn = environment.findings(data({ bench: bench(0.5) }));
+  const warn = environment.findings(data({ bench: bench(0.45) }));
   assert.deepEqual(warn.map((finding) => [finding.code, finding.level]), [['device-slow', 'warn']]);
-  assert.match(warn[0].detail, /reached 50% of the speed .* Below about 40% .* cannot keep their pace; between that and 70%/);
+  assert.match(warn[0].detail, /reached 45% of the speed .* Below about 40% .* cannot keep their pace; between that and 50%/);
   assert.deepEqual(environment.findings(data({ bench: bench(GAME_NEEDS) })).map((finding) => finding.level), ['warn']);
   assert.doesNotMatch(warn[0].detail, /uneven|was running/);
   assert.doesNotMatch(warn[0].advice, /battery/);
   const bad = environment.findings(data({ bench: bench(0.31) }));
   assert.deepEqual(bad.map((finding) => [finding.code, finding.level]), [['device-slow', 'bad']]);
   assert.match(bad[0].detail, /31%/);
+});
+
+test('device-slow: where the game\'s code is interpreted the warning starts higher', () => {
+  // The recompiler runs, or nothing is known yet: half the reference's speed.
+  assert.equal(warnBelow(data({ compiled: true })), SLOW.warn);
+  assert.equal(warnBelow(data()), SLOW.warn);
+  assert.deepEqual(environment.findings(data({ compiled: true, bench: bench(0.6) })), []);
+  // Switched off, or not available in this browser: 0.7, as the speed section warns.
+  assert.equal(warnBelow(data({ compiled: false })), SLOW_INTERPRETED);
+  const interpreted = environment.findings(data({ compiled: false, bench: bench(0.6) }));
+  assert.deepEqual(interpreted.map((finding) => [finding.code, finding.level]), [['device-slow', 'warn']]);
+  assert.match(interpreted[0].detail, /between that and 70%/);
+  assert.deepEqual(environment.findings(data({ compiled: false, bench: bench(SLOW_INTERPRETED) })), []);
 });
 
 test('device-slow: says what else was seen, and claims no more', () => {
