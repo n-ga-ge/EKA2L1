@@ -260,6 +260,7 @@ namespace eka2l1::webdiag {
         speed_call_kind &kind;
         bool timed = false;
         bool counts_as_call = true; // a call of the guest's, counted in `calls`
+        bool sampled = false; // timed one time in SPEED_CALL_SAMPLE, and counted that many times
         std::uint64_t started_us = 0;
 
         explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls, const bool counted_as_call = true)
@@ -273,7 +274,12 @@ namespace eka2l1::webdiag {
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             kind.number.store(number, std::memory_order_relaxed);
             kind.count.store(kind.count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            timed = !kind.quick || kinds.pick();
+            // A stand-in never waits for anything: it is always timed by
+            // sample, from its first call (a stand-in that is not quick
+            // would otherwise be timed every time, two readings of the clock
+            // a call, which in Sega Rally cost more than the stand-ins).
+            sampled = kind.quick || !counts_as_call;
+            timed = !sampled || kinds.pick();
 
             if (timed) {
                 started_us = speed_clock_us();
@@ -293,10 +299,10 @@ namespace eka2l1::webdiag {
                 // and says nothing about how long the kind takes when it does
                 // not wait, so the kind is learned again.
                 const bool waited = took > SPEED_CALL_SLOW_US;
-                const std::uint64_t counted = (kind.quick && !waited) ? took * SPEED_CALL_SAMPLE : took;
+                const std::uint64_t counted = (sampled && !waited) ? took * SPEED_CALL_SAMPLE : took;
 
                 speed.call_us.store(speed.call_us.load(std::memory_order_relaxed) + counted, std::memory_order_relaxed);
-                const std::uint64_t clock_ns = speed_clock_cost_ns() * ((kind.quick && !waited) ? SPEED_CALL_SAMPLE : 1);
+                const std::uint64_t clock_ns = speed_clock_cost_ns() * ((sampled && !waited) ? SPEED_CALL_SAMPLE : 1);
                 speed.call_clock_ns.store(speed.call_clock_ns.load(std::memory_order_relaxed) + clock_ns, std::memory_order_relaxed);
 
                 if (waited) {
