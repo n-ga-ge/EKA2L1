@@ -208,6 +208,15 @@
     </form>
   </dialog>
 
+  <!-- A game asks which Bluetooth device to connect to: the players in the room (chooser.js). -->
+  <dialog id="choose-device" aria-labelledby="cd-title">
+    <h2 id="cd-title">Connect to which player?</h2>
+    <p class="hint">The game asks which device to connect to, as it would show the Bluetooth devices in range. Choose the player who hosts the game.</p>
+    <ul id="cd-list" class="devices"></ul>
+    <p class="hint" id="cd-empty" hidden>Nobody else is in the room now.</p>
+    <form method="dialog"><button type="submit" id="cd-cancel">Cancel</button></form>
+  </dialog>
+
   <dialog id="guide">
     <h2>Guide</h2>
     <div id="guide-body"></div>

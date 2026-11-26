@@ -58,6 +58,7 @@ import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
 import { PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile } from './ngage2.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
+import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
 import { SPEED_MODE, enhanceScale, enhanceScales, speedModeFacts, speedModeStart, speedModeStep } from './speedmode.js';
 import { downloadBlob, exportFileName, exportSaves, importSaves, listSaves } from './saves.js';
@@ -1549,8 +1550,38 @@ function netChanged() {
   }
 }
 
+// A game asks which device to connect to and the room has more than one
+// other player: the list of them (chooser.js). The game's request waits in
+// the emulator until the player has chosen or cancelled, so the question is
+// read again for as long as it is shown: a player may leave, a host may
+// appear, the game may give up or be restarted.
+function wireDeviceChooser() {
+  const net = page.net;
+  const chooser = new DeviceChooser(
+    { dialog: $('choose-device'), list: $('cd-list'), empty: $('cd-empty'), cancel: $('cd-cancel') },
+    {
+      // An answer the emulator did not take (the member left, the request
+      // changed) leaves the question as it is now: show that again.
+      choose: (id) => { net.choose(id).then((taken) => { if (!taken) chooser.show(net.choice); }).catch(reportError); },
+      cancel: () => { net.cancelChoice().then((taken) => { if (!taken) chooser.show(net.choice); }).catch(reportError); },
+      // A key held for the game when the list came up would never be let go:
+      // the page takes no key for the game while a dialog is open.
+      opened: () => { if (page.input) page.input.releaseAll(); },
+    });
+  let watch = 0;
+  net.onChoice = (choice) => {
+    chooser.show(choice);
+    page.input.padSink = choice ? (pad, index) => chooser.pad(pad, index) : null;
+    clearInterval(watch);
+    if (choice) watch = setInterval(() => { net.refreshChoice().catch(reportError); }, 1000);
+  };
+  // A question may wait already: the page was told before it listened.
+  net.refreshChoice().catch(reportError);
+}
+
 function wireMultiplayerDialog() {
   page.net.onChange = netChanged;
+  wireDeviceChooser();
   $('net-chip').addEventListener('click', openMultiplayer);
 
   $('mp-name').addEventListener('input', () => {
@@ -1645,12 +1676,19 @@ function showEnded() {
 }
 
 async function onEmulatorEvent(name) {
+  // A game began to wait for the player to choose a device, or no longer does.
+  if (name === 'net-choice') {
+    if (page.net) await page.net.refreshChoice();
+    return;
+  }
   if (name === 'emulator-stopped' || name === 'aborted' || name === 'broken') {
     page.ended = { stopped: true };
     showEnded();
     return;
   }
   if (name !== 'app-exited') return;
+  // A game that ended with its question open has nobody to answer.
+  if (page.net) page.net.refreshChoice().catch(reportError);
   // The launch this ending belongs to. The game can end before the launch
   // request is answered (page.app is not set yet), and the visitor can start
   // it again while the emulator is asked how it ended.
@@ -1914,7 +1952,7 @@ async function main() {
   wireControlsDialog();
   wireDisplayDialog();
   wireSavesDialog();
-  page.net = new Session(emu.module, async () => new RelayTransport(await relayBase()));
+  page.net = new Session(emu.module, async () => new RelayTransport(await relayBase()), (method, target, body) => emu.request(method, target, body));
   wireMultiplayerDialog();
   wireAudio();
   startFpsReadout();
