@@ -91,6 +91,12 @@ namespace eka2l1::arm::wasmjit {
         enum : int {
             IDX_BLX_IMM = 35,
             IDX_PLD = 37,
+            IDX_STREX = 53,
+            IDX_STREXB = 54,
+            IDX_LDREX = 105,
+            IDX_LDREXB = 109,
+            IDX_LDREXH = 188,
+            IDX_STREXH = 189,
             IDX_SXTB = 42,
             IDX_UXTB = 43,
             IDX_SXTH = 44,
@@ -388,6 +394,8 @@ namespace eka2l1::arm::wasmjit {
         constexpr u32 FUNC_STANDIN = 1;
         constexpr u32 FUNC_HELPER_WRITE = 2; // and of one that is written
         constexpr u32 FUNC_SYSTEM_CALL = 3; // a system call: (cpu, number, executed) -> room left
+        constexpr u32 FUNC_EXCLUSIVE_READ = 4; // LDREX: (cpu | size, address) -> value
+        constexpr u32 FUNC_EXCLUSIVE_WRITE = 5; // STREX: (cpu | size, address, value) -> status
 
         enum : std::uint8_t {
             F_N = 1,
@@ -552,6 +560,7 @@ namespace eka2l1::arm::wasmjit {
             int standin_at(u32 pc);
             void gen_standin(const block &b, int standin);
             result gen_system_call(const dinst &d, int k);
+            result gen_exclusive(const dinst &d);
             void gen_block(int index);
         };
 
@@ -2662,6 +2671,12 @@ namespace eka2l1::arm::wasmjit {
             switch (idx) {
             case IDX_MRS:
             case IDX_PLD:
+            case IDX_LDREX:
+            case IDX_LDREXB:
+            case IDX_LDREXH:
+            case IDX_STREX:
+            case IDX_STREXB:
+            case IDX_STREXH:
             case IDX_LDR:
             case IDX_LDRCOND:
             case IDX_STR:
@@ -2725,6 +2740,13 @@ namespace eka2l1::arm::wasmjit {
             case IDX_LDM:
             case IDX_STM:
                 return gen_multiple(d, k);
+            case IDX_LDREX:
+            case IDX_LDREXB:
+            case IDX_LDREXH:
+            case IDX_STREX:
+            case IDX_STREXB:
+            case IDX_STREXH:
+                return gen_exclusive(d);
             case IDX_BBL:
             case IDX_BX:
             case IDX_BXJ:
@@ -2962,6 +2984,57 @@ namespace eka2l1::arm::wasmjit {
             c.set(L_XPC);
             c.br_label(exit_label_);
             return R_END;
+        }
+
+        // LDREX and STREX of a byte, a halfword or a word: the call the
+        // interpreter makes to the exclusive monitor, made from compiled code
+        // (runtime.cpp: exclusive_read, exclusive_write). The flags and the
+        // instruction's address go to the state first, as they are there for
+        // the interpreter's call.
+        result compiler::gen_exclusive(const dinst &d) {
+            const u32 w = d.w;
+            const int rn = (w >> 16) & 15;
+            const int rd = (w >> 12) & 15;
+            const int rm = w & 15;
+            const bool store = d.idx == IDX_STREX || d.idx == IDX_STREXB || d.idx == IDX_STREXH;
+            const u32 size_code = (d.idx == IDX_LDREXB || d.idx == IDX_STREXB) ? 0 : (d.idx == IDX_LDREXH || d.idx == IDX_STREXH) ? 1 : 2;
+            if (!limits_.exclusive || thumb_ || rn == 15 || rd == 15 || (store && rm == 15)) {
+                return R_UNSUP;
+            }
+
+            const flag_state saved = fs_;
+            mat();
+            fs_ = saved;
+            fl_used_ |= F_N | F_Z | F_C | F_V;
+            push_state(c);
+            c.get(L_FN);
+            c.i32c(31);
+            c.o(op::I32_SHR_U);
+            c.i32_store(at_.nflag - at_.reg);
+            push_state(c);
+            c.get(L_FZ);
+            c.o(op::I32_EQZ);
+            c.i32_store(at_.zflag - at_.reg);
+            push_state(c);
+            c.get(L_FC);
+            c.i32_store(at_.cflag - at_.reg);
+            push_state(c);
+            c.get(L_FV);
+            c.i32_store(at_.vflag - at_.reg);
+            push_state(c);
+            c.i32c(d.pc);
+            c.i32_store(4 * 15);
+
+            c.i32c(at_.cpu | size_code);
+            get_reg(rn, d);
+            if (store) {
+                get_reg(rm, d);
+                c.call(FUNC_EXCLUSIVE_WRITE);
+            } else {
+                c.call(FUNC_EXCLUSIVE_READ);
+            }
+            set_reg(rd);
+            return R_OK;
         }
 
         // The stand-in the interpreter would put in front of a block that
@@ -3450,6 +3523,8 @@ namespace eka2l1::arm::wasmjit {
             { 0xE1D000B0, IDX_LDRH }, { 0xE1C000B0, IDX_STRH }, { 0xE1D000D0, IDX_LDRSB }, { 0xE1D000F0, IDX_LDRSH },
             { 0xE8BD0001, IDX_LDM }, { 0xE92D0001, IDX_STM }, { 0xEA000000, IDX_BBL }, { 0xE12FFF1E, IDX_BX },
             { 0xE12FFF3E, IDX_BLX_REG }, { 0xFA000000, IDX_BLX_IMM }, { 0xEF000000, IDX_SWI }, { 0xE16F0F10, IDX_CLZ },
+            { 0xE1910F9F, IDX_LDREX }, { 0xE1D10F9F, IDX_LDREXB }, { 0xE1F10F9F, IDX_LDREXH },
+            { 0xE1810F92, IDX_STREX }, { 0xE1C10F92, IDX_STREXB }, { 0xE1E10F92, IDX_STREXH },
             { 0xE6AF0070, IDX_SXTB }, { 0xE6EF0070, IDX_UXTB }, { 0xE6BF0070, IDX_SXTH }, { 0xE6FF0070, IDX_UXTH },
             { 0xE10F0000, IDX_MRS }, { 0xE129F000, IDX_MSR }, { 0xF5D0F000, IDX_PLD }
         };

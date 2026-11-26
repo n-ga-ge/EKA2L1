@@ -109,6 +109,8 @@ namespace eka2l1::arm::wasmjit {
         // A block transfer over a page boundary is compiled (both pages
         // looked up first), not left to the interpreter.
         bool split_transfers = true;
+        // LDREX and STREX are compiled, as calls of the exclusive monitor.
+        bool exclusive = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 

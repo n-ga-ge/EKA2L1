@@ -26,6 +26,7 @@ namespace eka2l1::web {
     // "systemCalls" (false or 0: a SWI goes back to the interpreter; it is
     // compiled with "registers" 0, 2 and 3), "splitTransfers" (false or 0:
     // a block transfer over a page boundary goes back to the interpreter),
+    // "exclusive" (false or 0: LDREX and STREX go back to the interpreter),
     // "directState" (false or 0: the
     // state is addressed through a local), "pageTable" (false or
     // 0: a load or store looks its page up in the interpreter's TLB, not in
