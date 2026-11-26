@@ -46,6 +46,7 @@ export const HELP_ANCHORS = {
   'few-cores': 'the-processor-has-too-few-cores',
   'tab-was-hidden': 'the-page-was-in-the-background',
   'main-thread-stalls': 'the-page-keeps-getting-held-up',
+  'adapted-to-device': 'the-player-made-itself-cheaper-for-this-device',
   'relay-slow': 'the-connection-to-the-other-players-is-slow',
   'net-frames-dropped': 'the-game-fell-behind-the-connection',
   'relay-unreachable': 'the-multiplayer-service-cannot-be-reached',

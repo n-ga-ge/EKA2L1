@@ -45,8 +45,10 @@
 // Firmware and game are fetched with CORS, so their server must allow this
 // origin. loader.js fetches and keeps them; this file installs them.
 
+import { adaptFacts, adaptStart, adaptStep, adaptSummary, deviceFacts, loweredSize } from './adapt.js';
 import { Backdrop } from './backdrop.js';
 import { Diagnostics, checkedFindings } from './diag/core.js';
+import { quickTest } from './diag/environment.js';
 import { endedStatus } from './diag/errors.js';
 import { helpLink } from './diag/help.js';
 import { setupHud } from './diag/hud.js';
@@ -58,8 +60,9 @@ import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
 import { PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile } from './ngage2.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
+import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
-import { SPEED_MODE, enhanceScale, enhanceScales, speedModeFacts, speedModeStart, speedModeStep } from './speedmode.js';
+import { SPEED_MODE, enhanceScale, enhanceScales, speedModeStart } from './speedmode.js';
 import { downloadBlob, exportFileName, exportSaves, importSaves, listSaves } from './saves.js';
 import { saveSettings, settings } from './settings.js';
 import { detectSupport } from './support.js';
@@ -77,6 +80,10 @@ const page = {
   input: null,
   net: null, // the multiplayer Session (net.js), once the emulator is up
   support: null,
+  // What the page does by itself on a slow device (adapt.js): the session's
+  // state ({ device, canvas, rest }) and `lowered`, the canvas the picture is
+  // drawn on in place of the full one while that step is in effect.
+  adapt: null,
   diag: null, // the Diagnostics object (diag/core.js)
   site: null, // config.json, when the host provides one
   downloads: null, // promise of the download cache (loader.js)
@@ -217,6 +224,7 @@ async function launch(app) {
 
   applyBindings();
   applyDisplay();
+  watchDevice();
   setStatus(app.name);
   // It can have ended already, before the launch request was answered.
   if (page.ended) showEnded();
@@ -731,13 +739,26 @@ const FILTERS = [
   { id: 'zfast_lcd', group: 'Screen looks', shader: 'zfast_lcd', label: 'LCD grid', hint: 'The visible pixel grid of a handheld LCD.' },
 ];
 
-// 'auto' and 'fit' follow the window; a number is that many times the game's
-// own resolution, which the browser then fits to the window.
+// 'auto', 'full' and 'fit' follow the window; a number is that many times the
+// game's own resolution, which the browser then fits to the window. 'auto' is
+// the one the page may lower by itself on a slow device (adapt.js: the
+// picture step); 'full' is the same without that, and is only listed where
+// it differs: once the step is taken, or when it was chosen before.
 const RESOLUTIONS = [
   { id: 'auto', label: 'Match the display', hint: 'Fills the space, one canvas pixel per screen pixel. The scale is rarely a whole number, so "Sharp pixels" has rows and columns of two widths.' },
+  { id: 'full', label: 'Match the display, always in full', hint: 'Fills the space, one canvas pixel per screen pixel, also on a device the player finds slow.' },
   { id: 'fit', label: 'Largest whole multiple', hint: 'The largest whole multiple of the game\'s picture that fits, shown pixel for pixel: every game pixel is a square of the same size. Leaves a margin.' },
   ...[1, 2, 3, 4, 6].map((n) => ({ id: String(n), label: `${n}× native`, hint: 'Rendered at this size; the browser then fits it to the window.' })),
 ];
+const followsWindow = (resolution) => ['auto', 'full', 'fit'].includes(resolution);
+
+// The resolutions on offer now. Once 'full' has been listed it stays for the
+// visit: a choice does not vanish because another was tried.
+let fullListed = false;
+function resolutions() {
+  if ((page.adapt && page.adapt.canvas.on) || settings.display.resolution === 'full') fullListed = true;
+  return RESOLUTIONS.filter((item) => item.id !== 'full' || fullListed);
+}
 
 // What happens to the space a wide screen leaves beside the upright picture.
 // The style sheet does the work, keyed on the stage's data-fill attribute; the
@@ -766,10 +787,16 @@ applyFill();
 // `exact` says the canvas is as large as the picture is to be shown, counted
 // in the screen's own pixels: placeCanvas() then shows it pixel for pixel.
 // Otherwise the style sheet fits it to the stage and the browser scales it.
-function surfacePlan() {
+//
+// `lowered` is there while the page draws the picture smaller by itself on a
+// slow device (adapt.js: the picture step): { width, height, multiple } of
+// the canvas, and `full`, the size it would have had. The canvas is then
+// shown at that full size (`shown`), in the same place on the screen, and
+// the browser does the enlarging.
+function surfacePlan(step = Boolean(page.adapt && page.adapt.canvas.on)) {
   const { width, height } = page.screen;
   const resolution = settings.display.resolution;
-  if (resolution !== 'auto' && resolution !== 'fit') {
+  if (!followsWindow(resolution)) {
     const factor = Number(resolution) || 3;
     return { width: width * factor, height: height * factor, exact: false };
   }
@@ -792,16 +819,23 @@ function surfacePlan() {
 
   const capped = Math.max(1, Math.min(scale, most));
   const size = { width: Math.min(Math.round(width * capped), Math.max(room[0], width)), height: Math.min(Math.round(height * capped), Math.max(room[1], height)) };
+  const filter = FILTERS.find((item) => item.id === settings.display.filter) || FILTERS[0];
+  const lowered = loweredSize({ on: step, resolution, filter: filter.id, screen: page.screen, scale: capped, layer: chosenLayer() });
+  if (lowered) return { width: lowered.width, height: lowered.height, exact: exact && capped === scale, shown: size, lowered: { ...lowered, full: size } };
   return { ...size, exact: exact && capped === scale };
 }
 
-function surfaceSize() {
-  const plan = surfacePlan();
-  return [plan.width, plan.height];
+// The size the running game's 3D is drawn at by the visitor's choice of "3D
+// resolution" (0: by the game itself; 1: the speed mode; a number; 'auto':
+// the size of the canvas), which the canvas must be able to show.
+function chosenLayer() {
+  return page.enhance ? enhanceScale(enhanceChoice().scale, page.enhance.auto) : 0;
 }
 
-// Shows the canvas at exactly its own size: one canvas pixel on one pixel of
-// the screen, centred in the stage on a whole pixel. The style sheet's way
+// Shows the canvas at exactly its own size (or, for a canvas the page drew
+// smaller by itself, at the size the full one would have: `shown`): one
+// canvas pixel on one pixel of the screen, centred in the stage on a whole
+// pixel. The style sheet's way
 // (the canvas as large as the stage, the picture fitted into it) makes the
 // browser scale the picture a second time by a factor like 1.003 or place it
 // half a pixel off, which doubles a row of sharp pixels or blurs a filter's
@@ -815,8 +849,9 @@ function placeCanvas(plan) {
   }
   const stage = $('stage').getBoundingClientRect();
   const ratio = window.devicePixelRatio || 1;
-  const width = plan.width / ratio;
-  const height = plan.height / ratio;
+  const shown = plan.shown || plan;
+  const width = shown.width / ratio;
+  const height = shown.height / ratio;
   // Whole screen pixels are 1 / ratio apart. With a whole ratio the place is
   // a whole CSS pixel too, which a browser that places elements by CSS pixels
   // (Chromium emulating a phone's screen) needs.
@@ -840,6 +875,7 @@ function applySize() {
   page.emu.module._eka2l1_web_set_surface_size(plan.width, plan.height);
   placeCanvas(plan);
   page.surface = { ...page.surface, width: plan.width, height: plan.height };
+  if (page.adapt) page.adapt.lowered = plan.lowered || null;
 }
 
 function applyDisplay() {
@@ -865,6 +901,7 @@ function applyDisplay() {
   placeCanvas(plan);
   $('stage').style.setProperty('--aspect', `${page.screen.width} / ${page.screen.height}`);
   page.surface = { width, height, filter: filter.id, fill: fill.id };
+  if (page.adapt) page.adapt.lowered = plan.lowered || null;
   applyEnhance();
 }
 
@@ -911,7 +948,7 @@ const ENHANCE_FLATS = [
 //   sent     the { scale, filter } it was last told
 //   answer   its last answer (as GET /v1/enhance gives it), or null
 //   auto     whether the page switched the speed mode on by itself, and why
-//            (a speedModeStep state)
+//            (a speedModeStep state; lookAtDevice() moves it)
 page.enhance = null;
 let enhanceHeld = false; // the emulator holds a profile this page gave it
 let enhanceWork = Promise.resolve();
@@ -959,7 +996,6 @@ function followEnhancement() {
 
   const enhance = { ...wanted, state: 'loading', profile: null, launch: 0, loaded: false, sent: null, answer: null, auto: speedModeStart() };
   page.enhance = enhance;
-  watchSpeed();
   lookUpEnhancement(wanted.engine).then((profile) => {
     if (page.enhance !== enhance) return;
     if (profile) enhance.profile = profile;
@@ -969,42 +1005,82 @@ function followEnhancement() {
   });
 }
 
-// The speed mode by itself: every few seconds, while the visitor's choice is
-// the default and the game is one the catalogue allows it for, the
-// diagnostics are asked whether the device sets the game's pace, and when it
-// does the 3D is handed to the graphics card (speedmode.js says when
-// exactly). The decision is kept with the game for the session.
-let speedWatch = null;
-function watchSpeed() {
-  if (speedWatch) return;
-  speedWatch = setInterval(async () => {
-    const enhance = page.enhance;
-    if (!enhance || !enhance.speed || enhance.auto.on || enhanceChoice().scale.id !== 'off') return;
-    if (!page.diag || !page.app || page.paused || page.ended || document.hidden) return;
-    let collected;
-    try {
-      // Whether the profile knows this copy of the game is only known once
-      // the game has loaded its code.
-      await refreshEnhance();
-      collected = await speedFindings();
-    } catch (error) {
-      console.warn('speed mode: the diagnostics did not answer', error);
-      return;
-    }
-    if (page.enhance !== enhance || enhance.auto.on) return;
-    enhance.auto = speedModeStep(enhance.auto, speedModeFacts(enhance, page.support, collected));
-    if (!enhance.auto.on) return;
-    console.log(`speed mode: this game's 3D is now drawn by the graphics card (${enhance.auto.why})`);
-    applyEnhance();
-    enhanceChanged();
+// The page adapts to a slow device (adapt.js): every few seconds while a game
+// is played, and while there is a step it has not taken and may take (the
+// picture drawn smaller, this game's 3D handed to the graphics card), the
+// diagnostics are asked whether the device sets the game's pace and whether
+// the picture is in the way, and adaptStep() says which step to take, if
+// any. One watcher for both steps, so that they come one at a time. A step
+// is kept for the session; the speed mode's with the game it was taken for.
+let deviceWatch = null;
+let looking = false; // a look is under way: the next one waits its turn
+function watchDevice() {
+  if (deviceWatch) return;
+  deviceWatch = setInterval(() => {
+    if (looking) return;
+    looking = true;
+    lookAtDevice().catch((error) => console.warn('adapting to the device: the diagnostics did not answer', error)).finally(() => { looking = false; });
   }, SPEED_MODE.checkMs);
 }
+
+async function lookAtDevice() {
+  const adapt = page.adapt;
+  const enhance = page.enhance;
+  if (!adapt || !page.diag || !page.app || page.paused || page.ended || document.hidden) return;
+  // The visitor's settings as they are now, and whether the picture step
+  // would make the canvas smaller.
+  const choices = () => ({
+    resolution: settings.display.resolution, enhance: enhanceChoice().scale.id, filter: settings.display.filter, layer: chosenLayer(),
+    lowerable: Boolean(surfacePlan(true).lowered),
+  });
+  // With nothing left to decide the diagnostics are not asked at all.
+  const before = choices();
+  const canvasOpen = before.resolution === 'auto' && before.lowerable && !adapt.canvas.on;
+  const speedOpen = Boolean(enhance && enhance.speed && !enhance.auto.on && before.enhance === 'off');
+  if (!canvasOpen && !speedOpen && !adapt.rest) return;
+  // Whether the profile knows this copy of the game is only known once the
+  // game has loaded its code.
+  if (speedOpen) await refreshEnhance();
+  const collected = await deviceFindings();
+  if (page.enhance !== enhance) return;
+
+  // Read again: the visitor may have chosen something while the diagnostics answered.
+  const { lowerable, ...display } = choices();
+  const facts = adaptFacts({ adapt, enhance, support: page.support, collected, display, lowerable });
+  const { state, took } = adaptStep({ canvas: adapt.canvas, rest: adapt.rest, speed: enhance ? enhance.auto : null }, facts);
+  adapt.canvas = state.canvas;
+  adapt.rest = state.rest;
+  if (enhance) enhance.auto = state.speed;
+  if (took === 'canvas') {
+    console.log(`adapting to the device: the picture is now drawn smaller and enlarged by the browser (${state.canvas.why})`);
+    applyDisplay();
+    if ($('display').open) renderDisplay();
+  } else if (took === 'speed') {
+    console.log(`adapting to the device: this game's 3D is now drawn by the graphics card (${state.speed.why})`);
+    applyEnhance();
+    enhanceChanged();
+  } else if (took === 'speed-undone') {
+    console.log(`adapting to the device: the game drew ${state.speed.fpsAfter.toFixed(1)} frames a second with its 3D drawn by the graphics card and ${state.speed.fpsBefore.toFixed(1)} before, so it draws its 3D itself again`);
+    applyEnhance();
+    enhanceChanged();
+  }
+}
+
+// What the page did by itself that is in effect now, for the diagnostics
+// (diag/environment.js): adaptSummary(), the picture step with the size the
+// picture is drawn at.
+page.adapted = () => {
+  const lowered = page.adapt ? page.adapt.lowered : null;
+  const speedInEffect = Boolean(page.enhance && page.enhance.auto.on && enhanceChoice().scale.id === 'off');
+  const summary = adaptSummary(page.adapt, page.enhance, { canvasInEffect: Boolean(lowered), speedInEffect });
+  return { ...summary, steps: summary.steps.map((step) => (step.id === 'canvas' ? { ...step, width: lowered.width, height: lowered.height } : step)) };
+};
 
 // What the decision reads of the diagnostics, in the shape of
 // Diagnostics.collect(). Only the sections it needs: the whole of collect()
 // also asks the relay and the browser's storage, which is for when somebody
 // looks at the dialog.
-async function speedFindings() {
+async function deviceFindings() {
   const ctx = page.diag.context();
   const sections = [];
   for (const section of page.diag.sections) {
@@ -1116,6 +1192,8 @@ function renderEnhance() {
   $('enhance-hint').textContent = scale === 1 && choice.scale.id === 'off'
     ? `Switched on by itself: this device is too slow for the game's own drawing, so the graphics card draws the game's 3D, at the game's own ${width}×${height}. The picture stays the same and the game runs faster. Choose Off to have the game draw it itself.`
     : scale === 1 ? `The graphics card draws the game's 3D at the game's own ${width}×${height}, so the emulated phone need not: the picture stays the same, and the game runs faster on a slow device.`
+      : scale === 0 && enhance.speed && choice.scale.id === 'off' && enhance.auto.undone
+        ? `${itself} The graphics card took the 3D over by itself for half a minute, and the game drew fewer frames a second that way (${enhance.auto.fpsAfter.toFixed(1)} against ${enhance.auto.fpsBefore.toFixed(1)}), so it was switched off again and stays off. Choose "Game's own size, by the graphics card" to have it all the same.`
       : scale === 0 && enhance.speed && choice.scale.id === 'off'
         ? `${itself} ${software ? 'On a device too slow for that the graphics card can take the 3D over, but this browser draws without one (software rendering), so that stays off.'
           : 'If this device turns out too slow for that, the graphics card takes the 3D over at the same size, which is faster.'}`
@@ -1135,6 +1213,21 @@ function renderEnhance() {
         : enhance.answer && enhance.answer.active === false ? 'This copy of the game is not one it knows, so the choice changes nothing.' : '';
 }
 
+// What "Resolution" says while the page draws the picture smaller by itself
+// (adapt.js: the picture step): why, what that does to the picture with the
+// chosen filter, and how to undo it.
+function loweredHint(lowered, filter) {
+  const why = page.adapt.canvas.why === 'software'
+    ? 'this browser draws without a graphics card, and every pixel it draws is processor time the game does not get'
+    : 'drawing the picture was holding the game back';
+  const size = lowered.multiple === 1 ? 'the game\'s own size' : `${lowered.multiple} times the game's own size`;
+  const cost = filter.id === 'nearest' ? 'With "Sharp pixels" the picture on the screen is the same.'
+    : filter.id === 'linear' ? 'With "Smooth" the picture on the screen is a little softer for it.'
+      : `"${filter.label}" then works at that size, and what it draws is a little softer on the screen.`;
+  return `Chosen for this device: ${why}. So the picture is drawn at ${lowered.width}×${lowered.height}, ${size}, and the browser enlarges it to the ${lowered.full.width}×${lowered.full.height} it is shown at. `
+    + `${cost} Choose "Match the display, always in full" to have it drawn in full.`;
+}
+
 function renderDisplay() {
   const filterSelect = $('filter-select');
   const groups = [...new Set(FILTERS.map((item) => item.group))];
@@ -1143,8 +1236,9 @@ function renderDisplay() {
   filterSelect.value = (FILTERS.find((item) => item.id === settings.display.filter) || FILTERS[0]).id;
 
   const resolutionSelect = $('resolution-select');
-  resolutionSelect.innerHTML = RESOLUTIONS.map((item) => `<option value="${item.id}">${escapeHtml(item.label)}</option>`).join('');
-  resolutionSelect.value = (RESOLUTIONS.find((item) => item.id === settings.display.resolution) || RESOLUTIONS[0]).id;
+  const offered = resolutions();
+  resolutionSelect.innerHTML = offered.map((item) => `<option value="${item.id}">${escapeHtml(item.label)}</option>`).join('');
+  resolutionSelect.value = (offered.find((item) => item.id === settings.display.resolution) || offered[0]).id;
 
   const fillSelect = $('fill-select');
   fillSelect.innerHTML = FILLS.map((item) => `<option value="${item.id}">${escapeHtml(item.label)}</option>`).join('');
@@ -1152,10 +1246,12 @@ function renderDisplay() {
 
   const filter = FILTERS.find((item) => item.id === filterSelect.value);
   $('filter-hint').textContent = filter.hint;
-  const [width, height] = surfaceSize();
+  const plan = surfacePlan();
+  const { width, height } = plan;
   const resolution = RESOLUTIONS.find((item) => item.id === resolutionSelect.value);
   const times = width / page.screen.width;
-  $('resolution-hint').textContent = `${resolution.hint} Canvas ${width}×${height}: ${Number.isInteger(times) ? times : times.toFixed(2)} times the game's ${page.screen.width}×${page.screen.height}.`;
+  const canvasText = `Canvas ${width}×${height}: ${Number.isInteger(times) ? times : times.toFixed(2)} times the game's ${page.screen.width}×${page.screen.height}.`;
+  $('resolution-hint').textContent = plan.lowered ? loweredHint(plan.lowered, filter) : `${resolution.hint} ${canvasText}`;
   $('fill-hint').textContent = `${FILLS.find((item) => item.id === fillSelect.value).hint} `
     + 'Beta. It only changes how the picture is shown: the game draws the same picture and does not show more of its world.';
   renderEnhance();
@@ -1185,7 +1281,7 @@ function wireDisplayDialog() {
   // stage changes its size. Until then the style sheet fits the canvas, so a
   // window that is being dragged smaller never has the picture hanging out.
   let last = '';
-  const follows = () => settings.display.resolution === 'auto' || settings.display.resolution === 'fit';
+  const follows = () => followsWindow(settings.display.resolution);
   const resized = () => {
     if (!follows() || !page.emu) return;
     const stage = $('stage').getBoundingClientRect();
@@ -1307,7 +1403,7 @@ function renderGuide() {
 ${page.enhance && page.enhance.state === 'ready' ? `
       <li><span></span><span><b>3D resolution</b>${page.enhance.beta ? ' (beta)' : ''} is there for this game: its 3D can be drawn again by the graphics card at a larger size than the phone's, while menus and text stay as the game draws them.</span></li>` : ''}
       <li><span></span><span><b>Fill the screen</b> (beta) uses the space a wide screen leaves beside the upright picture: stretch the picture over it, or keep its shape and fill the space with a soft, blurred copy of it. The game draws the same picture either way; no more of its world is shown.</span></li>
-      <li><span></span><span>None of these change the game's speed, which depends on your device's processor.</span></li>
+      <li><span></span><span>The game's speed depends on your device's processor, and on a fast device none of these change it. Where the player finds the device slow it makes the picture cheaper by itself, and Display then says "Chosen for this device" or "Switched on by itself" beside the setting, where it can be undone.</span></li>
     </ul>`);
 
   const item = (...children) => el('li', null, el('span'), el('span', null, ...children));
@@ -1549,8 +1645,38 @@ function netChanged() {
   }
 }
 
+// A game asks which device to connect to and the room has more than one
+// other player: the list of them (chooser.js). The game's request waits in
+// the emulator until the player has chosen or cancelled, so the question is
+// read again for as long as it is shown: a player may leave, a host may
+// appear, the game may give up or be restarted.
+function wireDeviceChooser() {
+  const net = page.net;
+  const chooser = new DeviceChooser(
+    { dialog: $('choose-device'), list: $('cd-list'), empty: $('cd-empty'), cancel: $('cd-cancel') },
+    {
+      // An answer the emulator did not take (the member left, the request
+      // changed) leaves the question as it is now: show that again.
+      choose: (id) => { net.choose(id).then((taken) => { if (!taken) chooser.show(net.choice); }).catch(reportError); },
+      cancel: () => { net.cancelChoice().then((taken) => { if (!taken) chooser.show(net.choice); }).catch(reportError); },
+      // A key held for the game when the list came up would never be let go:
+      // the page takes no key for the game while a dialog is open.
+      opened: () => { if (page.input) page.input.releaseAll(); },
+    });
+  let watch = 0;
+  net.onChoice = (choice) => {
+    chooser.show(choice);
+    page.input.padSink = choice ? (pad, index) => chooser.pad(pad, index) : null;
+    clearInterval(watch);
+    if (choice) watch = setInterval(() => { net.refreshChoice().catch(reportError); }, 1000);
+  };
+  // A question may wait already: the page was told before it listened.
+  net.refreshChoice().catch(reportError);
+}
+
 function wireMultiplayerDialog() {
   page.net.onChange = netChanged;
+  wireDeviceChooser();
   $('net-chip').addEventListener('click', openMultiplayer);
 
   $('mp-name').addEventListener('input', () => {
@@ -1645,12 +1771,19 @@ function showEnded() {
 }
 
 async function onEmulatorEvent(name) {
+  // A game began to wait for the player to choose a device, or no longer does.
+  if (name === 'net-choice') {
+    if (page.net) await page.net.refreshChoice();
+    return;
+  }
   if (name === 'emulator-stopped' || name === 'aborted' || name === 'broken') {
     page.ended = { stopped: true };
     showEnded();
     return;
   }
   if (name !== 'app-exited') return;
+  // A game that ended with its question open has nobody to answer.
+  if (page.net) page.net.refreshChoice().catch(reportError);
   // The launch this ending belongs to. The game can end before the launch
   // request is answered (page.app is not set yet), and the visitor can start
   // it again while the emulator is asked how it ended.
@@ -1856,6 +1989,10 @@ async function main() {
   wireControls();
   wireSetup();
 
+  // The device test in short, beside everything else that loads: whether
+  // this is a slow device is known before a game runs (adapt.js).
+  const quick = quickTest();
+
   // Start fetching what the address names before anything else: the
   // downloads then run while the emulator is compiled and started.
   const wantPersist = params.get('persist') !== '0';
@@ -1864,6 +2001,8 @@ async function main() {
   const early = wanted ? startLoad(wanted) : null;
 
   [page.support, page.site] = await Promise.all([detectSupport(), loadSiteConfig()]);
+  page.adapt = { ...adaptStart(deviceFacts(page.support, null)), lowered: null };
+  quick.then((result) => { page.adapt.device = deviceFacts(page.support, result); });
 
   const wantTouch = params.get('touch');
   if (wantTouch === '1' || (wantTouch !== '0' && (page.support.mobile || matchMedia('(pointer: coarse)').matches))) {
@@ -1914,7 +2053,7 @@ async function main() {
   wireControlsDialog();
   wireDisplayDialog();
   wireSavesDialog();
-  page.net = new Session(emu.module, async () => new RelayTransport(await relayBase()));
+  page.net = new Session(emu.module, async () => new RelayTransport(await relayBase()), (method, target, body) => emu.request(method, target, body));
   wireMultiplayerDialog();
   wireAudio();
   startFpsReadout();

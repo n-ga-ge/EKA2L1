@@ -67,6 +67,25 @@ namespace eka2l1::epoc::bt::web {
 
         constexpr std::uint32_t K_UNDEFINED_PROTOCOL_OPTION_LEVEL = 0xFFFFFFFE;
 
+        /**
+         * @brief What a read gets where a connection has ended.
+         *
+         * The stack keeps apart that the other side closed its socket
+         * (KErrEof in `channel::error`): such a connection still waits in a
+         * listener's queue, and is no error for a select. The guest is not
+         * told the difference. On the phone RFCOMM and L2CAP answer a
+         * disconnect from the other side by telling the socket that it is
+         * disconnected, which the socket server turns into KErrDisconnected
+         * for every read after the queued data; KErrEof would need the
+         * protocol to announce the end of its data, and these two do not.
+         * The socket's last error and the exception a select reports stay as
+         * they were: on the phone those record an error that a protocol
+         * raised, which a disconnect by the other side is not.
+         */
+        int end_of_connection(const channel &chan) {
+            return (chan.error && (chan.error != epoc::error_eof)) ? chan.error : epoc::error_disconnected;
+        }
+
         // KSockReadContinuation: read a datagram like a stream, without
         // discarding what does not fit the buffer.
         constexpr std::uint32_t SOCKET_FLAG_READ_CONTINUATION = 0x01000000;
@@ -195,6 +214,7 @@ namespace eka2l1::epoc::bt::web {
             acceptor_->accept_target_ = nullptr;
             if (acceptor_->listener_) {
                 acceptor_->listener_->accepting = false;
+                stack_->listening_changed();
             }
             stack_->complete(acceptor_->accept_info_, epoc::error_cancel);
             acceptor_ = nullptr;
@@ -329,6 +349,7 @@ namespace eka2l1::epoc::bt::web {
         accept_target_ = target;
         target->acceptor_ = this;
         listener_->accepting = true;
+        stack_->listening_changed();
 
         // Completes at once when a connection is waiting; otherwise when one comes.
         serve_accept();
@@ -342,6 +363,7 @@ namespace eka2l1::epoc::bt::web {
         const std::shared_ptr<channel> chan = listener_->queue.front();
         listener_->queue.pop_front();
         listener_->accepting = false;
+        stack_->listening_changed();
 
         endpoint *target = accept_target_;
         accept_target_ = nullptr;
@@ -377,6 +399,7 @@ namespace eka2l1::epoc::bt::web {
 
         if (listener_) {
             listener_->accepting = false;
+            stack_->listening_changed();
         }
 
         stack_->complete(accept_info_, epoc::error_cancel);
@@ -590,12 +613,12 @@ namespace eka2l1::epoc::bt::web {
             // A read for a full buffer that the end of the connection cut
             // short hands over what there was, together with the reason.
             const bool cut_short = !receive_.available_only && (length < receive_.size);
-            finish_receive(cut_short ? (chan.error ? chan.error : epoc::error_disconnected) : epoc::error_none, length, length);
+            finish_receive(cut_short ? end_of_connection(chan) : epoc::error_none, length, length);
             return true;
         }
 
         if (closed) {
-            finish_receive(chan.error ? chan.error : epoc::error_disconnected, 0, 0);
+            finish_receive(end_of_connection(chan), 0, 0);
             return true;
         }
 

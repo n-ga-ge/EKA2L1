@@ -59,6 +59,23 @@ namespace eka2l1::epoc {
             std::vector<drivers::handle> handles;
         };
         std::shared_ptr<retired_textures> retired_ = std::make_shared<retired_textures>();
+
+        // Textures made by acquire_texture() and given up, kept to be handed out again:
+        // making one is a command the caller waits for the graphics thread to answer,
+        // and a window that shows a bitmap the game redraws gives one up every frame.
+        struct texture_kind {
+            eka2l1::vec2 size;
+            std::uint32_t bpp = 0;
+            bool target = false; // drawn into, not uploaded to
+
+            bool operator==(const texture_kind &other) const {
+                return (size == other.size) && (bpp == other.bpp) && (target == other.target);
+            }
+        };
+        std::map<drivers::handle, texture_kind> acquired_;
+        std::vector<drivers::handle> resting_; // given up at the last flush_retired(): spare from the next one on
+        std::vector<drivers::handle> spares_; // the one given up longest ago first
+        std::uint64_t spare_pixels_ = 0;
         driver_texture_handle_array driver_textures;
         std::array<std::shared_ptr<drivers::handle>, MAX_CACHE_SIZE> texture_snapshots;
         bitmap_array bitmaps;
@@ -120,9 +137,22 @@ namespace eka2l1::epoc {
 
         void clean(drivers::graphics_driver *drv);
 
-        // The texture is destroyed by the next flush_retired() after the last reference drops.
+        // The texture is given up at the next flush_retired() after the last reference drops:
+        // destroyed, or kept to be handed out again if acquire_texture() made it.
         std::shared_ptr<drivers::handle> retain_texture(const drivers::handle texture);
         // Append destruction after all draws recorded for this screen update.
         void flush_retired(drivers::graphics_command_builder &builder);
+
+        /**
+         * @brief   A texture of this size and depth: a spare one if there is one, else a new one.
+         *
+         * A spare one still holds what was last drawn with it, so the caller must replace all of it
+         * before it draws with it: by an upload of the whole bitmap, or (target) by clearing it as a
+         * draw target. Give it up through the retired list (retain_texture) and never destroy it by
+         * hand; flush_retired() keeps it, and hands it out again from the flush after on, when every
+         * draw recorded with it has reached the driver.
+         */
+        drivers::handle acquire_texture(drivers::graphics_driver *driver, const eka2l1::vec2 &size, const std::uint32_t bpp,
+            const bool target = false);
     };
 }

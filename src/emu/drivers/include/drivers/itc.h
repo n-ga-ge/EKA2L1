@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <common/platform.h>
 #include <common/vecx.h>
 #include <common/region.h>
 
@@ -211,6 +212,17 @@ namespace eka2l1::drivers {
     static constexpr std::size_t MAX_THRESHOLD_TO_FLUSH = 12000;
     static constexpr std::size_t MAX_CAP_COMMAND_COUNT = 12800;
 
+    // The room a builder's list starts with. A list doubles its room as it fills
+    // (command_list::retrieve_next), so this is not a limit. In the browser build a
+    // list starts small: most hold a dozen commands (a screen update, an upload),
+    // several are made for every frame, and room for 12800 is 1.2 MB to get and to
+    // clear each time.
+#if EKA2L1_PLATFORM(WEB)
+    static constexpr std::size_t FIRST_COMMAND_COUNT = 64;
+#else
+    static constexpr std::size_t FIRST_COMMAND_COUNT = MAX_CAP_COMMAND_COUNT;
+#endif
+
     #define PACK_2U32_TO_U64(a, b) (static_cast<std::uint64_t>(b) << 32) | static_cast<std::uint32_t>(a)
 
     template <typename T, typename R>
@@ -228,7 +240,7 @@ namespace eka2l1::drivers {
 
     public:
         explicit graphics_command_builder()
-            : list_(MAX_CAP_COMMAND_COUNT) {
+            : list_(FIRST_COMMAND_COUNT) {
         }
 
         ~graphics_command_builder() {
@@ -246,7 +258,7 @@ namespace eka2l1::drivers {
         }
 
         void reset_list() {
-            delete list_.base_;
+            delete[] list_.base_;
 
             list_.size_ = 0;
             list_.base_ = nullptr;
@@ -270,10 +282,18 @@ namespace eka2l1::drivers {
             }
 
             if (list_.base_ == nullptr) {
+                // Taken over as it is: it must not be deleted below.
                 list_ = another;
+                return true;
             } else {
                 if (another.size_ + list_.size_ > list_.max_cap_) {
-                    return false;
+                    // No room: as before when the two exceed what a list used to
+                    // start with; a list that started smaller is given the room.
+                    if (another.size_ + list_.size_ > MAX_CAP_COMMAND_COUNT) {
+                        return false;
+                    }
+
+                    list_.reserve(another.size_ + list_.size_);
                 }
 
                 std::memcpy(list_.base_ + list_.size_, another.base_, another.size_ * sizeof(command));
