@@ -69,6 +69,10 @@ export const ADAPT = {
   canvas: { nearest: 1, linear: 2, other: 3 },
 };
 
+// The scaling filters that cost next to nothing on a graphics card: the
+// emulator's own enlarging, and one blend per pixel.
+const PLAIN_FILTERS = ['nearest', 'linear', 'sharp_bilinear'];
+
 const own = (value, key) => (value !== null && typeof value === 'object' && Object.hasOwn(value, key) ? value[key] : undefined);
 
 // What the page knows of the device before a game runs:
@@ -150,12 +154,17 @@ export function loweredSize({ on, resolution, filter, screen, scale, layer = 0 }
 //   support    page.support
 //   collected  what the diagnostics found (the speed, graphics and
 //              environment sections), or null
-//   display    { resolution, enhance }: settings.display.resolution, and the
-//              choice of "3D resolution" as the dialog shows it for this game
+//   display    { resolution, enhance, filter, layer }: settings.display's
+//              resolution, the choice of "3D resolution" as the dialog shows
+//              it for this game, the scaling filter's id, and the size the
+//              game's 3D is drawn at now by the graphics card (0: it is not;
+//              1: the speed mode; a number)
 //   lowerable  whether the picture step would make the canvas smaller now
-// Resolves to { measured, software, pace, codes, canvasOpen, speedOpen, speed }.
+// Resolves to { measured, software, pace, codes, canvasOpen, canvasCosts,
+// speedOpen, speed }.
 export function adaptFacts({ adapt, enhance, support, collected, display, lowerable }) {
   const device = own(adapt, 'device');
+  const plain = PLAIN_FILTERS.includes(own(display, 'filter') || 'nearest');
   const speed = speedModeFacts(enhance, support, collected);
   const sections = own(collected, 'sections');
   const section = Array.isArray(sections) ? sections.find((entry) => own(entry, 'id') === 'speed') : null;
@@ -168,6 +177,11 @@ export function adaptFacts({ adapt, enhance, support, collected, display, lowera
     codes: speed.codes,
     // A step is open while the setting it moves is on its default.
     canvasOpen: own(display, 'resolution') === 'auto' && lowerable === true && own(own(adapt, 'canvas'), 'on') !== true,
+    // Whether the canvas can be what the graphics thread's time goes to.
+    // Not while the graphics card draws the game's 3D and the filter is a
+    // plain one: the time is then the 3D's, which a smaller canvas does not
+    // change (seen with the speed mode on in Firefox, slowed four times).
+    canvasCosts: !(plain && own(display, 'layer') >= 1),
     speedOpen: own(enhance, 'speed') === true && own(display, 'enhance') === 'off',
     // What the device test found while the page loaded counts as the finding
     // it would be had the visitor run it from the dialog.
@@ -182,12 +196,13 @@ export function adaptFacts({ adapt, enhance, support, collected, display, lowera
 // more, or the game stands still for it a quarter of the time, at under 25
 // frames a second). Not while the game keeps a pace of its own: a game at
 // its cap of 20 frames a second gains nothing from a cheaper picture, however
-// much the picture costs.
+// much the picture costs. And not while the time is the game's 3D drawn by
+// the graphics card (adaptFacts: canvasCosts).
 function canvasWanted(facts) {
   if (!facts.canvasOpen) return { on: false, why: null };
   if (facts.software) return { on: true, why: 'software' };
   const ownPace = facts.pace === 'game' || facts.codes.includes('game-limited');
-  if (facts.measured && facts.codes.includes('graphics-bound') && !ownPace) return { on: true, why: 'graphics' };
+  if (facts.measured && facts.codes.includes('graphics-bound') && !ownPace && facts.canvasCosts !== false) return { on: true, why: 'graphics' };
   return { on: false, why: null };
 }
 

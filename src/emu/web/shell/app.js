@@ -1023,7 +1023,10 @@ async function lookAtDevice() {
   if (!adapt || !page.diag || !page.app || page.paused || page.ended || document.hidden) return;
   // The visitor's settings as they are now, and whether the picture step
   // would make the canvas smaller.
-  const choices = () => ({ resolution: settings.display.resolution, enhance: enhanceChoice().scale.id, lowerable: Boolean(surfacePlan(true).lowered) });
+  const choices = () => ({
+    resolution: settings.display.resolution, enhance: enhanceChoice().scale.id, filter: settings.display.filter, layer: chosenLayer(),
+    lowerable: Boolean(surfacePlan(true).lowered),
+  });
   // With nothing left to decide the diagnostics are not asked at all.
   const before = choices();
   const canvasOpen = before.resolution === 'auto' && before.lowerable && !adapt.canvas.on;

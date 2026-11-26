@@ -150,6 +150,16 @@ test('a look in between that says otherwise starts the count again', () => {
   // Who sets the pace is not always clear while the game waits for its picture: that counts.
   const unclear = adaptFacts({ adapt: start, enhance: null, support: gpu, collected: collected({ pace: null, codes: ['graphics-bound'] }), display, lowerable: true });
   assert.deepEqual(looks(start, unclear, 10).took.filter(Boolean), ['canvas']);
+  // The graphics card draws the game's 3D (the speed mode) and the filter is
+  // a plain one: the graphics thread's time is the 3D, and a smaller canvas
+  // would change nothing. With a shader chosen the canvas is what costs.
+  const bound3d = (filter, layer) => adaptFacts({ adapt: start, enhance: null, support: gpu, collected: collected({ pace: 'device', codes: ['graphics-bound'] }),
+    display: { ...display, filter, layer }, lowerable: true });
+  assert.equal(bound3d('nearest', 1).canvasCosts, false);
+  assert.deepEqual(looks(start, bound3d('nearest', 1), 10).took.filter(Boolean), []);
+  assert.deepEqual(looks(start, bound3d('sharp_bilinear', 2), 10).took.filter(Boolean), []);
+  assert.deepEqual(looks(start, bound3d('fsr_sharp', 1), 10).took.filter(Boolean), ['canvas']);
+  assert.deepEqual(looks(start, bound3d('nearest', 0), 10).took.filter(Boolean), ['canvas']);
   // A stretch too short to count is no look at all.
   const short = adaptFacts({ adapt: start, enhance: null, support: gpu, collected: collected({ pace: 'device', seconds: SPEED_MODE.measuredS - 1, codes: ['graphics-bound'] }), display, lowerable: true });
   assert.equal(short.measured, false);
