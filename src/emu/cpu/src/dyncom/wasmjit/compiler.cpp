@@ -377,10 +377,6 @@ namespace eka2l1::arm::wasmjit {
             L_STATE, // the address of Reg[0]: the state's fields are short offsets from it
             L_REM, // instructions the slice still has room for
             L_REM0, // what that was when the function was entered
-            L_GT0, // a page an access of the block found: its guest address,
-            L_GD0, //   and what to add to a guest address in it for the host's
-            L_GT1, // and another
-            L_GD1,
             L_I32_END,
             L_L0 = L_I32_END, // i64
             L_I64_END
@@ -388,8 +384,9 @@ namespace eka2l1::arm::wasmjit {
 
         // The module's functions: the two imported helpers (the one that
         // finds a page, the one that runs a stand-in), then the regions.
-        constexpr u32 FUNC_HELPER = 0;
+        constexpr u32 FUNC_HELPER = 0; // the host's address of a guest address that is read
         constexpr u32 FUNC_STANDIN = 1;
+        constexpr u32 FUNC_HELPER_WRITE = 2; // and of one that is written
 
         enum : std::uint8_t {
             F_N = 1,
@@ -448,23 +445,12 @@ namespace eka2l1::arm::wasmjit {
                 bool standin = false; // a stand-in is called in front of it
             };
 
-            // Pages found (settings::pages). An entry says that, from where
-            // it was made to the end of the block, locals L_GT0 + 2s and
-            // L_GD0 + 2s hold a page and its host offset; `reg` is the
-            // register whose accesses are expected in that page.
-            static constexpr int PAGE_SLOTS = 2;
-            struct page_slot {
-                int reg = -1;
-                u32 used = 0;
-            };
-
             struct snapshot {
-                page_slot pages[PAGE_SLOTS];
-                u32 page_clock;
                 std::size_t size;
                 int depth;
                 flag_state fs;
                 u32 regs_read;
+                u32 blk_loaded;
                 u32 blk_def;
                 std::uint8_t fl_used;
                 std::uint8_t fl_set;
@@ -501,10 +487,9 @@ namespace eka2l1::arm::wasmjit {
             u32 regs_read_ = 0; // registers whose value at entry the code may read
             u32 regs_written_ = 0; // registers the code may write: stored at the exit
             u32 acc_bases_ = 0; // registers an access of this block went through, unchanged since
-            page_slot pages_[PAGE_SLOTS];
-            u32 page_clock_ = 0;
             bool has_standin_ = false; // a stand-in is called: it wants every register in the state
             u32 blk_def_ = 0; // registers the block has written on every path so far
+            u32 blk_loaded_ = 0; // registers the block has loaded from the state (settings::registers 2)
             std::uint8_t fl_used_ = 0;
             std::uint8_t fl_set_ = 0;
             int in_cond_ = 0;
@@ -550,8 +535,6 @@ namespace eka2l1::arm::wasmjit {
             bool carry_into_capture(const dinst &d) const;
             bool push_shifter(const dinst &d, bool want_carry, shifter_carry &sc);
             void push_host_ptr(bool write, int k, const dinst &d);
-            void push_single_ptr(bool write, int k, const dinst &d, int base);
-            bool accessed_later(int k, int base) const;
             result gen_inst(const dinst &d, int k, const dinst *prev);
             result gen_body(const dinst &d, int k);
             result gen_dp(const dinst &d, int k);
@@ -967,6 +950,22 @@ namespace eka2l1::arm::wasmjit {
                 c.i32c(pc_value(d, word_aligned));
                 return;
             }
+            if (limits_.registers == 2) {
+                // The block's first read of a register it has not written:
+                // from the state. Inside a conditional instruction that is
+                // not "the block has it" for what follows.
+                if (!((blk_def_ | blk_loaded_) & (1U << r))) {
+                    c.get(L_STATE);
+                    c.i32_load(4 * r);
+                    c.tee(L_R0 + r);
+                    if (!in_cond_) {
+                        blk_loaded_ |= 1U << r;
+                    }
+                    return;
+                }
+                c.get(L_R0 + r);
+                return;
+            }
             if (!(blk_def_ & (1U << r))) {
                 regs_read_ |= 1U << r;
             }
@@ -977,6 +976,11 @@ namespace eka2l1::arm::wasmjit {
         // the function is left.
         void compiler::set_reg(const int r) {
             c.set(L_R0 + r);
+            if (limits_.registers != 1) {
+                c.get(L_STATE);
+                c.get(L_R0 + r);
+                c.i32_store(4 * r);
+            }
             regs_written_ |= 1U << r;
             acc_bases_ &= ~(1U << r);
             if (!in_cond_) {
@@ -1391,17 +1395,15 @@ namespace eka2l1::arm::wasmjit {
         // ---------------------------------------------------------------
 
         compiler::snapshot compiler::save() const {
-            return { { pages_[0], pages_[1] }, page_clock_, c.d.size(), c.depth, fs_, regs_read_, blk_def_, fl_used_, fl_set_, in_cond_ };
+            return { c.d.size(), c.depth, fs_, regs_read_, blk_loaded_, blk_def_, fl_used_, fl_set_, in_cond_ };
         }
 
         void compiler::restore(const snapshot &s) {
-            pages_[0] = s.pages[0];
-            pages_[1] = s.pages[1];
-            page_clock_ = s.page_clock;
             c.d.resize(s.size);
             c.depth = s.depth;
             fs_ = s.fs;
             regs_read_ = s.regs_read;
+            blk_loaded_ = s.blk_loaded;
             blk_def_ = s.blk_def;
             fl_used_ = s.fl_used;
             fl_set_ = s.fl_set;
@@ -1643,6 +1645,39 @@ namespace eka2l1::arm::wasmjit {
             const u32 bits = at_.page_bits;
             const u32 mask = (1U << bits) - 1;
 
+            const auto ask = [&]() {
+                c.i32c(at_.cpu);
+                c.get(L_A);
+                c.call(write ? FUNC_HELPER_WRITE : FUNC_HELPER);
+                c.tee(L_P);
+                c.o(op::I32_EQZ);
+                c.if_();
+                exit_at(k, d.pc, EXIT_FAULT);
+                c.end();
+                c.get(L_P);
+            };
+
+            if (limits_.page_table && at_.pages) {
+                // One load: the page's word in the runtime's table.
+                c.get(L_A);
+                c.i32c(bits);
+                c.o(op::I32_SHR_U);
+                c.i32c(3);
+                c.o(op::I32_SHL);
+                c.i32_load(at_.pages + (write ? 4 : 0));
+                c.tee(L_P);
+                c.i32c(1);
+                c.o(op::I32_AND);
+                c.if_(T_I32);
+                ask();
+                c.else_();
+                c.get(L_A);
+                c.get(L_P);
+                c.o(op::I32_ADD);
+                c.end();
+                return;
+            }
+
             c.get(L_A);
             c.i32c(bits - 4);
             c.o(op::I32_SHR_U);
@@ -1664,110 +1699,8 @@ namespace eka2l1::arm::wasmjit {
                 c.o(op::I32_ADD);
             }
             c.else_();
-            {
-                c.i32c(at_.cpu);
-                c.get(L_A);
-                c.call(FUNC_HELPER);
-                c.tee(L_P);
-                c.o(op::I32_EQZ);
-                c.if_();
-                exit_at(k, d.pc, EXIT_FAULT);
-                c.end();
-                c.get(L_P);
-            }
+            ask();
             c.end();
-        }
-
-        // Whether `d` is a single load or store through `base` with an
-        // immediate offset: the kind of access that tends to stay in the
-        // page an earlier one through the same register was in (fields of
-        // an object, slots of a stack frame, a pointer stepped along).
-        static bool single_through(const dinst &d, const int base) {
-            switch (d.idx) {
-            case IDX_LDR:
-            case IDX_LDRCOND:
-            case IDX_STR:
-            case IDX_LDRB:
-            case IDX_STRB:
-                return static_cast<int>((d.w >> 16) & 15) == base && !((d.w >> 25) & 1) && ((d.w >> 26) & 3) == 1;
-            case IDX_LDRH:
-            case IDX_STRH:
-            case IDX_LDRSB:
-            case IDX_LDRSH:
-                return static_cast<int>((d.w >> 16) & 15) == base && ((d.w >> 22) & 1);
-            default:
-                return false;
-            }
-        }
-
-        bool compiler::accessed_later(const int k, const int base) const {
-            const block &b = blocks_[cur_block_];
-            for (std::size_t i = static_cast<std::size_t>(k) + 1; i < b.count; i++) {
-                if (single_through(insts_[b.first + i], base)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // The host address of the guest address in L_A, for a single load or
-        // store whose address is `base` and an immediate offset (-1: it is
-        // not). Such an access first tries the page an earlier access of the
-        // block through the same register found: one comparison instead of
-        // the lookup. That page is still the guest's, where it was: between
-        // two instructions of a block nothing runs that could take it away
-        // (the helper only ever brings pages in), and what the lookup would
-        // answer for it now is what it answered then, since a hit asks for
-        // nothing but the entry (the helper accepts an entry of any kind).
-        void compiler::push_single_ptr(const bool write, const int k, const dinst &d, const int base) {
-            int found = -1;
-            for (int s = 0; base >= 0 && s < PAGE_SLOTS; s++) {
-                if (pages_[s].reg == base) {
-                    found = s;
-                }
-            }
-
-            if (found >= 0) {
-                c.get(L_A);
-                c.get(L_GT0 + 2 * found);
-                c.o(op::I32_XOR);
-                c.i32c(1U << at_.page_bits);
-                c.o(op::I32_LT_U);
-                c.if_(T_I32);
-                c.get(L_A);
-                c.get(L_GD0 + 2 * found);
-                c.o(op::I32_ADD);
-                c.else_();
-                push_host_ptr(write, k, d);
-                c.end();
-                pages_[found].used = ++page_clock_;
-                return;
-            }
-
-            push_host_ptr(write, k, d);
-
-            // Worth remembering when a later access of the block can use
-            // it, and only where every later instruction of the block comes
-            // after this one: not inside a conditional instruction.
-            if (base >= 0 && limits_.pages && !in_cond_ && accessed_later(k, base)) {
-                int s = 0;
-                for (int i = 1; i < PAGE_SLOTS; i++) {
-                    if (pages_[i].reg < 0 || (pages_[s].reg >= 0 && pages_[i].used < pages_[s].used)) {
-                        s = i;
-                    }
-                }
-                c.tee(L_GD0 + 2 * s);
-                c.get(L_GD0 + 2 * s);
-                c.get(L_A);
-                c.o(op::I32_SUB);
-                c.set(L_GD0 + 2 * s);
-                c.get(L_A);
-                c.i32c(~((1U << at_.page_bits) - 1));
-                c.o(op::I32_AND);
-                c.set(L_GT0 + 2 * s);
-                pages_[s].reg = base;
-                pages_[s].used = ++page_clock_;
-            }
         }
 
         result compiler::gen_dp(const dinst &d, const int k) {
@@ -2205,7 +2138,7 @@ namespace eka2l1::arm::wasmjit {
             };
 
             if (load) {
-                push_single_ptr(false, k, d, reg_offset ? -1 : rn);
+                push_host_ptr(false, k, d);
                 switch (idx) {
                 case IDX_LDRB:
                     c.i32_load8_u(0);
@@ -2242,7 +2175,7 @@ namespace eka2l1::arm::wasmjit {
                 return R_OK;
             }
 
-            push_single_ptr(true, k, d, reg_offset ? -1 : rn);
+            push_host_ptr(true, k, d);
             c.set(L_P);
             write_base();
             c.get(L_P);
@@ -2854,8 +2787,8 @@ namespace eka2l1::arm::wasmjit {
 
             // A stand-in reads and writes the state: every register goes
             // there first (and is therefore loaded at entry, see build()).
-            has_standin_ = true;
-            for (int r = 0; r < 15; r++) {
+            has_standin_ = limits_.registers == 1;
+            for (int r = 0; limits_.registers == 1 && r < 15; r++) {
                 c.get(L_STATE);
                 c.get(L_R0 + r);
                 c.i32_store(4 * r);
@@ -2911,11 +2844,9 @@ namespace eka2l1::arm::wasmjit {
             known_ = known_regs();
             fs_ = flag_state();
             blk_def_ = 0;
+            blk_loaded_ = 0;
             in_cond_ = 0;
             acc_bases_ = 0;
-            for (page_slot &slot : pages_) {
-                slot = page_slot();
-            }
             count_exit(MIX_BLOCK);
 
             const int standin = standin_at(b.pc);
@@ -3042,7 +2973,7 @@ namespace eka2l1::arm::wasmjit {
 
             // A register that is written on some path only must hold its
             // old value on the others, since the exit stores it either way.
-            const u32 regs_loaded = has_standin_ ? 0x7FFFU : (regs_read_ | regs_written_);
+            const u32 regs_loaded = limits_.registers == 2 ? 0 : has_standin_ ? 0x7FFFU : limits_.registers == 1 ? (regs_read_ | regs_written_) : regs_read_;
             for (int r = 0; r < 15; r++) {
                 if (regs_loaded & (1U << r)) {
                     pre.get(L_STATE);
@@ -3079,7 +3010,7 @@ namespace eka2l1::arm::wasmjit {
             // And after it.
             code_writer post;
             for (int r = 0; r < 15; r++) {
-                if (regs_written_ & (1U << r)) {
+                if (limits_.registers == 1 && (regs_written_ & (1U << r))) {
                     post.get(L_STATE);
                     post.get(L_R0 + r);
                     post.i32_store(4 * r);

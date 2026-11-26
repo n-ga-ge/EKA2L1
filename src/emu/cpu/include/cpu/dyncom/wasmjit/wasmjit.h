@@ -85,10 +85,19 @@ namespace eka2l1::arm::wasmjit {
         // itself, by a tail call, where the host has them; otherwise, and
         // with this off, it returns and the runtime looks the block up.
         bool link = true;
-        // Within a block, an access through a register that an earlier
-        // access went through tries the page that one found before it looks
-        // the page up.
-        bool pages = true;
+        // A load or store finds its page in the runtime's page table (one
+        // load) instead of the interpreter's TLB (a tag, a comparison and
+        // the base).
+        bool page_table = true;
+        // Where the guest's registers are while a function runs.
+        //   0  in locals for the length of the function: the ones it reads
+        //      are loaded at entry, and every write goes to the state too
+        //   1  the same, but a write goes to the state only where the
+        //      function is left
+        //   2  in the state: a block loads a register the first time it
+        //      reads it and writes every new value through, and nothing is
+        //      carried in locals from one block to the next
+        std::uint32_t registers = 1;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
@@ -140,6 +149,14 @@ namespace eka2l1::arm::wasmjit {
     struct state;
 
     void slice_begin(ARMul_State *cpu);
+
+    // The interpreter's data TLB changed: a page was put in, one was taken
+    // out, or all were. The recompiler keeps a table of its own of the pages
+    // the TLB was told of (runtime.cpp, "The page table"); these keep it
+    // true. Called after the TLB itself was changed.
+    void page_added(ARMul_State *cpu, std::uint32_t address);
+    void page_dropped(ARMul_State *cpu, std::uint32_t address);
+    void pages_dropped(ARMul_State *cpu);
     void slice_end(ARMul_State *cpu);
     void destroy(ARMul_State *cpu);
 

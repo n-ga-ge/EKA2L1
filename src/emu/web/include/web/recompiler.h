@@ -19,9 +19,9 @@ namespace eka2l1::web {
     // "batchBytes" (the most that goes into one module), "windowUs"
     // (microseconds of compiling allowed per sixtieth of a second), "link"
     // (false or 0: a compiled function returns to the runtime instead of
-    // going on in the next one by a tail call), "pages" (false or 0: every
-    // load and store looks its page up, none tries the page an earlier one
-    // of its block found), "again" (true: throw away
+    // going on in the next one by a tail call), "pageTable" (false or
+    // 0: a load or store looks its page up in the interpreter's TLB, not in
+    // the recompiler's own page table), "again" (true: throw away
     // what is compiled, so that everything is compiled anew under the limits
     // just set) and "countExits"; with
     // countExits on, GET ...?exits=1 adds "exits": how often compiled code

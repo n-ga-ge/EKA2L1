@@ -42,6 +42,12 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t page_bits;
         std::uint32_t exit_counts; // settings::count_exits: EXIT_SLOTS words
 
+        // The runtime's page table (settings::page_table), or 0: for every
+        // page of the guest's address space two words, for reading and for
+        // writing. An even word is what to add to a guest address in the
+        // page to have the host's; an odd one says to ask the helper.
+        std::uint32_t pages;
+
         // For going from one function straight to the next (settings::link):
         // the runtime's table of blocks that have code (16 bytes an entry:
         // key, address space, table slot, block number), how many there are,

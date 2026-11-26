@@ -194,14 +194,23 @@ namespace eka2l1::arm {
 
     void dyncom_core::set_tlb_page(address vaddr, std::uint8_t *ptr, prot protection) {
         mem_cache_.add(vaddr, ptr, protection);
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::page_added(state_.get(), vaddr);
+#endif
     }
 
     void dyncom_core::dirty_tlb_page(address addr) {
         mem_cache_.make_dirty(addr);
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::page_dropped(state_.get(), addr);
+#endif
     }
 
     void dyncom_core::flush_tlb() {
         mem_cache_.flush();
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::pages_dropped(state_.get());
+#endif
     }
 
     void dyncom_core::clear_instruction_cache() {
@@ -284,6 +293,9 @@ namespace eka2l1::arm {
 
         clear_instruction_cache();
         mem_cache_.flush();
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::pages_dropped(state_.get());
+#endif
     }
 #endif
 }

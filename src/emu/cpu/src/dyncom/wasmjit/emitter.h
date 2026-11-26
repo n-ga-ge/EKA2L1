@@ -256,12 +256,12 @@ namespace eka2l1::arm::wasmjit {
     };
 
     // A module of functions of the type (i32, i32) -> i32. It imports a
-    // memory as "e"."m" and two functions: "e"."h0" of that same type and
-    // "e"."h1" of the type (i32, i32, i32) -> i32; with `table`, also the
+    // memory as "e"."m" and three functions: "e"."h0" and "e"."h2" of that
+    // same type and "e"."h1" of the type (i32, i32, i32) -> i32; with `table`, also the
     // table its functions are called through, as "e"."t" (for tail calls
     // from one of them to another). Its own functions are exported as "f0",
-    // "f1", ... Function index space: h0, h1, then the functions.
-    constexpr std::uint32_t MODULE_IMPORTS = 2;
+    // "f1", ... Function index space: h0, h1, h2, then the functions.
+    constexpr std::uint32_t MODULE_IMPORTS = 3;
 
     inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs, const bool shared_memory,
         const bool table = false) {
@@ -314,7 +314,7 @@ namespace eka2l1::arm::wasmjit {
                 s.name("e");
                 s.name("h" + std::to_string(i));
                 s.u8(0x00);
-                s.uleb(i); // h0 has type 0, h1 type 1
+                s.uleb(i == 1 ? 1 : 0); // h1 has type 1, the others type 0
             }
             out.section(2, s);
         }

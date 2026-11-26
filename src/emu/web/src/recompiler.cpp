@@ -78,10 +78,11 @@ namespace eka2l1::web {
                 } else if (body["link"].is_number()) {
                     tune.link = body["link"].number() != 0;
                 }
-                if (body["pages"].is_boolean()) {
-                    tune.pages = body["pages"].boolean();
-                } else if (body["pages"].is_number()) {
-                    tune.pages = body["pages"].number() != 0;
+                take("registers", tune.registers, 0, 2);
+                if (body["pageTable"].is_boolean()) {
+                    tune.page_table = body["pageTable"].boolean();
+                } else if (body["pageTable"].is_number()) {
+                    tune.page_table = body["pageTable"].number() != 0;
                 }
                 // "again": true has everything compiled anew under the limits
                 // as they are now, so that two settings can be compared
