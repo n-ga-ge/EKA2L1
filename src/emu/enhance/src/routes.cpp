@@ -318,6 +318,7 @@ namespace eka2l1::enhance {
             { "filter", (layer_ && layer_->linear()) ? "linear" : "nearest" },
             { "flat", flat_mode_name(layer_ ? layer_->flat() : flat_mode::scaler) },
             { "composed", static_cast<std::int64_t>(layer_ ? layer_->composed() : 0) },
+            { "passed", static_cast<std::int64_t>(layer_ ? layer_->passed() : 0) },
             { "presents", static_cast<std::int64_t>(layer_ ? layer_->presents() : 0) },
             { "cachedTextures", static_cast<std::int64_t>(layer_ ? layer_->cached_textures() : 0) },
             { "textureUploads", static_cast<std::int64_t>(layer_ ? layer_->uploads() : 0) },

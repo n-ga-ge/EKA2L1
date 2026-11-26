@@ -191,6 +191,11 @@ namespace eka2l1::enhance {
         std::uint64_t frame_counter_ = 0;
         std::uint64_t dropped_draws_ = 0;
         std::vector<vertex> scratch_;
+        // The textures of the frame being captured by a hash of what names
+        // them, and the one the last draw used.
+        std::unordered_multimap<std::uint32_t, std::uint32_t> texture_index_;
+        std::int32_t last_texture_ = -1;
+        std::size_t reserve_vertices_ = 0, reserve_draws_ = 0;
 
         bool replace_ = false;
         sink *sink_ = nullptr;
@@ -220,6 +225,7 @@ namespace eka2l1::enhance {
         void run_profile(profile_hook &hook, std::uint16_t index, eval_context &ctx, kernel::process *pr,
             bool &skip, std::uint32_t &ret, bool &has_ret);
         void run_draw(profile_hook &hook, std::uint16_t index, eval_context &ctx);
+        std::int32_t texture_of(frame &f, const texture_ref &ref);
         frame &building(kernel::process *pr);
         void publish();
         void forget_frames();

@@ -25,6 +25,7 @@
 #include <common/platform.h>
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/graphics.h>
+#include <common/webdiag/waits.h>
 #endif
 
 #include <chrono>
@@ -33,6 +34,32 @@
 using namespace std::chrono_literals;
 
 namespace eka2l1::drivers {
+#if EKA2L1_PLATFORM(WEB)
+    // What a command that is waited for returns, for the account of the
+    // waits (common/webdiag/waits.h).
+    static webdiag::wait_command wait_command_of(const std::uint32_t opcode) {
+        switch (opcode) {
+        case graphics_driver_create_bitmap:
+            return webdiag::wait_command_new_bitmap;
+
+        case graphics_driver_create_texture:
+            return webdiag::wait_command_new_texture;
+
+        case graphics_driver_create_buffer:
+            return webdiag::wait_command_new_buffer;
+
+        case graphics_driver_read_bitmap:
+            return webdiag::wait_command_read_bitmap;
+
+        case graphics_driver_read_framebuffer:
+            return webdiag::wait_command_read_framebuffer;
+
+        default:
+            return webdiag::wait_command_new_other;
+        }
+    }
+#endif
+
     static int send_sync_command(graphics_driver *drv, command cmd) {
         if (!drv) {
             return -1;
@@ -52,7 +79,7 @@ namespace eka2l1::drivers {
 
 #if EKA2L1_PLATFORM(WEB)
         webdiag::graphics.sync_commands.fetch_add(webdiag::guest_thread ? 1 : 0, std::memory_order_relaxed);
-        const webdiag::timed waited(webdiag::graphics.sync_wait_us, webdiag::guest_thread);
+        const webdiag::command_wait waited(wait_command_of(cmd.opcode_));
 #endif
 
         drv->cond_.wait(ulock, [&]() { return status != -100; });

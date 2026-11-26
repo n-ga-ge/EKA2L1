@@ -76,6 +76,11 @@ namespace eka2l1::epoc::bt::web {
         std::uint32_t poll_status() const;
         void give_back_port();
 
+        /// A line of GET /v1/net/trace for this socket, under the port its
+        /// connection has, or the one it is bound to while it has none.
+        void trace(const char *op, const std::uint32_t asked, const std::int64_t arg, const std::int64_t result,
+            const std::uint8_t *data = nullptr, const std::size_t size = 0);
+
     protected:
         explicit endpoint(std::shared_ptr<stack> stk, midman_inet *midman, const std::uint16_t protocol_id);
 

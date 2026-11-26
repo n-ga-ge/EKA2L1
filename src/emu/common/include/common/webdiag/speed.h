@@ -204,20 +204,27 @@ namespace eka2l1::webdiag {
 
     inline speed_call_kinds speed_calls;
 
+    /// The same for the interpreter's hooks, told apart by the hooked address.
+    /// A table of their own: a hook that is hit tens of thousands of times a
+    /// second must not teach "quick" to the slot of a system call that waits.
+    inline speed_call_kinds speed_hooks;
+
     /// Lives for one system call: see above. `in_call` is kept for every call.
     struct speed_system_call_scope {
+        speed_call_kinds &kinds;
         speed_call_kind &kind;
         bool timed = false;
         std::uint64_t started_us = 0;
 
-        explicit speed_system_call_scope(const std::uint32_t number)
-            : kind(speed_calls.of(number)) {
+        explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls)
+            : kinds(table)
+            , kind(table.of(number)) {
             // The flag first: reading the clock takes long enough for a
             // sampler to see, and it is not the guest's code that runs then.
             // Only this thread writes the flag and the counts, so they are
             // loaded and stored, not added to under a lock.
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            timed = !kind.quick || speed_calls.pick();
+            timed = !kind.quick || kinds.pick();
 
             if (timed) {
                 started_us = speed_clock_us();

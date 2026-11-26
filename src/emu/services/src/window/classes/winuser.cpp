@@ -34,6 +34,12 @@
 #include <kernel/timing.h>
 
 #include <common/log.h>
+#include <common/platform.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/waits.h>
+#endif
+
 #include <common/time.h>
 #include <common/vecx.h>
 #include <config/config.h>
@@ -619,7 +625,36 @@ namespace eka2l1::epoc {
                 / time_spend_per_frame_us) * time_spend_per_frame_us;
 
             const std::uint64_t wait_time = next_frame_boundary - crr;
+
+#if EKA2L1_PLATFORM(WEB)
+            // The thread that drew is put to sleep until that boundary, which
+            // is what holds a client that draws as fast as it can to the
+            // screen's refresh rate. It also made every other client wait for
+            // it: a game the device cannot run at its own pace slept eight
+            // milliseconds a frame on average, and one with 20 ms of work per
+            // frame drew 30 frames a second instead of 50. A phone's window
+            // server draws when it is asked and lets the client go on.
+            //
+            // So only a client that is ahead of the screen sleeps: one whose
+            // update lands before the boundary its last one is drawn at.
+            // Having slept, its update belongs to the refresh after that
+            // boundary. A client that is late draws on without waiting; its
+            // picture still goes to the screen at the boundary, from the
+            // copy that was made of it when it was drawn.
+            const bool ahead = (next_frame_boundary <= last_draw_);
+            const bool sleeps = drawer && (ahead || !webdiag::waits.late.load(std::memory_order_relaxed));
+
+            // An update nobody sleeps for (the server's own) leaves the mark
+            // of a client that is asleep where it is.
+            if (!ahead) {
+                last_draw_ = next_frame_boundary;
+            } else if (drawer) {
+                last_draw_ = next_frame_boundary + time_spend_per_frame_us;
+            }
+#else
+            const bool sleeps = (drawer != nullptr);
             last_draw_ = next_frame_boundary;
+#endif
 
             if (crr - last_fps_sync_ >= common::microsecs_per_sec) {
                 scr->last_fps = fps_count_;
@@ -649,9 +684,12 @@ namespace eka2l1::epoc {
 
             sched->schedule(client->get_ws().get_graphics_driver(), scr, crr + wait_time);
             
-            if (drawer) {
+            if (sleeps) {
                 drawer->sleep(static_cast<std::uint32_t>(wait_time));
             }
+#if EKA2L1_PLATFORM(WEB)
+            webdiag::waits.updated(webdiag::waits.window_updates, webdiag::waits.window_update, sleeps ? wait_time : 0);
+#endif
 
             content_changed(false);
             return wait_time;

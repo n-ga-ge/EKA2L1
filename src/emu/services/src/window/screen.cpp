@@ -24,7 +24,13 @@
 #include <services/window/screen.h>
 #include <services/window/window.h>
 
+#include <common/platform.h>
 #include <common/rgb.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/waits.h>
+#endif
+
 #include <common/time.h>
 #include <config/app_settings.h>
 #include <config/config.h>
@@ -413,6 +419,15 @@ namespace eka2l1::epoc {
     }
 
     void screen::sync_screen_buffer_data(drivers::graphics_driver *driver) {
+#if EKA2L1_PLATFORM(WEB)
+        // Not on the web, unless a test asks for it: see `readback` in
+        // common/webdiag/waits.h.
+        if (!webdiag::waits.readback.load(std::memory_order_relaxed)) {
+            webdiag::waits.readbacks_left_out.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+#endif
+
         std::uint8_t *buffer_ptr = screen_buffer_ptr();
         const config::screen_mode &crrmode = current_mode();
         const std::uint32_t bits_per_pixel = epoc::get_bpp_from_display_mode(dsa_disp_mode);
@@ -519,13 +534,18 @@ namespace eka2l1::epoc {
         eka2l1::drivers::command_list retrieved = builder.retrieve_command_list();
         driver->submit_command_list(retrieved);
 
+        // What a compositor made of the screen texture is not the guest's
+        // picture any more (src/emu/enhance: the game's 3D drawn by the GPU),
+        // so it is not read back into the guest's buffer, also not at a scale
+        // of one, where the texture has the buffer's size.
+        bool composed = false;
         if (performed) {
             if (screen_compositor *const composing = compositor.load()) {
-                composing->compose_redrawn(this, driver);
+                composed = composing->compose_redrawn(this, driver);
             }
         }
 
-        if (performed && sync_screen_buffer && (display_scale_factor == 1.0f)) {
+        if (performed && !composed && sync_screen_buffer && (display_scale_factor == 1.0f)) {
             sync_screen_buffer_data(driver);
         }
 
@@ -854,7 +874,7 @@ namespace eka2l1::epoc {
         }
     }
 
-    void screen::vsync(ntimer *timing, std::uint64_t &next_vsync_us) {
+    void screen::vsync(ntimer *timing, std::uint64_t &next_vsync_us, const bool for_update) {
         const std::uint64_t tnow = common::get_current_utc_time_in_microseconds_since_epoch();
 
         std::uint64_t delta = tnow - last_vsync;
@@ -869,6 +889,29 @@ namespace eka2l1::epoc {
 
         // Skip last vsync to next frame
         last_vsync = ((tnow + microsecs_a_frame - 1) / microsecs_a_frame) * microsecs_a_frame;
+
+#if EKA2L1_PLATFORM(WEB)
+        // The rule above lets an update through that comes two refreshes
+        // after the one before, and makes one that comes between one and two
+        // refreshes after it sleep until the second: a game with 20 ms of
+        // work per frame sleeps in every other frame and draws 40 frames a
+        // second instead of 50. A phone copies the frame buffer to its
+        // screen when it is asked.
+        //
+        // What the sleep is for is that a game which updates as fast as it
+        // can gets one update per refresh, and that is all it does here:
+        // only an update that is ahead of the screen sleeps, one that lands
+        // before the refresh its predecessor belongs to. Having slept, it
+        // belongs to the refresh after. The same rule as for a window's
+        // update (canvas_base::schedule_update).
+        if (for_update && webdiag::waits.late.load(std::memory_order_relaxed)) {
+            const std::uint64_t boundary = ((tnow / microsecs_a_frame) + 1) * microsecs_a_frame;
+            const bool ahead = (boundary <= update_paced_until);
+
+            next_vsync_us = ahead ? (boundary - tnow) : 0;
+            update_paced_until = ahead ? (boundary + microsecs_a_frame) : boundary;
+        }
+#endif
 
         const std::uint64_t delta_fps = tnow - last_fps_check;
         if (delta_fps >= common::microsecs_per_sec) {

@@ -21,6 +21,11 @@
 #include <common/common.h>
 #include <common/cvt.h>
 #include <common/log.h>
+#include <common/platform.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/waits.h>
+#endif
 
 #include <kernel/kernel.h>
 #include <kernel/thread.h>
@@ -88,6 +93,9 @@ namespace eka2l1 {
             info.done_nof = epoc::notify_info(sts, requester);
             info.own_timer = this;
             timing->schedule_event_at(deadline, callback_type, static_cast<std::uint64_t>(unique_id()));
+#if EKA2L1_PLATFORM(WEB)
+            webdiag::waits.timer.add_until(deadline, timing->microseconds());
+#endif
             return true;
         }
 

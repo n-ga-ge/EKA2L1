@@ -189,6 +189,43 @@ namespace eka2l1::epoc::bt::web {
         while (events_.size() > MAX_EVENTS) {
             events_.pop_front();
         }
+
+        // In the trace too, between the reads and writes it happened among.
+        trace(op, protocol, port, 0, peer, result);
+    }
+
+    void stack::trace(const char *op, const std::uint16_t protocol, const std::uint32_t port, const std::uint32_t asked,
+        const std::int64_t arg, const std::int64_t result, const std::uint8_t *data, const std::size_t size) {
+        diagnostics::call entry;
+        entry.seq = ++calls_total_;
+        entry.us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - born_).count());
+
+        if (kern_ && !dead_) {
+            if (ntimer *timing = kern_->get_ntimer()) {
+                entry.guest_us = timing->microseconds();
+            }
+        }
+
+        entry.op = op;
+        entry.protocol = protocol;
+        entry.port = port;
+        entry.asked = asked;
+        entry.arg = arg;
+        entry.result = result;
+
+        if (data && size) {
+            entry.head_size = static_cast<std::uint8_t>(std::min(size, TRACE_HEAD));
+            std::memcpy(entry.head.data(), data, entry.head_size);
+        }
+
+        if (calls_.size() < MAX_TRACE) {
+            calls_.push_back(entry);
+        } else {
+            calls_[calls_next_] = entry;
+        }
+
+        calls_next_ = (calls_next_ + 1) % MAX_TRACE;
     }
 
     void stack::remember_given_name(const std::u16string &name) {
@@ -1497,5 +1534,13 @@ namespace eka2l1::epoc::bt::web {
         }
 
         out.events.assign(events_.begin(), events_.end());
+
+        if (out.want_calls) {
+            // Oldest first.
+            const std::size_t start = (calls_.size() < MAX_TRACE) ? 0 : calls_next_;
+            for (std::size_t i = 0; i < calls_.size(); i++) {
+                out.calls.push_back(calls_[(start + i) % calls_.size()]);
+            }
+        }
     }
 }

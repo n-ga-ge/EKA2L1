@@ -13,6 +13,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -82,6 +83,29 @@ namespace eka2l1::epoc::bt::web {
         static constexpr std::size_t MAX_NAME_SIZE = 64;
         static constexpr std::size_t MAX_QUEUED_BYTES = 8 * 1024 * 1024;
 
+        /// How long the link takes to carry anything, in microseconds: what
+        /// arrives is handed to the guest this long after the page gave it
+        /// here, in the order it came.
+        ///
+        /// A Bluetooth link between two phones is never instant: a packet
+        /// waits for its slot, crosses a serial line to the radio on each side
+        /// and passes through the stack's threads, which together took tens
+        /// of milliseconds. Two pages and a relay on one machine carry one in
+        /// a tenth of a millisecond, so an answer can be back before the
+        /// asker's next kernel tick (64 a second), and a game can break on
+        /// that. FIFA Football 2005 does: its joiner keeps only the newest
+        /// message of the host and makes its step at a tick, and its host,
+        /// when it has been waiting, makes a step straight from its receive
+        /// handler. After the long frame in which a match loads the host's
+        /// next message was back within the same tick (5.5 and 10.6 ms in the
+        /// two cases traced), the joiner made one step for two, and ended the
+        /// match with "Connection Lost" at the first thing its checksum
+        /// covered. In 8 sessions through the relay that happened 4 times.
+        ///
+        /// Ten milliseconds each way is under what a phone's link took, and
+        /// makes an answer 20 ms old at the least: later than a tick.
+        static constexpr std::int64_t TRANSIT_US = 10 * 1000;
+
     private:
         enum event_type {
             EVENT_LINK,
@@ -96,6 +120,7 @@ namespace eka2l1::epoc::bt::web {
             bool present;
             std::string name;
             std::vector<std::uint8_t> data;
+            std::chrono::steady_clock::time_point due; ///< When the drain thread may hand it on.
         };
 
         // Inbound queue. Held for a copy and a push, nothing else.
