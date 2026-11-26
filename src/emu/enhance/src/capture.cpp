@@ -259,6 +259,12 @@ namespace eka2l1::enhance {
                     forget_frames();
                     has_target_ = false;
                 }
+
+                // Its picture went with it.
+                if (keyed_process_ == ended) {
+                    keyed_ = false;
+                    keyed_process_ = nullptr;
+                }
             });
         }
 
@@ -388,6 +394,15 @@ namespace eka2l1::enhance {
         }
     }
 
+    void engine::note_keyed(kernel::process *pr, const target_ref &target, const std::uint64_t pixels) {
+        key_pixels_ += pixels;
+        if (pixels) {
+            keyed_ = true;
+            keyed_target_ = target;
+            keyed_process_ = pr;
+        }
+    }
+
     frame &engine::building(kernel::process *pr) {
         if (!current_) {
             current_ = std::make_unique<frame>();
@@ -473,7 +488,7 @@ namespace eka2l1::enhance {
             if (f.has_target) {
                 for (const auto &[first, count] : skipped_) {
                     if (first + count <= f.vertices.size()) {
-                        key_pixels_ += fill_key(pr, f.target, f.vertices.data() + first, count);
+                        note_keyed(pr, f.target, fill_key(pr, f.target, f.vertices.data() + first, count));
                     }
                 }
             }
@@ -502,6 +517,20 @@ namespace eka2l1::enhance {
             building(pr);
             run_draw(hook, index, ctx);
             break;
+
+        case KIND_RESOLVE:
+            // Once after the key colour went in: the guest's own picture is
+            // then whole again, until the next frame keys its 3D.
+            // A readback that could not be made leaves it for the next hook.
+            if (keyed_ && layer_ && layer_->enabled() && !layer_->failed() && keyed_process_ == pr) {
+                std::uint64_t written = 0;
+                if (layer_->restore_picture(pr, keyed_target_, written)) {
+                    keyed_ = false;
+                    resolves_++;
+                    resolved_pixels_ += written;
+                }
+            }
+            break;
         }
 
         // Skipping makes sense only while something shows the triangles the
@@ -526,7 +555,7 @@ namespace eka2l1::enhance {
                     if (has_end_) {
                         skipped_.emplace_back(filled_, f.vertices.size() - filled_);
                     } else {
-                        key_pixels_ += fill_key(pr, f.target, f.vertices.data() + filled_, f.vertices.size() - filled_);
+                        note_keyed(pr, f.target, fill_key(pr, f.target, f.vertices.data() + filled_, f.vertices.size() - filled_));
                     }
                 }
                 filled_ = f.vertices.size();
@@ -1111,6 +1140,9 @@ namespace eka2l1::enhance {
         has_target_ = false;
         dropped_draws_ = 0;
         key_pixels_ = 0;
+        keyed_ = false;
+        keyed_process_ = nullptr;
+        resolves_ = resolved_pixels_ = 0;
     }
 
     void engine::load_profile(const json &profile) {
@@ -1167,6 +1199,11 @@ namespace eka2l1::enhance {
                     }
                     for (const auto &[name, value] : entry["vars"].members()) {
                         hook.sets.emplace_back(names.slot(name), required_field(value, names, where + " vars." + name));
+                    }
+                } else if (kind == "resolve") {
+                    hook.kind = KIND_RESOLVE;
+                    if (hook.skip || !hook.ret.empty()) {
+                        throw api_error(400, "bad_profile", where + ": a resolve hook does not skip");
                     }
                 } else if (kind == "draw") {
                     hook.kind = KIND_DRAW;

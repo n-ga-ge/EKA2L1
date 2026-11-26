@@ -114,6 +114,25 @@ namespace eka2l1::enhance {
 
         void frame_complete(const std::shared_ptr<const frame> &completed) override;
 
+        /**
+         * The guest is about to read its own picture back: blend something
+         * over it, or copy it to keep (a pause menu over the last picture of
+         * play). Where that picture has the key colour, the 3D is only on the
+         * screen. Read the screen texture back, which holds the picture the
+         * guest presented last with the 3D in it, and write its pixels into
+         * `target` where the key colour is, at the guest's own size. It waits
+         * for the graphics thread. With the kernel lock and the capture
+         * machine's held.
+         *
+         * The screen texture holds what the guest presented last: a guest
+         * that reads its picture back before the present of the frame that
+         * keyed it was composed would get the 3D of the frame before.
+         *
+         * \returns Whether the screen was read back; `written` is the number
+         *          of pixels written.
+         */
+        bool restore_picture(kernel::process *pr, const target_ref &target, std::uint64_t &written);
+
         float screen_scale(epoc::screen *scr, float usual) override;
         bool compose(epoc::screen *scr, drivers::graphics_driver *driver, kernel_system *kern) override;
         bool compose_redrawn(epoc::screen *scr, drivers::graphics_driver *driver) override;
