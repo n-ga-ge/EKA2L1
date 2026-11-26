@@ -72,6 +72,8 @@ namespace eka2l1::arm::wasmjit {
         std::vector<entry> entries;
         std::uint32_t entry_blk = 0;
         std::uint32_t insts = 0;
+        // The 4 KB pages of guest code it was made from.
+        std::vector<std::uint32_t> pages;
     };
 
     // Compiles the region that starts at the block `key` (its address, with

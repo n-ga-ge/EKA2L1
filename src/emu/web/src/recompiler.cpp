@@ -31,6 +31,7 @@ namespace eka2l1::web {
             { "failed", number(c.failed) },
             { "deferred", number(c.deferred) },
             { "flushes", number(c.flushes) },
+            { "forgotten", number(c.forgotten) },
             { "entries", number(c.calls) },
             { "chained", number(c.chained) },
             { "instructions", number(c.insts) },
@@ -79,11 +80,6 @@ namespace eka2l1::web {
                     tune.link = body["link"].number() != 0;
                 }
                 take("registers", tune.registers, 0, 2);
-                if (body["selfLoops"].is_boolean()) {
-                    tune.self_loops = body["selfLoops"].boolean();
-                } else if (body["selfLoops"].is_number()) {
-                    tune.self_loops = body["selfLoops"].number() != 0;
-                }
                 if (body["directState"].is_boolean()) {
                     tune.direct_state = body["directState"].boolean();
                 } else if (body["directState"].is_number()) {

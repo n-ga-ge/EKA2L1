@@ -479,7 +479,6 @@ namespace eka2l1::arm::wasmjit {
 
             code_writer c;
             int link_label_ = 0;
-            int self_label_ = -1; // the running block's own loop, when it has one
             int exit_label_ = 0;
             int head_label_ = 0;
             int cur_block_ = 0;
@@ -550,7 +549,6 @@ namespace eka2l1::arm::wasmjit {
             int standin_at(u32 pc);
             void gen_standin(const block &b, int standin);
             void gen_block(int index);
-            void gen_block_body(int index, int standin);
         };
 
         // ---------------------------------------------------------------
@@ -1298,7 +1296,6 @@ namespace eka2l1::arm::wasmjit {
                 c.br_label(blocks_[to].label);
                 return;
             }
-            const bool self = to == cur_block_ && self_label_ >= 0;
 
             // Backwards, round the loop, unless the processor was told to
             // stop meanwhile: another thread does that by setting the budget
@@ -1312,10 +1309,6 @@ namespace eka2l1::arm::wasmjit {
             c.br_label(exit_label_);
             c.end();
 
-            if (self) {
-                c.br_label(self_label_);
-                return;
-            }
             c.i32c(static_cast<u32>(to));
             c.set(L_BLK);
             c.br_label(head_label_);
@@ -2869,29 +2862,6 @@ namespace eka2l1::arm::wasmjit {
             count_exit(MIX_BLOCK);
 
             const int standin = standin_at(b.pc);
-
-            // A block that ends with a branch to its own start (a loop of
-            // one block: a copy, a fill, a search) gets a loop of its own, so
-            // that the branch is a plain jump and not a trip round the
-            // dispatcher. Not with a stand-in in front, which every entry
-            // must pass.
-            self_label_ = -1;
-            if (limits_.self_loops && standin < 0 && b.count) {
-                const dinst &last = insts_[b.first + b.count - 1];
-                const flow f = classify(last, b.count > 1 ? &insts_[b.first + b.count - 2] : nullptr);
-                if (f.has_target && f.target == key_of(b.pc, b.thumb)) {
-                    self_label_ = c.loop();
-                }
-            }
-            gen_block_body(index, standin);
-            if (self_label_ >= 0) {
-                c.end();
-                self_label_ = -1;
-            }
-        }
-
-        void compiler::gen_block_body(const int index, const int standin) {
-            block &b = blocks_[index];
             if (standin >= 0) {
                 gen_standin(b, standin);
                 b.standin = true;
@@ -3176,6 +3146,14 @@ namespace eka2l1::arm::wasmjit {
 
             out.entry_blk = static_cast<u32>(entry);
             out.insts = max_pass_;
+            out.pages.clear();
+            for (const dinst &d : insts_) {
+                for (const u32 page : { d.pc >> 12, (d.pc + d.size - 1) >> 12 }) {
+                    if (std::find(out.pages.begin(), out.pages.end(), page) == out.pages.end()) {
+                        out.pages.push_back(page);
+                    }
+                }
+            }
             out.entries.clear();
             for (int i = 0; i < count; i++) {
                 if (blocks_[i].compiled || blocks_[i].standin) {

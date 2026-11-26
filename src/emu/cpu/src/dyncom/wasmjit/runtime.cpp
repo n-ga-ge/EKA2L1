@@ -39,6 +39,7 @@
 #include <cpu/arm_interface.h>
 #include <cpu/dyncom/standin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -165,7 +166,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t g_exit_counts[EXIT_SLOTS];
 
         // The counters as other threads may read them.
-        std::atomic<std::uint64_t> g_published[14];
+        std::atomic<std::uint64_t> g_published[15];
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
             return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * MAP_ASID_MIX)) & (MAP_SIZE - 1);
@@ -258,6 +259,16 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t linked = 0;
         std::vector<std::uint32_t> free_slots;
         std::vector<std::uint32_t> used_slots;
+
+        // What each live function was made from, for throwing away the ones
+        // made from code that changed (forget_code): its pages, and the
+        // blocks it put into the map (an address space and key each).
+        struct function_info {
+            std::vector<std::uint32_t> pages;
+            std::vector<std::uint64_t> keys;
+        };
+        std::unordered_map<std::uint32_t, function_info> functions; // by table slot
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> functions_by_page;
 
         // The page table: for every page of the guest's address space a word
         // for reading and one for writing. PAGE_ASK (odd) sends generated
@@ -379,6 +390,8 @@ namespace eka2l1::arm::wasmjit {
                 free_slots.insert(free_slots.end(), used_slots.rbegin(), used_slots.rend());
                 used_slots.clear();
             }
+            functions.clear();
+            functions_by_page.clear();
             clear_map();
             asked = 0;
             window_spent = 0;
@@ -388,9 +401,9 @@ namespace eka2l1::arm::wasmjit {
         }
 
         void publish() {
-            const std::uint64_t values[14] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
-                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained };
-            for (int i = 0; i < 14; i++) {
+            const std::uint64_t values[15] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
+                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained, n.forgotten };
+            for (int i = 0; i < 15; i++) {
                 g_published[i].store(values[i], std::memory_order_relaxed);
             }
             published_regions = n.regions;
@@ -425,8 +438,8 @@ namespace eka2l1::arm::wasmjit {
 
     counters totals() {
         counters c;
-        std::uint64_t v[14];
-        for (int i = 0; i < 14; i++) {
+        std::uint64_t v[15];
+        for (int i = 0; i < 15; i++) {
             v[i] = g_published[i].load(std::memory_order_relaxed);
         }
         c.regions = v[0];
@@ -443,6 +456,7 @@ namespace eka2l1::arm::wasmjit {
         c.insts = v[11];
         c.modules = v[12];
         c.chained = v[13];
+        c.forgotten = v[14];
         return c;
     }
 
@@ -560,9 +574,7 @@ namespace eka2l1::arm::wasmjit {
             // go, and with them their headers, which is what says that a
             // block has compiled code. The functions follow when the
             // generation is next compared.
-            cpu->instruction_cache.clear();
-            cpu->trans_cache_buf_top = 0;
-            cpu->flush_block_l1_cache();
+            cpu->forget_all_blocks();
         }
 
         g_threshold = g_settings.threshold ? g_settings.threshold : 1;
@@ -614,6 +626,67 @@ namespace eka2l1::arm::wasmjit {
                 j->pages_set.push_back(page);
             }
         }
+    }
+
+    void forget_code(ARMul_State *cpu, const std::uint32_t first_page, const std::uint32_t last_page) {
+        state *j = cpu->jit_state;
+        if (!j) {
+            return;
+        }
+        // The function table is the owning thread's, and the functions of an
+        // earlier generation are all thrown away anyway (sync): either way
+        // the generation change that follows does it all.
+        if (!pthread_equal(j->owner, pthread_self()) || j->gen != cpu->trans_gen) {
+            return;
+        }
+
+        std::vector<std::uint32_t> slots;
+        for (std::uint32_t page = first_page; page <= last_page; page++) {
+            const auto it = j->functions_by_page.find(page);
+            if (it != j->functions_by_page.end()) {
+                slots.insert(slots.end(), it->second.begin(), it->second.end());
+            }
+        }
+        std::sort(slots.begin(), slots.end());
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+
+        for (const std::uint32_t slot : slots) {
+            const auto it = j->functions.find(slot);
+            if (it == j->functions.end()) {
+                continue;
+            }
+            for (const std::uint64_t wide_key : it->second.keys) {
+                j->drop(wide_key);
+                // An interpreter block that is kept (its code did not change)
+                // and was sent to this function counts towards a function of
+                // its own again.
+                const std::uint32_t key = static_cast<std::uint32_t>(wide_key);
+                const std::uint64_t block_key = (wide_key & 0xFFFFFFFF00000000ULL) | (key & ~1U);
+                const auto block = cpu->instruction_cache.find(block_key);
+                if (block != cpu->instruction_cache.end()) {
+                    block_header *h = reinterpret_cast<block_header *>(&cpu->trans_cache_buf[block->second - sizeof(block_header)]);
+                    if (h->fn == (HEADER_COMPILED | slot)) {
+                        h->fn = 0;
+                    }
+                }
+            }
+            for (const std::uint32_t page : it->second.pages) {
+                std::vector<std::uint32_t> &list = j->functions_by_page[page];
+                list.erase(std::remove(list.begin(), list.end(), slot), list.end());
+                if (list.empty()) {
+                    j->functions_by_page.erase(page);
+                }
+            }
+            j->functions.erase(it);
+            j->used_slots.erase(std::remove(j->used_slots.begin(), j->used_slots.end(), slot), j->used_slots.end());
+            eka2l1_wasmjit_js_release(&slot, 1);
+            j->free_slots.push_back(slot);
+            j->n.live--;
+            j->n.forgotten++;
+        }
+
+        // The interpreter moves its generation on next: that is this, seen.
+        j->gen = cpu->trans_gen + 1;
     }
 
     void page_added(ARMul_State *cpu, const std::uint32_t address) {
@@ -724,6 +797,7 @@ namespace eka2l1::arm::wasmjit {
             std::uint32_t entry_blk;
             std::uint32_t slot;
             std::vector<std::uint64_t> added; // what it put into the map
+            std::vector<std::uint32_t> pages;
         };
         std::vector<member> members;
         std::vector<module_function> functions;
@@ -748,7 +822,7 @@ namespace eka2l1::arm::wasmjit {
                 return false;
             }
 
-            member m{ header, key, space, r.entry_blk, slot, {} };
+            member m{ header, key, space, r.entry_blk, slot, {}, std::move(r.pages) };
             for (const region::entry &e : r.entries) {
                 if (j->put(e.key, space, slot, e.blk)) {
                     m.added.push_back(state::wide(e.key, space));
@@ -814,8 +888,15 @@ namespace eka2l1::arm::wasmjit {
             m.header->fn = HEADER_NEVER;
             j->n.failed++;
         };
-        const auto link = [&](const member &m) {
+        const auto link = [&](member &m) {
             j->used_slots.push_back(m.slot);
+            for (const std::uint32_t page : m.pages) {
+                j->functions_by_page[page].push_back(m.slot);
+            }
+            state::function_info &info = j->functions[m.slot];
+            info.pages = std::move(m.pages);
+            info.keys = m.added;
+            info.keys.push_back(state::wide(m.key, m.asid)); // its own header points at it too
             m.header->fn = HEADER_COMPILED | m.slot;
             m.header->blk = m.entry_blk;
             j->n.regions++;
@@ -824,7 +905,7 @@ namespace eka2l1::arm::wasmjit {
 
         bool first_linked = first;
         if (load(0, members.size())) {
-            for (const member &m : members) {
+            for (member &m : members) {
                 link(m);
             }
         } else {

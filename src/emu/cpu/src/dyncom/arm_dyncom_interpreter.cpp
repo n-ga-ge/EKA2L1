@@ -2018,6 +2018,9 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
     };
 
     cpu->instruction_cache[cpu->make_instruction_cache_key(pc_start)] = bb_start;
+#if EKA2L1_DYNCOM_WASMJIT
+    cpu->note_block(cpu->make_instruction_cache_key(pc_start), pc_start);
+#endif
 
     return KEEP_GOING;
 }
@@ -2044,6 +2047,9 @@ static int InterpreterTranslateSingle(ARMul_State *cpu, std::size_t &bb_start, s
     }
 
     cpu->instruction_cache[cpu->make_instruction_cache_key(pc_start)] = bb_start;
+#if EKA2L1_DYNCOM_WASMJIT
+    cpu->note_block(cpu->make_instruction_cache_key(pc_start), pc_start);
+#endif
 
     return KEEP_GOING;
 }
@@ -2844,9 +2850,7 @@ DISPATCH : {
             // largest possible single basic block (capped at one page).
             constexpr std::size_t TRANS_CACHE_FLUSH_RESERVE = 2 * 1024 * 1024;
             if (cpu->trans_cache_buf_top + TRANS_CACHE_FLUSH_RESERVE > TRANS_CACHE_SIZE) {
-                cpu->instruction_cache.clear();
-                cpu->trans_cache_buf_top = 0;
-                cpu->flush_block_l1_cache();
+                cpu->forget_all_blocks();
 #if EKA2L1_PLATFORM(WEB)
                 eka2l1::webdiag::speed.cache_flushes.fetch_add(1, std::memory_order_relaxed);
 #endif

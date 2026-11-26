@@ -101,9 +101,6 @@ namespace eka2l1::arm::wasmjit {
         // The processor state is addressed by a constant, not through a
         // local that holds its address.
         bool direct_state = true;
-        // A block that branches to its own start is a loop of its own in
-        // the function, and that branch does not go round the dispatcher.
-        bool self_loops = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
@@ -140,7 +137,8 @@ namespace eka2l1::arm::wasmjit {
         std::uint64_t failed = 0; // modules the host rejected
         std::uint64_t deferred = 0; // compilations put off because enough time went into compiling just then
         std::uint64_t flushes = 0;
-        std::uint64_t live = 0; // functions in the table now
+        std::uint64_t live = 0;
+        std::uint64_t forgotten = 0; // functions thrown away because the code they came from changed // functions in the table now
         std::uint64_t calls = 0; // entries from the interpreter
         std::uint64_t chained = 0; // steps from one compiled function straight to the next
         std::uint64_t insts = 0; // guest instructions run in compiled code
@@ -160,6 +158,13 @@ namespace eka2l1::arm::wasmjit {
     // out, or all were. The recompiler keeps a table of its own of the pages
     // the TLB was told of (runtime.cpp, "The page table"); these keep it
     // true. Called after the TLB itself was changed.
+    // Guest code in the 4 KB pages first_page to last_page changed: every
+    // compiled function made from code in them goes, the rest stays, and
+    // the generation the interpreter is about to move on by one is taken as
+    // seen. Called before the interpreter forgets its blocks there and moves
+    // its generation on.
+    void forget_code(ARMul_State *cpu, std::uint32_t first_page, std::uint32_t last_page);
+
     void page_added(ARMul_State *cpu, std::uint32_t address);
     void page_dropped(ARMul_State *cpu, std::uint32_t address);
     void pages_dropped(ARMul_State *cpu);
