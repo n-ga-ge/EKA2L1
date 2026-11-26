@@ -13,6 +13,7 @@ namespace eka2l1::web {
     void net_setup();
 
     /// Answers GET /v1/net, the state of the link and of the guest's Bluetooth
-    /// stack. Returns false for every other request.
+    /// stack, and GET /v1/net/trace, the guest's last socket calls. Returns
+    /// false for every other request.
     bool net_route(const control::request &req, control::response &res);
 }

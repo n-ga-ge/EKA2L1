@@ -123,6 +123,11 @@ namespace eka2l1::epoc::bt::web {
         , packets_(protocol_id == L2CAP_PROTOCOL_ID) {
     }
 
+    void endpoint::trace(const char *op, const std::uint32_t asked, const std::int64_t arg, const std::int64_t result,
+        const std::uint8_t *data, const std::size_t size) {
+        stack_->trace(op, protocol_id_, channel_ ? channel_->port : port_, asked, arg, result, data, size);
+    }
+
     void endpoint::give_back_port() {
         // The midman goes when its server does, which can be before the sockets
         // of a session; the stack knows (shutdown() runs in its destructor).
@@ -414,11 +419,14 @@ namespace eka2l1::epoc::bt::web {
         const std::lock_guard<std::mutex> guard(stack_->lock());
 
         if (!channel_) {
+            trace("send", size, 0, epoc::error_not_ready);
             info.complete(epoc::error_not_ready);
             return;
         }
 
         const int error = stack_->send(*channel_, data, size);
+        trace("send", size, 0, (error == epoc::error_none) ? static_cast<std::int64_t>(size) : static_cast<std::int64_t>(error),
+            data, size);
         if (error == epoc::error_none) {
             if (sent) {
                 *sent = size;
@@ -435,11 +443,14 @@ namespace eka2l1::epoc::bt::web {
         const std::lock_guard<std::mutex> guard(stack_->lock());
 
         if (!receive_.info.empty()) {
+            trace("recv", size, flags, epoc::error_in_use);
             info.complete(epoc::error_in_use);
             return;
         }
 
         if (!channel_ || (channel_->state == channel::STATE_CONNECTING)) {
+            trace("recv", size, flags, epoc::error_not_ready);
+
             if (done) {
                 done(epoc::error_not_ready);
             }
@@ -447,6 +458,8 @@ namespace eka2l1::epoc::bt::web {
             info.complete(epoc::error_not_ready);
             return;
         }
+
+        trace("recv", size, flags, static_cast<std::int64_t>(channel_->rx_queued));
 
         if (!packets_ && (size == 0)) {
             if (received) {
@@ -457,6 +470,7 @@ namespace eka2l1::epoc::bt::web {
                 done(0);
             }
 
+            trace("recv-done", 0, epoc::error_none, 0);
             info.complete(epoc::error_none);
             return;
         }
@@ -558,6 +572,9 @@ namespace eka2l1::epoc::bt::web {
             return;
         }
 
+        // Both: a read that the end of the connection cut short has bytes and an error.
+        trace("recv-done", request.size, code, static_cast<std::int64_t>(length), request.data, length);
+
         if (request.received) {
             *request.received = static_cast<std::uint32_t>(reported);
         }
@@ -593,6 +610,8 @@ namespace eka2l1::epoc::bt::web {
 
     void endpoint::ep_cancel_receive() {
         const std::lock_guard<std::mutex> guard(stack_->lock());
+
+        trace("recv-cancel", 0, 0, receive_.info.empty() ? 0 : 1);
 
         if (!receive_.info.empty()) {
             finish_receive(epoc::error_cancel, 0, 0);
@@ -721,6 +740,8 @@ namespace eka2l1::epoc::bt::web {
     bool endpoint::ep_get_option(const std::uint32_t option_id, const std::uint32_t option_family, std::uint8_t *buffer,
         const std::size_t avail_size, std::size_t &result) {
         if (option_family != epoc::socket::SOCKET_OPTION_FAMILY_BASE) {
+            const std::lock_guard<std::mutex> guard(stack_->lock());
+            trace("getopt", option_id, option_family, -1);
             return false;
         }
 
@@ -752,8 +773,11 @@ namespace eka2l1::epoc::bt::web {
                 break;
 
             default:
+                trace("getopt", option_id, option_family, -1);
                 return false;
             }
+
+            trace("getopt", option_id, option_family, value);
         }
 
         if (!buffer || (avail_size < sizeof(value))) {
@@ -768,13 +792,16 @@ namespace eka2l1::epoc::bt::web {
     }
 
     bool endpoint::ep_set_option(const std::uint32_t option_id, const std::uint32_t option_family) {
+        const std::lock_guard<std::mutex> guard(stack_->lock());
+
         if ((option_family != epoc::socket::SOCKET_OPTION_FAMILY_BASE)
             || ((option_id != epoc::socket::SOCKET_OPTION_ID_NON_BLOCKING_IO)
                 && (option_id != epoc::socket::SOCKET_OPTION_ID_BLOCKING_IO))) {
+            trace("setopt", option_id, option_family, -1);
             return false;
         }
 
-        const std::lock_guard<std::mutex> guard(stack_->lock());
+        trace("setopt", option_id, option_family, 0);
         non_blocking_ = (option_id == epoc::socket::SOCKET_OPTION_ID_NON_BLOCKING_IO);
 
         return true;
@@ -782,8 +809,15 @@ namespace eka2l1::epoc::bt::web {
 
     bool endpoint::ep_ioctl(const std::uint32_t command, epoc::notify_info &info, std::uint8_t *buffer,
         const std::size_t available_size, const std::size_t max_buffer_size, const std::uint32_t level) {
-        if ((level != epoc::socket::SOCKET_IOCTL_LEVEL_BASE)
-            || (command != epoc::socket::SOCKET_IOCTL_LEVEL_BASE_COMMAND_SELECT)) {
+        const bool ours = (level == epoc::socket::SOCKET_IOCTL_LEVEL_BASE)
+            && (command == epoc::socket::SOCKET_IOCTL_LEVEL_BASE_COMMAND_SELECT);
+
+        {
+            const std::lock_guard<std::mutex> guard(stack_->lock());
+            trace("ioctl", command, level, ours ? 0 : -1, buffer, available_size);
+        }
+
+        if (!ours) {
             return false;
         }
 

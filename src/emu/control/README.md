@@ -152,6 +152,36 @@ shows what the emulator makes of them:
 | `totals` | `framesIn`, `framesOut` (since the page loaded), and for the running guest `badFrames`, `seqErrors`, `connectsIn`, `connectsOut`, `refused`, `inquiries`, `selections`, `sdpQueries`. |
 | `events[]` | The last 32 operations: `ms` (since the guest started), `op` (`bind`, `listen`, `unlisten`, `accept`, `incoming`, `connect`, `send`, `shutdown`, `close`, `inquiry`, `select`, `sdp-connect`, `sdp-query`, `set-name`, `acl-disconnect` (the guest dropped the link to a device; `peer` 0 for an address nobody has), `acl-down` (the other guest dropped it), `link-up`, `link-down`, `peer-join`, `peer-announce`, `peer-leave`, `overflow`), `protocol`, `port`, `peer` and `result`, a Symbian error code (0 is success, -36 a lost connection or a dropped link, -34 nobody to connect to, -25 the other side closed, -1 no link to drop). |
 
+`GET /v1/net/trace` is the guest's last 4096 socket calls on its Bluetooth
+sockets, with the events above among them, oldest first, as text. The
+counters say that bytes crossed; this says when the guest asked for them and
+when it got them, which is what a game that runs in step with the other
+player's depends on. One line each:
+
+```text
+<n> <host us> <guest us> <op> <protocol> <port> <asked> <arg> <result> <first bytes in hex>
+```
+
+`n` counts the calls since the guest's Bluetooth stack was made. Both times
+are microseconds: the host's since then, and the guest's own clock.
+`protocol` is `-` where an event has none, and `port` is the port of the
+socket's connection, or the one it is bound to while it has none.
+
+| `op` | `asked` | `arg` | `result` |
+|---|---|---|---|
+| `send` | bytes | 0 | bytes sent, or the error; the bytes follow (the first 40) |
+| `recv` | the buffer's size | the flags of the call | bytes that were queued at that moment, or the error of a read refused at once |
+| `recv-done` | the buffer's size | the code the read completed with | bytes read; they follow |
+| `recv-cancel` | 0 | 0 | 1 when a read was pending |
+| `getopt` | the option | its level | the value, or -1 where the inet base class answers |
+| `setopt`, `ioctl` | the option or command | its level | 0, or -1 where the inet base class answers; an ioctl's argument follows |
+| an event's `op` | 0 | the peer | the event's result |
+
+`?after=<n>` leaves out the lines up to that one and `?max=<count>` stops
+after so many, so a long trace can be taken in pieces and a later call can
+continue where the last one ended. An `after` beyond the newest line (the
+guest was started again) gives the whole trace.
+
 ## Looking into the guest, and enhancement profiles
 
 These routes are served by `src/emu/enhance` on every frontend that links
