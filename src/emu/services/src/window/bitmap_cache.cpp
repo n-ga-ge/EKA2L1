@@ -40,6 +40,7 @@
 
 #include <common/buffer.h>
 #include <common/log.h>
+#include <common/platform.h>
 #include <common/runlen.h>
 #include <common/time.h>
 
@@ -76,6 +77,44 @@ namespace eka2l1::epoc {
         std::fill(hashes.begin(), hashes.end(), 0);
     }
 
+    // How many textures are kept to be handed out again, and how many pixels they may hold
+    // together (a megapixel is 4 MB of video memory). A window keeps up to twenty drawings
+    // made outside a redraw, each with its own version of the bitmap, and gives up nine of
+    // them at once when it merges them (gdi_store_command_collection), so the spares must
+    // hold that many for the next frames to find one. Only a build whose graphics thread is
+    // slow to answer keeps any: elsewhere a new texture costs less than the bookkeeping.
+#if EKA2L1_PLATFORM(WEB)
+    static constexpr std::size_t MAX_SPARE_TEXTURES = 24;
+#else
+    static constexpr std::size_t MAX_SPARE_TEXTURES = 0;
+#endif
+    static constexpr std::uint64_t MAX_SPARE_PIXELS = 2 * 1024 * 1024;
+
+    static std::uint64_t pixel_count(const eka2l1::vec2 &size) {
+        return static_cast<std::uint64_t>(std::max(size.x, 0)) * static_cast<std::uint64_t>(std::max(size.y, 0));
+    }
+
+    drivers::handle bitmap_cache::acquire_texture(drivers::graphics_driver *driver, const eka2l1::vec2 &size,
+        const std::uint32_t bpp, const bool target) {
+        const texture_kind wanted{ size, bpp, target };
+
+        for (auto spare = spares_.begin(); spare != spares_.end(); ++spare) {
+            const auto known = acquired_.find(*spare);
+            if ((known != acquired_.end()) && (known->second == wanted)) {
+                const drivers::handle texture = *spare;
+                spares_.erase(spare);
+                spare_pixels_ -= pixel_count(size);
+                return texture;
+            }
+        }
+
+        const drivers::handle texture = drivers::create_bitmap(driver, size, bpp);
+        if (texture && MAX_SPARE_TEXTURES) {
+            acquired_[texture] = wanted;
+        }
+        return texture;
+    }
+
     void bitmap_cache::clean(drivers::graphics_driver *drv) {
         if (!drv) {
             return;
@@ -88,11 +127,21 @@ namespace eka2l1::epoc {
                 texture_snapshots[i].reset();
             } else if (driver_textures[i]) {
                 builder.destroy_bitmap(driver_textures[i]);
+                acquired_.erase(driver_textures[i]);
             }
             driver_textures[i] = 0;
         }
 
         flush_retired(builder);
+
+        for (const auto &kept : { &spares_, &resting_ }) {
+            for (const auto spare : *kept) {
+                builder.destroy_bitmap(spare);
+                acquired_.erase(spare);
+            }
+            kept->clear();
+        }
+        spare_pixels_ = 0;
         eka2l1::drivers::command_list retrieved = builder.retrieve_command_list();
         drv->submit_command_list(retrieved);
     }
@@ -107,9 +156,33 @@ namespace eka2l1::epoc {
     }
 
     void bitmap_cache::flush_retired(drivers::graphics_command_builder &builder) {
+        // What was given up by the flush before is spare from now on: the list that flush
+        // wrote into has been handed to the driver since, with every draw that used these
+        // textures in it or before it, so an upload to one or a clear of one comes after.
+        for (const auto handle : resting_) {
+            spares_.push_back(handle);
+            spare_pixels_ += pixel_count(acquired_[handle].size);
+
+            while ((spares_.size() > MAX_SPARE_TEXTURES) || (spare_pixels_ > MAX_SPARE_PIXELS)) {
+                const drivers::handle oldest = spares_.front();
+                spare_pixels_ -= pixel_count(acquired_[oldest].size);
+                builder.destroy_bitmap(oldest);
+                acquired_.erase(oldest);
+                spares_.erase(spares_.begin());
+            }
+        }
+        resting_.clear();
+
         const std::lock_guard<std::mutex> lock(retired_->mutex);
         for (const auto handle : retired_->handles) {
-            builder.destroy_bitmap(handle);
+            const auto known = acquired_.find(handle);
+
+            if ((known == acquired_.end()) || (pixel_count(known->second.size) > MAX_SPARE_PIXELS)) {
+                builder.destroy_bitmap(handle);
+                acquired_.erase(handle);
+            } else {
+                resting_.push_back(handle);
+            }
         }
         retired_->handles.clear();
     }
@@ -398,7 +471,7 @@ namespace eka2l1::epoc {
                 retired_->handles.push_back(driver_textures[idx]);
             }
 
-            driver_textures[idx] = drivers::create_bitmap(driver, bmp->header_.size_pixels, suit_bpp);
+            driver_textures[idx] = acquire_texture(driver, bmp->header_.size_pixels, suit_bpp);
             if (snapshot) {
                 texture_snapshots[idx] = retain_texture(driver_textures[idx]);
             }

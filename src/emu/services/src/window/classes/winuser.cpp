@@ -1397,7 +1397,8 @@ namespace eka2l1::epoc {
         const drivers::filter_option filter = client->get_ws().get_kernel_system()->get_config()->nearest_neighbor_filtering
             ? drivers::filter_option::nearest : drivers::filter_option::linear;
 
-        const drivers::handle texture = drivers::create_bitmap(driver, pixel_size, 32);
+        // Cleared below before anything is drawn with it, so a spare one will do.
+        const drivers::handle texture = bcache->acquire_texture(driver, pixel_size, 32, true);
         if (!texture) {
             return nullptr;
         }
