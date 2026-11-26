@@ -402,6 +402,7 @@ if (EKA2L1_WEB)
                 include/services/bluetooth/protocols/web/midman_web.h
                 include/services/bluetooth/protocols/web/overall_web.h
                 include/services/bluetooth/protocols/web/resolver_web.h
+                include/services/bluetooth/protocols/web/sdp_system.h
                 include/services/bluetooth/protocols/web/sdp_web.h
                 include/services/bluetooth/protocols/web/socket_web.h
                 include/services/bluetooth/protocols/web/stack.h
@@ -409,6 +410,7 @@ if (EKA2L1_WEB)
                 src/bluetooth/protocols/web/midman_web.cpp
                 src/bluetooth/protocols/web/overall_web.cpp
                 src/bluetooth/protocols/web/resolver_web.cpp
+                src/bluetooth/protocols/web/sdp_system.cpp
                 src/bluetooth/protocols/web/sdp_web.cpp
                 src/bluetooth/protocols/web/socket_web.cpp
                 src/bluetooth/protocols/web/stack.cpp)

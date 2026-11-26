@@ -30,6 +30,7 @@
 #include <common/thread.h>
 #include <config/config.h>
 #include <common/upnp.h>
+#include <utils/err.h>
 
 namespace eka2l1::epoc::bt {
     bool midman_inet::should_upnp_apply_to_port() {
@@ -645,6 +646,13 @@ lookup:
         }
 
         return static_cast<std::uint16_t>(offset + 1);
+    }
+
+    int midman_inet::disconnect_acl(const device_address &addr, const std::uint8_t reason) {
+        // Each connection here is a TCP socket of its own, with no link under
+        // them that could be dropped: the guest's sockets close one by one.
+        LOG_WARN(SERVICE_BLUETOOTH, "Disconnecting all ACL at specfic address not yet implemented! Stubbing it.");
+        return epoc::error_none;
     }
 
     void midman_inet::ref_port(const std::uint16_t virtual_port) {

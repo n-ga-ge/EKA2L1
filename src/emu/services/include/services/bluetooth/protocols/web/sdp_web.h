@@ -3,6 +3,7 @@
 #pragma once
 
 #include <services/bluetooth/protocols/sdp/sdp_inet.h>
+#include <services/bluetooth/protocols/web/sdp_system.h>
 #include <services/bluetooth/protocols/web/stack.h>
 
 #include <memory>
@@ -16,14 +17,22 @@ namespace eka2l1::epoc::bt::web {
      * server and builds the answers. This asks it: the queries are built by
      * the inet class, and each PDU travels as one packet of a channel to
      * (L2CAP, 1) on the peer, where upstream opens a TCP connection.
+     *
+     * One thing is added to what the other phone answers: the service record
+     * an N-Gage has of its own before any game registers one (sdp_system.h).
      */
     class sdp_web_net_database : public sdp_inet_net_database, public channel_owner {
     private:
         std::shared_ptr<stack> stack_;
         std::shared_ptr<channel> channel_;
 
+        /// The search that is on its way to the other phone, for its answer.
+        sdp_system::search asked_;
+
         void handle_response(const std::uint8_t *buffer, const std::size_t size);
         void finish_query(const std::uint8_t *param, const std::uint32_t param_len);
+        void answer_from_system_record(const std::uint32_t type, const std::uint8_t *params, const std::size_t size,
+            epoc::des8 *result_buffer, epoc::notify_info &complete_info);
 
     protected:
         void handle_connect_query(const char *record_buf, const std::uint32_t record_size) override;
