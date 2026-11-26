@@ -63,6 +63,19 @@ namespace eka2l1::enhance {
 
         double eval(eval_context &ctx) const;
 
+        /**
+         * The same value, worked out by walking the expression as it was
+         * written. `eval` runs a program made from it, which is several times
+         * faster; this one says what that program must give, and is what
+         * `eval` falls back on for an expression no program was made for.
+         */
+        double eval_tree(eval_context &ctx) const;
+
+        // Whether `eval` runs a program.
+        bool has_program() const {
+            return !code_.empty();
+        }
+
         const std::string &text() const {
             return text_;
         }
@@ -74,12 +87,26 @@ namespace eka2l1::enhance {
             double value = 0;
         };
 
+        // One step of the program: an operation on a small stack of values.
+        struct step {
+            std::uint8_t op = 0;
+            // A register, or 16 for `p`: where a read takes its address from.
+            std::uint8_t base = 0;
+            // A jump's target, a variable's or a kept value's slot, or a
+            // constant as 32 bits.
+            std::uint32_t arg = 0;
+            double k = 0;
+        };
+
         std::vector<node> nodes_;
         std::int32_t root_ = -1;
         std::string text_;
+        std::vector<step> code_;
 
         double eval_node(std::int32_t index, eval_context &ctx) const;
+        double run(eval_context &ctx) const;
 
         friend struct parser;
+        friend struct program_builder;
     };
 }

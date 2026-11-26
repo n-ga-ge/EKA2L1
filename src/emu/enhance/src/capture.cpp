@@ -64,6 +64,49 @@ namespace eka2l1::enhance {
         return true;
     }
 
+    // What the expressions of one hook hit read guest memory through. A
+    // triangle's corners lie beside each other, and every read of them went
+    // through the process, the memory system and two page tables: the pages
+    // read are remembered for the length of the hit (not longer: the guest
+    // may free or move memory between two hits).
+    struct guest_reader {
+        static constexpr std::uint32_t SLOTS = 8;
+        static constexpr std::uint32_t NO_PAGE = 0xFFFFFFFF;
+
+        kernel::process *process = nullptr;
+        std::uint32_t pages[SLOTS];
+        const std::uint8_t *hosts[SLOTS];
+
+        explicit guest_reader(kernel::process *pr)
+            : process(pr) {
+            std::fill(std::begin(pages), std::end(pages), NO_PAGE);
+        }
+
+        static bool read(void *opaque, const std::uint32_t addr, void *out, const std::uint32_t size) {
+            auto *reader = static_cast<guest_reader *>(opaque);
+            const std::uint32_t page = addr >> 12;
+            const std::uint32_t offset = addr & 0xFFF;
+
+            if (offset + size > 0x1000) {
+                return read_guest(reader->process, addr, out, size);
+            }
+
+            const std::uint32_t slot = page & (SLOTS - 1);
+            if (reader->pages[slot] != page) {
+                const void *host = reader->process->get_ptr_on_addr_space(page << 12);
+                if (!host) {
+                    return false;
+                }
+
+                reader->pages[slot] = page;
+                reader->hosts[slot] = static_cast<const std::uint8_t *>(host);
+            }
+
+            std::memcpy(out, reader->hosts[slot] + offset, size);
+            return true;
+        }
+    };
+
     static std::string base_name(const std::string &path) {
         const auto cut = path.find_last_of("\\/");
         return common::lowercase_string(cut == std::string::npos ? path : path.substr(cut + 1));
@@ -265,6 +308,7 @@ namespace eka2l1::enhance {
         }
 
         eval_context ctx;
+        guest_reader reader(pr);
         bool filled = false;
         bool skip = false;
         bool has_ret = false;
@@ -283,8 +327,8 @@ namespace eka2l1::enhance {
                 ctx.regs[15] = addr;
                 ctx.cpsr = cpu->get_cpsr();
                 ctx.vars = &vars_;
-                ctx.read = read_guest;
-                ctx.opaque = pr;
+                ctx.read = guest_reader::read;
+                ctx.opaque = &reader;
             }
 
             ctx.fault = false;
@@ -317,7 +361,7 @@ namespace eka2l1::enhance {
             record.cpsr = ctx.cpsr;
 
             record.stack.resize(hook.stack_words);
-            if (hook.stack_words && !read_guest(ctx.opaque, ctx.regs[13], record.stack.data(), hook.stack_words * 4)) {
+            if (hook.stack_words && !ctx.read(ctx.opaque, ctx.regs[13], record.stack.data(), hook.stack_words * 4)) {
                 record.stack.clear();
             }
 
