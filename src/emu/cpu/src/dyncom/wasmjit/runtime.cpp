@@ -93,7 +93,7 @@ EM_JS(int, eka2l1_wasmjit_js_valid, (const unsigned char *bytes, int size), {
 });
 
 // Compiles the module and puts its functions "f0".. into the given slots.
-EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin, int helper_write), {
+EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const unsigned int *slots, int count, int helper, int standin, int helper_write, int system_call), {
     try {
         bytes >>>= 0;
         slots >>>= 0;
@@ -101,7 +101,7 @@ EM_JS(int, eka2l1_wasmjit_js_load, (const unsigned char *bytes, int size, const 
         var copy = new Uint8Array(size);
         copy.set(new Uint8Array(wasmMemory.buffer, bytes, size));
         var module = new WebAssembly.Module(copy);
-        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "t": wasmTable, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin), "h2": wasmTable.get(helper_write) } });
+        var instance = new WebAssembly.Instance(module, { "e": { "m": wasmMemory, "t": wasmTable, "h0": wasmTable.get(helper), "h1": wasmTable.get(standin), "h2": wasmTable.get(helper_write), "h3": wasmTable.get(system_call) } });
         var list = new Uint32Array(wasmMemory.buffer, slots, count);
         for (var i = 0; i < count; i++) {
             wasmTable.set(list[i], instance.exports["f" + i]);
@@ -689,6 +689,48 @@ namespace eka2l1::arm::wasmjit {
         j->gen = cpu->trans_gen + 1;
     }
 
+    namespace {
+        // What compiled code calls for a system call (compiler.cpp,
+        // gen_system_call): the interpreter's SWI, from its budget's rebase
+        // to its LOAD_NZCVT. The answer is the room the slice has left after
+        // `executed` instructions, or ~0 (none) when compiled code must stop
+        // here: the translations changed under it (the call was an IMB_Range,
+        // say), or the processor is no longer where compiled code may run.
+        std::uint32_t system_call(const std::uint32_t cpu_address, const std::uint32_t number, const std::uint32_t executed) {
+            ARMul_State *cpu = reinterpret_cast<ARMul_State *>(static_cast<std::uintptr_t>(cpu_address));
+            const std::uint32_t gen = cpu->trans_gen;
+
+            cpu->NumInstrsToExecute = executed >= cpu->NumInstrsToExecute ? 0 : cpu->NumInstrsToExecute - executed;
+            cpu->Cpsr = (cpu->Cpsr & 0x0fffffdf) | (cpu->NFlag << 31) | (cpu->ZFlag << 30) | (cpu->CFlag << 29) | (cpu->VFlag << 28)
+                | (cpu->TFlag << 5);
+            cpu->RaiseSystemCall(number);
+            cpu->exmonitor()->clear_exclusive();
+            cpu->NFlag = cpu->Cpsr >> 31;
+            cpu->ZFlag = (cpu->Cpsr >> 30) & 1;
+            cpu->CFlag = (cpu->Cpsr >> 29) & 1;
+            cpu->VFlag = (cpu->Cpsr >> 28) & 1;
+            cpu->TFlag = (cpu->Cpsr >> 5) & 1;
+
+            if (cpu->trans_gen != gen) {
+                // A whole flush leaves the functions of the generation before
+                // in the map until they are synced away: now, so that the way
+                // out finds none of them.
+                if (cpu->jit_state && cpu->jit_state->gen != cpu->trans_gen) {
+                    cpu->jit_state->sync(cpu);
+                }
+                return ~0U;
+            }
+            if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
+                return ~0U;
+            }
+            const std::uint64_t budget = cpu->NumInstrsToExecute;
+            if (budget <= executed) {
+                return ~0U;
+            }
+            return static_cast<std::uint32_t>(std::min<std::uint64_t>(budget - executed, 0x7FFFFFFF));
+        }
+    }
+
     void page_added(ARMul_State *cpu, const std::uint32_t address) {
         if (cpu->jit_state) {
             // The entry may have taken another protection: what was learnt
@@ -862,6 +904,7 @@ namespace eka2l1::arm::wasmjit {
         const int helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer));
         const int standin_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&run_standin));
         const int helper_write = static_cast<int>(reinterpret_cast<std::uintptr_t>(&host_pointer_write));
+        const int system_call_helper = static_cast<int>(reinterpret_cast<std::uintptr_t>(&system_call));
         std::uint64_t module_bytes = 0;
 
         // Hands the functions `from` to `to` to the host as one module.
@@ -873,7 +916,7 @@ namespace eka2l1::arm::wasmjit {
             const std::vector<module_function> part(functions.begin() + from, functions.begin() + to);
             const std::vector<std::uint8_t> module = build_module(part, j->shared, j->where.map != 0);
             if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
-                    standin_helper, helper_write)) {
+                    standin_helper, helper_write, system_call_helper)) {
                 return false;
             }
             module_bytes += module.size();
@@ -960,6 +1003,12 @@ namespace eka2l1::arm::wasmjit {
 
         for (;; chained++) {
             const std::uint32_t after = reinterpret_cast<jit_fn>(static_cast<std::uintptr_t>(fn))(n, blk);
+            // A system call made from compiled code may have changed what
+            // run() requires (see above).
+            if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
+                n = after;
+                break;
+            }
             if (after == n) {
                 // Nothing ran: the slice is nearly over, or the instruction
                 // at Reg[15] is the interpreter's.

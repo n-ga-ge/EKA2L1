@@ -387,6 +387,7 @@ namespace eka2l1::arm::wasmjit {
         constexpr u32 FUNC_HELPER = 0; // the host's address of a guest address that is read
         constexpr u32 FUNC_STANDIN = 1;
         constexpr u32 FUNC_HELPER_WRITE = 2; // and of one that is written
+        constexpr u32 FUNC_SYSTEM_CALL = 3; // a system call: (cpu, number, executed) -> room left
 
         enum : std::uint8_t {
             F_N = 1,
@@ -548,6 +549,7 @@ namespace eka2l1::arm::wasmjit {
             void push_cpsr();
             int standin_at(u32 pc);
             void gen_standin(const block &b, int standin);
+            result gen_system_call(const dinst &d, int k);
             void gen_block(int index);
         };
 
@@ -2703,6 +2705,9 @@ namespace eka2l1::arm::wasmjit {
             case IDX_NONE:
                 return R_UNSUP;
 
+            case IDX_SWI:
+                return gen_system_call(d, k);
+
             default:
                 break;
             }
@@ -2752,6 +2757,97 @@ namespace eka2l1::arm::wasmjit {
                 }
             }
             return r;
+        }
+
+        // A system call, as the interpreter's SWI does it (runtime.cpp,
+        // system_call(): the budget rebased, the flags in the status
+        // register, the call, the exclusive monitor cleared). The state has
+        // the registers already (settings::registers 2); the flags and the
+        // program counter of the next instruction go there first, and come
+        // back from there after, as do the registers. Then the block ends
+        // where the call left the program counter: an EKA1 kernel returns to
+        // LR itself, which is the caller of the library stub the call is in,
+        // and that caller is often in this region.
+        result compiler::gen_system_call(const dinst &d, const int k) {
+            if ((d.w >> 28) < 14 || !limits_.system_calls || limits_.registers != 2) {
+                return R_UNSUP;
+            }
+            const u32 number = d.w & 0xFFFFFF;
+
+            mat();
+            add_n(k + 1);
+            fl_used_ |= F_N | F_Z | F_C | F_V;
+            push_state(c);
+            c.get(L_FN);
+            c.i32c(31);
+            c.o(op::I32_SHR_U);
+            c.i32_store(at_.nflag - at_.reg);
+            push_state(c);
+            c.get(L_FZ);
+            c.o(op::I32_EQZ);
+            c.i32_store(at_.zflag - at_.reg);
+            push_state(c);
+            c.get(L_FC);
+            c.i32_store(at_.cflag - at_.reg);
+            push_state(c);
+            c.get(L_FV);
+            c.i32_store(at_.vflag - at_.reg);
+            push_state(c);
+            c.i32c(d.pc + d.size);
+            c.i32_store(4 * 15);
+
+            // The instructions executed so far in the slice, this one too.
+            c.i32c(at_.cpu);
+            c.i32c(number);
+            c.get(L_N);
+            c.get(L_REM0);
+            c.o(op::I32_ADD);
+            c.get(L_REM);
+            c.o(op::I32_SUB);
+            c.call(FUNC_SYSTEM_CALL);
+            // The room left, from the rebased budget; L_REM0 moves with it,
+            // so that the count of instructions executed stays what it is.
+            c.tee(L_T1);
+            c.get(L_REM);
+            c.o(op::I32_SUB);
+            c.get(L_REM0);
+            c.o(op::I32_ADD);
+            c.set(L_REM0);
+            c.get(L_T1);
+            c.set(L_REM);
+
+            push_state(c);
+            c.i32_load(at_.nflag - at_.reg);
+            c.i32c(31);
+            c.o(op::I32_SHL);
+            c.set(L_FN);
+            push_state(c);
+            c.i32_load(at_.zflag - at_.reg);
+            c.o(op::I32_EQZ);
+            c.set(L_FZ);
+            push_state(c);
+            c.i32_load(at_.cflag - at_.reg);
+            c.set(L_FC);
+            push_state(c);
+            c.i32_load(at_.vflag - at_.reg);
+            c.set(L_FV);
+            fs_ = flag_state();
+            blk_loaded_ = 0;
+            blk_def_ = 0;
+
+            // On where the call left the program counter and the Thumb flag.
+            push_state(c);
+            c.i32_load(4 * 15);
+            push_state(c);
+            c.i32_load(at_.tflag - at_.reg);
+            c.o(op::I32_OR);
+            c.set(L_T0);
+            goto_return(L_T0, true, d, static_cast<int>(blocks_[cur_block_].count));
+            push_state(c);
+            c.i32_load(4 * 15);
+            c.set(L_XPC);
+            c.br_label(exit_label_);
+            return R_END;
         }
 
         // The stand-in the interpreter would put in front of a block that
@@ -3073,6 +3169,10 @@ namespace eka2l1::arm::wasmjit {
                 post.get(L_T0);
                 post.get(L_N);
                 post.o(op::I32_NE);
+                post.get(L_REM);
+                post.i32c(0);
+                post.o(op::I32_GT_S);
+                post.o(op::I32_AND);
                 post.if_();
                 {
                     // The key: the address, even (Thumb) or a multiple of

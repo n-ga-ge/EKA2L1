@@ -80,6 +80,11 @@ namespace eka2l1::web {
                     tune.link = body["link"].number() != 0;
                 }
                 take("registers", tune.registers, 0, 2);
+                if (body["systemCalls"].is_boolean()) {
+                    tune.system_calls = body["systemCalls"].boolean();
+                } else if (body["systemCalls"].is_number()) {
+                    tune.system_calls = body["systemCalls"].number() != 0;
+                }
                 if (body["directState"].is_boolean()) {
                     tune.direct_state = body["directState"].boolean();
                 } else if (body["directState"].is_number()) {

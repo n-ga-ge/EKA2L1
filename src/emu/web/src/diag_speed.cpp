@@ -27,7 +27,11 @@
 //                 for the guest (drawing, files, waiting for the picture
 //                 before to be shown). A call still under way is not in it.
 //                 What is left of the busy time after callUs is the time the
-//                 guest's own code was interpreted.
+//                 guest's own code was interpreted. The calls are timed by
+//                 sample (common/webdiag/speed.h), and the readings of the
+//                 clock they hold are taken out again; with the stand-ins'
+//                 time, which counts here too.
+//   clockNs       what one reading of that clock costs, in nanoseconds.
 //   slowFactor    the slowdown switch (PATCH /v1/web/slow, a test
 //                 instrument): 1 unless a test made the emulator behave as on
 //                 a processor that many times slower. The waiting it adds is
@@ -77,6 +81,8 @@
 //                 that draws faster is put to sleep, which shows as idle time.
 
 #include <web/diag.h>
+
+#include <algorithm>
 #include <web/recompiler.h>
 #include <web/state.h>
 
@@ -88,6 +94,27 @@
 #include <services/window/window.h>
 
 namespace eka2l1::web {
+    namespace {
+        // The system calls made most since the start, by number (a kind
+        // shared by two numbers shows the last one): which call to make
+        // cheaper when `own` is large and `calls` many.
+        control::json busiest_calls() {
+            constexpr std::size_t SHOWN = 6;
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> seen;
+            for (const webdiag::speed_call_kind &kind : webdiag::speed_calls.kinds) {
+                if (kind.count) {
+                    seen.emplace_back(kind.count, kind.number);
+                }
+            }
+            std::sort(seen.begin(), seen.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            control::json::array list;
+            for (std::size_t i = 0; i < seen.size() && i < SHOWN; i++) {
+                list.push_back(control::json({ { "number", static_cast<double>(seen[i].second) }, { "count", static_cast<double>(seen[i].first) } }));
+            }
+            return control::json(std::move(list));
+        }
+    }
+
     control::json diag_speed(emulator &state) {
         const webdiag::speed_counters &counters = webdiag::speed;
         const std::uint64_t now = webdiag::speed_clock_us();
@@ -121,7 +148,10 @@ namespace eka2l1::web {
             { "instructions", number(counters.instructions) },
             { "slices", number(counters.slices) },
             { "calls", number(counters.calls) },
-            { "callUs", number(counters.call_us) },
+            // Less what reading the clock took (webdiag::speed::call_clock_ns).
+            { "callUs", std::max(0.0, number(counters.call_us) - number(counters.call_clock_ns) / 1000.0) },
+            { "clockNs", static_cast<double>(webdiag::speed_clock_cost_ns()) },
+            { "busiestCalls", busiest_calls() },
             { "slowFactor", webdiag::slow.factor.load(std::memory_order_relaxed) / 1000.0 },
             { "timers", control::json({ { "fired", number(counters.timers_fired) },
                             { "lateUs", number(counters.timers_late_us) },

@@ -101,6 +101,10 @@ namespace eka2l1::arm::wasmjit {
         // The processor state is addressed by a constant, not through a
         // local that holds its address.
         bool direct_state = true;
+        // A system call is made from compiled code, through the same call
+        // the interpreter makes, and compiled code goes on where the call
+        // left the program counter (with settings::registers 2 only).
+        bool system_calls = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
     };
 
