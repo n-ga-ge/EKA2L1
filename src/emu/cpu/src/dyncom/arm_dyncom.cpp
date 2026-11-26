@@ -233,7 +233,7 @@ namespace eka2l1::arm {
         if (size && size <= PARTIAL_MOST) {
             const std::uint32_t last = static_cast<std::uint32_t>((addr + size - 1) >> 12);
             const std::uint32_t first = (addr >> 12) ? (addr >> 12) - 1 : 0;
-            wasmjit::forget_code(state_.get(), first, last);
+            wasmjit::forget_code(state_.get(), addr, static_cast<std::uint32_t>(size));
             for (std::uint32_t page = first; page <= last; page++) {
                 const auto it = state_->blocks_by_page.find(page);
                 if (it == state_->blocks_by_page.end()) {

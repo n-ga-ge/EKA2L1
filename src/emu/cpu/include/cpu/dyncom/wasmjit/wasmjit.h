@@ -162,12 +162,12 @@ namespace eka2l1::arm::wasmjit {
     // out, or all were. The recompiler keeps a table of its own of the pages
     // the TLB was told of (runtime.cpp, "The page table"); these keep it
     // true. Called after the TLB itself was changed.
-    // Guest code in the 4 KB pages first_page to last_page changed: every
-    // compiled function made from code in them goes, the rest stays, and
-    // the generation the interpreter is about to move on by one is taken as
-    // seen. Called before the interpreter forgets its blocks there and moves
-    // its generation on.
-    void forget_code(ARMul_State *cpu, std::uint32_t first_page, std::uint32_t last_page);
+    // Guest code from `address` on, `size` bytes, changed: every compiled
+    // function made from an instruction there goes, the rest stays, and the
+    // generation the interpreter is about to move on by one is taken as
+    // seen. Called before the interpreter forgets its blocks in those pages
+    // and moves its generation on.
+    void forget_code(ARMul_State *cpu, std::uint32_t address, std::uint32_t size);
 
     void page_added(ARMul_State *cpu, std::uint32_t address);
     void page_dropped(ARMul_State *cpu, std::uint32_t address);

@@ -265,6 +265,7 @@ namespace eka2l1::arm::wasmjit {
         // blocks it put into the map (an address space and key each).
         struct function_info {
             std::vector<std::uint32_t> pages;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
             std::vector<std::uint64_t> keys;
         };
         std::unordered_map<std::uint32_t, function_info> functions; // by table slot
@@ -628,7 +629,10 @@ namespace eka2l1::arm::wasmjit {
         }
     }
 
-    void forget_code(ARMul_State *cpu, const std::uint32_t first_page, const std::uint32_t last_page) {
+    void forget_code(ARMul_State *cpu, const std::uint32_t address, const std::uint32_t size) {
+        const std::uint32_t first_page = address >> 12;
+        const std::uint32_t last_page = (address + (size ? size : 1) - 1) >> 12;
+        const std::uint64_t end = static_cast<std::uint64_t>(address) + size;
         state *j = cpu->jit_state;
         if (!j) {
             return;
@@ -653,6 +657,16 @@ namespace eka2l1::arm::wasmjit {
         for (const std::uint32_t slot : slots) {
             const auto it = j->functions.find(slot);
             if (it == j->functions.end()) {
+                continue;
+            }
+            // Made from the bytes that changed? A function made from other
+            // code in the same page stays (a game that writes code into a
+            // buffer runs code beside it).
+            bool touched = false;
+            for (const auto &span : it->second.spans) {
+                touched = touched || (span.first < end && address < span.second);
+            }
+            if (!touched) {
                 continue;
             }
             for (const std::uint64_t wide_key : it->second.keys) {
@@ -840,6 +854,7 @@ namespace eka2l1::arm::wasmjit {
             std::uint32_t slot;
             std::vector<std::uint64_t> added; // what it put into the map
             std::vector<std::uint32_t> pages;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
         };
         std::vector<member> members;
         std::vector<module_function> functions;
@@ -864,7 +879,7 @@ namespace eka2l1::arm::wasmjit {
                 return false;
             }
 
-            member m{ header, key, space, r.entry_blk, slot, {}, std::move(r.pages) };
+            member m{ header, key, space, r.entry_blk, slot, {}, std::move(r.pages), std::move(r.spans) };
             for (const region::entry &e : r.entries) {
                 if (j->put(e.key, space, slot, e.blk)) {
                     m.added.push_back(state::wide(e.key, space));
@@ -938,6 +953,7 @@ namespace eka2l1::arm::wasmjit {
             }
             state::function_info &info = j->functions[m.slot];
             info.pages = std::move(m.pages);
+            info.spans = std::move(m.spans);
             info.keys = m.added;
             info.keys.push_back(state::wide(m.key, m.asid)); // its own header points at it too
             m.header->fn = HEADER_COMPILED | m.slot;

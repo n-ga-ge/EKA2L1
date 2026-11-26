@@ -3247,13 +3247,25 @@ namespace eka2l1::arm::wasmjit {
             out.entry_blk = static_cast<u32>(entry);
             out.insts = max_pass_;
             out.pages.clear();
+            out.spans.clear();
             for (const dinst &d : insts_) {
                 for (const u32 page : { d.pc >> 12, (d.pc + d.size - 1) >> 12 }) {
                     if (std::find(out.pages.begin(), out.pages.end(), page) == out.pages.end()) {
                         out.pages.push_back(page);
                     }
                 }
+                out.spans.emplace_back(d.pc & ~1U, (d.pc & ~1U) + d.size);
             }
+            std::sort(out.spans.begin(), out.spans.end());
+            std::vector<std::pair<u32, u32>> merged;
+            for (const auto &span : out.spans) {
+                if (!merged.empty() && span.first <= merged.back().second) {
+                    merged.back().second = std::max(merged.back().second, span.second);
+                } else {
+                    merged.push_back(span);
+                }
+            }
+            out.spans = std::move(merged);
             out.entries.clear();
             for (int i = 0; i < count; i++) {
                 if (blocks_[i].compiled || blocks_[i].standin) {
