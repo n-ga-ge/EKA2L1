@@ -49,9 +49,13 @@
 // another thread is seen. $n is the number of guest instructions run in the
 // slice, as the interpreter counts them; a block starts by checking that the
 // budget has room for all of it, and leaves to the interpreter when not, so a
-// slice ends at the same instruction as it does interpreted. Registers live in locals and every
-// write also goes to the state, so the state is right at each exit and only
-// Reg[15] and the flags are stored there.
+// slice ends at the same instruction as it does interpreted. Registers live
+// in locals for the length of the function: the ones it reads or writes are
+// loaded at entry, and the ones it writes are stored at the one way out
+// ($exit), with Reg[15] and the flags. Nothing reads the state in between: a
+// memory access that the TLB cannot serve asks the helper, which needs no
+// register, and a stand-in, which works on the state, gets every register
+// stored in front of its call.
 //
 // Flags: N and Z are two locals (N is the sign of one, Z is set when the other
 // is zero), so setting them costs nothing. C and V are computed when something
@@ -476,6 +480,8 @@ namespace eka2l1::arm::wasmjit {
 
             flag_state fs_;
             u32 regs_read_ = 0; // registers whose value at entry the code may read
+            u32 regs_written_ = 0; // registers the code may write: stored at the exit
+            bool has_standin_ = false; // a stand-in is called: it wants every register in the state
             u32 blk_def_ = 0; // registers the block has written on every path so far
             std::uint8_t fl_used_ = 0;
             std::uint8_t fl_set_ = 0;
@@ -943,12 +949,11 @@ namespace eka2l1::arm::wasmjit {
             c.get(L_R0 + r);
         }
 
-        // Pops the value: into the register's local and into the state.
+        // Pops the value into the register's local. The state gets it when
+        // the function is left.
         void compiler::set_reg(const int r) {
             c.set(L_R0 + r);
-            c.get(L_STATE);
-            c.get(L_R0 + r);
-            c.i32_store(4 * r);
+            regs_written_ |= 1U << r;
             if (!in_cond_) {
                 blk_def_ |= 1U << r;
             }
@@ -2717,6 +2722,15 @@ namespace eka2l1::arm::wasmjit {
             c.br_label(exit_label_);
             c.end();
 
+            // A stand-in reads and writes the state: every register goes
+            // there first (and is therefore loaded at entry, see build()).
+            has_standin_ = true;
+            for (int r = 0; r < 15; r++) {
+                c.get(L_STATE);
+                c.get(L_R0 + r);
+                c.i32_store(4 * r);
+            }
+
             fl_used_ |= F_N | F_Z | F_C | F_V;
             c.get(L_STATE);
             c.get(L_FN);
@@ -2885,8 +2899,11 @@ namespace eka2l1::arm::wasmjit {
             pre.tee(L_REM);
             pre.set(L_REM0);
 
+            // A register that is written on some path only must hold its
+            // old value on the others, since the exit stores it either way.
+            const u32 regs_loaded = has_standin_ ? 0x7FFFU : (regs_read_ | regs_written_);
             for (int r = 0; r < 15; r++) {
-                if (regs_read_ & (1U << r)) {
+                if (regs_loaded & (1U << r)) {
                     pre.get(L_STATE);
                     pre.i32_load(4 * r);
                     pre.set(L_R0 + r);
@@ -2920,6 +2937,13 @@ namespace eka2l1::arm::wasmjit {
 
             // And after it.
             code_writer post;
+            for (int r = 0; r < 15; r++) {
+                if (regs_written_ & (1U << r)) {
+                    post.get(L_STATE);
+                    post.get(L_R0 + r);
+                    post.i32_store(4 * r);
+                }
+            }
             post.get(L_STATE);
             post.get(L_XPC);
             post.i32_store(4 * 15);
