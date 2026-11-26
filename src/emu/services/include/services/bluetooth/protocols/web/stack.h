@@ -100,6 +100,10 @@ namespace eka2l1::epoc::bt::web {
     static constexpr std::size_t RX_LIMIT = 512 * 1024;
     static constexpr std::uint32_t MAX_QUEUED_CONNECTIONS = 8;
     static constexpr std::int64_t CONNECT_TIMEOUT_US = 20 * 1000 * 1000;
+    /// How long a call for a port without a listener waits for one before it
+    /// is refused (stack::handle_connect).
+    static constexpr std::int64_t LISTEN_GRACE_US = 1500 * 1000;
+    static constexpr std::size_t MAX_WAITING_CALLS = 8;
     static constexpr std::size_t MAX_EVENTS = 32;
 
     struct channel;
@@ -276,6 +280,17 @@ namespace eka2l1::epoc::bt::web {
         std::vector<timer> timers_;
         int timer_event_ = -1;
 
+        /// A call for a port that nobody listens on yet.
+        struct waiting_call {
+            int peer;
+            std::uint32_t conn;
+            std::uint16_t protocol;
+            std::uint16_t port;
+            std::uint64_t timer;
+        };
+
+        std::vector<waiting_call> waiting_calls_;
+
         std::deque<diagnostics::event> events_;
         diagnostics::counters totals_;
         std::chrono::steady_clock::time_point born_;
@@ -303,6 +318,12 @@ namespace eka2l1::epoc::bt::web {
         void drop_everything();
 
         void set_linked(const int peer, const bool linked);
+        void refuse_call(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
+            const std::uint8_t reason);
+        void admit_call(const std::shared_ptr<listener> &lis, const int src, const std::uint32_t conn);
+        void admit_waiting_calls(const std::uint16_t protocol, const std::uint16_t port);
+        void end_waiting_calls(const int peer);
+        bool end_waiting_call(const int peer, const std::uint32_t conn);
 
         void handle_announce(const int src, const std::uint8_t *body, const std::size_t size);
         void handle_connect(const int src, const std::uint8_t *body, const std::size_t size);
