@@ -355,6 +355,12 @@ namespace eka2l1::enhance {
             current_->target = target_;
             filled_ = 0;
             skipped_.clear();
+            texture_index_.clear();
+            last_texture_ = -1;
+            // As large as the frame before, so that the lists do not grow
+            // step by step every frame.
+            current_->vertices.reserve(reserve_vertices_);
+            current_->draws.reserve(reserve_draws_);
         }
 
         return *current_;
@@ -364,6 +370,9 @@ namespace eka2l1::enhance {
         if (!current_) {
             return;
         }
+
+        reserve_vertices_ = current_->vertices.size();
+        reserve_draws_ = current_->draws.size();
 
         std::shared_ptr<const frame> done(current_.release());
         last_ = done;
@@ -481,6 +490,29 @@ namespace eka2l1::enhance {
         }
     }
 
+    // Where the frame has this texture, added when it is new. Most draws use
+    // the texture of the draw before; the others are found by a hash, because
+    // a frame can name hundreds (Ashen: one for each light level of each).
+    std::int32_t engine::texture_of(frame &f, const texture_ref &ref) {
+        if (last_texture_ >= 0 && static_cast<std::size_t>(last_texture_) < f.textures.size() && f.textures[last_texture_] == ref) {
+            return last_texture_;
+        }
+
+        const std::uint32_t key = (ref.id * 0x9E3779B1U) ^ (ref.palette * 0x85EBCA6BU) ^ (ref.pixels * 0xC2B2AE35U) ^ ref.key;
+        const auto range = texture_index_.equal_range(key);
+        for (auto known = range.first; known != range.second; ++known) {
+            if (f.textures[known->second] == ref) {
+                last_texture_ = static_cast<std::int32_t>(known->second);
+                return last_texture_;
+            }
+        }
+
+        f.textures.push_back(ref);
+        last_texture_ = static_cast<std::int32_t>(f.textures.size() - 1);
+        texture_index_.emplace(key, static_cast<std::uint32_t>(last_texture_));
+        return last_texture_;
+    }
+
     void engine::run_draw(profile_hook &hook, const std::uint16_t index, eval_context &ctx) {
         frame &f = *current_;
 
@@ -563,11 +595,7 @@ namespace eka2l1::enhance {
 
             // A draw without a texture (pixels null) is a plain coloured one.
             if (ref.pixels && ref.width && ref.height && ref.width <= MAX_TEXTURE_SIDE && ref.height <= MAX_TEXTURE_SIDE) {
-                const auto known = std::find(f.textures.begin(), f.textures.end(), ref);
-                texture = static_cast<std::int32_t>(known - f.textures.begin());
-                if (known == f.textures.end()) {
-                    f.textures.push_back(ref);
-                }
+                texture = texture_of(f, ref);
             }
         }
 
