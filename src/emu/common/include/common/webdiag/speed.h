@@ -209,16 +209,26 @@ namespace eka2l1::webdiag {
     /// second must not teach "quick" to the slot of a system call that waits.
     inline speed_call_kinds speed_hooks;
 
+    /// And for the stand-ins (cpu/dyncom/standin.h), by their index. Their
+    /// time is the emulator's own work like a call's: host code that does
+    /// what guest code would have done. Left in the time of the guest's code,
+    /// it made the guest's code look slow in a game where stand-ins do most
+    /// of the work (Rayman 3: two thirds of its instructions), since the
+    /// instructions they stand in for are not counted as interpreted.
+    inline speed_call_kinds speed_standins;
+
     /// Lives for one system call: see above. `in_call` is kept for every call.
     struct speed_system_call_scope {
         speed_call_kinds &kinds;
         speed_call_kind &kind;
         bool timed = false;
+        bool counted = true; // a call of the guest's, counted in `calls`
         std::uint64_t started_us = 0;
 
-        explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls)
+        explicit speed_system_call_scope(const std::uint32_t number, speed_call_kinds &table = speed_calls, const bool counted_as_call = true)
             : kinds(table)
-            , kind(table.of(number)) {
+            , kind(table.of(number))
+            , counted(counted_as_call) {
             // The flag first: reading the clock takes long enough for a
             // sampler to see, and it is not the guest's code that runs then.
             // Only this thread writes the flag and the counts, so they are
@@ -262,7 +272,9 @@ namespace eka2l1::webdiag {
                 }
             }
 
-            speed.calls.store(speed.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            if (counted) {
+                speed.calls.store(speed.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            }
             speed.in_call.store(speed.in_call.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
         }
     };

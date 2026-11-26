@@ -5,7 +5,12 @@
 // themselves and their table are in standin_routines.cpp.
 #include "standin_detail.h"
 
+#include <common/platform.h>
 #include <cpu/arm_interface.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/speed.h>
+#endif
 
 #include <unordered_map>
 #include <vector>
@@ -185,7 +190,15 @@ namespace eka2l1::arm::standin {
         }
 
         counters &stats = tables().stats[static_cast<std::size_t>(index)];
+#if EKA2L1_PLATFORM(WEB)
+        // The emulator's own work, timed by sample (common/webdiag/speed.h).
+        const std::uint32_t instructions = [&]() {
+            const eka2l1::webdiag::speed_system_call_scope timed(static_cast<std::uint32_t>(index), eka2l1::webdiag::speed_standins, false);
+            return ROUTINES[index].run(cpu, pc);
+        }();
+#else
         const std::uint32_t instructions = ROUTINES[index].run(cpu, pc);
+#endif
 
         // One thread runs the guest, so a plain load and store does for a count.
         if (instructions) {
