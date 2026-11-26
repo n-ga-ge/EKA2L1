@@ -28,6 +28,12 @@
 //                 before to be shown). A call still under way is not in it.
 //                 What is left of the busy time after callUs is the time the
 //                 guest's own code was interpreted.
+//   slowFactor    the slowdown switch (PATCH /v1/web/slow, a test
+//                 instrument): 1 unless a test made the emulator behave as on
+//                 a processor that many times slower. The waiting it adds is
+//                 not idle time: its share for the emulator's own work is in
+//                 callUs, the rest counts as the guest's code, so a report
+//                 made under it reads as one from a slow device and says so.
 //   timers        events of the emulator's timer thread that came due:
 //                 `fired` of them, `lateUs` the sum of how long after their
 //                 time the thread woke up for them, `maxLateUs` the longest
@@ -46,6 +52,15 @@
 //                 request: the guest's code changed, as when a program or
 //                 library is loaded, or the system was reset).
 //
+//   standins      host code that does the work of guest routines the
+//                 interpreter would otherwise run instruction by instruction
+//                 (cpu/dyncom/standin.h): `enabled` (the switch, PATCH
+//                 /v1/debug/standins), the `calls` they did, the calls they
+//                 `declined` (the guest's own code ran), and the guest
+//                 `instructions` the calls they did stood in for. Those are
+//                 part of `instructions` above; the page takes them off where
+//                 it works out how fast the device interprets.
+//
 // And, when the emulator can be looked into (see system_access) and has a
 // screen:
 //
@@ -59,8 +74,10 @@
 #include <web/diag.h>
 #include <web/state.h>
 
+#include <common/webdiag/slow.h>
 #include <common/webdiag/speed.h>
 #include <cpu/dyncom/armstate.h>
+#include <cpu/dyncom/standin.h>
 #include <services/window/screen.h>
 #include <services/window/window.h>
 
@@ -79,6 +96,16 @@ namespace eka2l1::web {
                 number(counters.timers_late_over[i]));
         }
 
+        double standin_calls = 0;
+        double standin_declined = 0;
+        double standin_instructions = 0;
+        for (std::size_t n = 0; n < arm::standin::count(); n++) {
+            const arm::standin::counters &counted = arm::standin::counters_at(n);
+            standin_calls += number(counted.calls);
+            standin_declined += number(counted.declined);
+            standin_instructions += number(counted.instructions);
+        }
+
         control::json::object speed{
             { "clockUs", static_cast<double>(now) },
             { "idleCounted", state.conf.cpu_load_save },
@@ -89,6 +116,7 @@ namespace eka2l1::web {
             { "slices", number(counters.slices) },
             { "calls", number(counters.calls) },
             { "callUs", number(counters.call_us) },
+            { "slowFactor", webdiag::slow.factor.load(std::memory_order_relaxed) / 1000.0 },
             { "timers", control::json({ { "fired", number(counters.timers_fired) },
                             { "lateUs", number(counters.timers_late_us) },
                             { "maxLateUs", number(counters.timers_max_late_us) },
@@ -98,6 +126,10 @@ namespace eka2l1::web {
                            { "blocks", number(counters.cache_blocks) },
                            { "flushes", number(counters.cache_flushes) },
                            { "clears", number(counters.cache_clears) } }) },
+            { "standins", control::json({ { "enabled", arm::standin::enabled() },
+                              { "calls", standin_calls },
+                              { "declined", standin_declined },
+                              { "instructions", standin_instructions } }) },
         };
 
         // The screen belongs to the guest's window server. Its numbers are

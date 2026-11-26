@@ -170,10 +170,27 @@ export function measure(samples) {
   data.frames = finite(frames);
   data.waitMsPerFrame = whole.idleS === null || data.frames === null ? null : finite((whole.idleS * 1000) / Math.max(1, frames));
 
+  // Host code that stands in for guest routines: whether it is switched on,
+  // the calls it did a second, and the share of the stretch's instructions
+  // those calls stood in for (they are counted as if the guest had run them).
+  const stoodIn = b.standins ? difference(a.standins, b.standins, 'instructions') : null;
+  if (b.standins) {
+    data.standins = {
+      on: b.standins.enabled !== false,
+      callsPerSecond: perSecond(difference(a.standins, b.standins, 'calls')),
+      declinedPerSecond: perSecond(difference(a.standins, b.standins, 'declined')),
+      share: stoodIn === null || !(whole.instructions > 0) ? null : clamp(stoodIn / whole.instructions),
+    };
+  }
+
   // Millions of ARM instructions a second: as the game ran, and per second
-  // of interpreting (how fast this device runs a game's code).
+  // of interpreting (how fast this device runs a game's code). The first
+  // counts what the stand-ins stood in for, since the game got that work
+  // done; the second leaves it out, since it took no interpreting, and so
+  // stays a measure of the device whatever the game calls.
+  const interpreted = whole.instructions === null ? null : Math.max(0, whole.instructions - (stoodIn || 0));
   data.mips = whole.instructions === null ? null : finite(whole.instructions / whole.seconds / 1e6);
-  data.mipsCode = whole.instructions === null || !(codeS >= 1) ? null : finite(whole.instructions / codeS / 1e6);
+  data.mipsCode = interpreted === null || !(codeS >= 1) ? null : finite(interpreted / codeS / 1e6);
 
   // How often, a second, it waited, the interpreter was started, and the
   // interpreter called out to the emulator.
@@ -224,6 +241,17 @@ export function measure(samples) {
   const screen = [...readings].reverse().find((reading) => Number.isFinite(reading.frameLimit)) || {};
   data.guestFps = finite(screen.guestFps);
   data.frameLimit = finite(screen.frameLimit);
+
+  // The slowdown switch (a test instrument, PATCH /v1/web/slow): above 1 the
+  // emulator was made to behave as on a processor that many times slower for
+  // some of the stretch, and every number here is that pretend device's. A
+  // build without the switch has no such field.
+  const slowed = readings.map((reading) => reading.slowFactor).filter(Number.isFinite);
+  if (slowed.length) data.slowFactor = Math.max(...slowed);
+
+  // Who set the pace ('device', 'game', or null when it is not clear), so
+  // that a reader of the report need not know the rule.
+  data.pace = pace(data);
   return data;
 }
 
@@ -349,8 +377,10 @@ export default {
     const late = lateShare(data);
     const timers = data.timers;
     const cache = data.cache;
+    const standins = data.standins;
     const slow = Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.phone;
     return [rows([
+      data.slowFactor > 1 && { label: 'Test switch', value: `the emulator is slowed down ${number(data.slowFactor, 1)} times`, mark: 'warn' },
       Number.isFinite(data.busy) && {
         label: 'Emulated processor',
         value: `busy ${percent(data.busy)} of the time`,
@@ -388,6 +418,14 @@ export default {
         value: `${number(cache.usedMB, 1)} of ${number(cache.sizeMB, 0)} MB`,
         note: `Started over ${number((cache.flushes || 0) + (cache.clears || 0))} times in this stretch`
           + ` (${number(cache.flushes)} because it was full); ${number(cache.blocksPerSecond, 0)} pieces of code translated a second.`,
+      },
+      standins && {
+        label: 'Stand-ins',
+        value: !standins.on ? 'switched off' : Number.isFinite(standins.share) ? `${percent(standins.share)} of the instructions` : 'on',
+        note: !standins.on ? 'Every routine of the game and the phone ran as its own code (?standins=0 in the address).'
+          : Number.isFinite(standins.callsPerSecond)
+            ? `The emulator's own code did the work of ${number(standins.callsPerSecond, 0)} calls a second of routines it knows (division, drawing a line of pixels), and counted the instructions they would have taken.`
+            : null,
       },
     ])];
   },

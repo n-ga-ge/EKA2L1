@@ -41,7 +41,23 @@ namespace eka2l1 {
     }
 
     void bt_client_session::fetch(service::ipc_context *ctx) {
-        LOG_ERROR(SERVICE_BLUETOOTH, "Unimplemented opcode for Bluetooth server 0x{:X}", ctx->msg->function);
-        ctx->complete(epoc::error_none);
+        switch (ctx->msg->function) {
+        // Power to the radio, asked by the Bluetooth engine (BTENG.DLL) in the
+        // middle of its own "set power state": after a success here the engine
+        // sets the scan mode on a link-manager socket and writes the PowerMode
+        // setting itself, through the shared data server. There is no radio to
+        // switch, so success is the whole answer; the setting is not this
+        // server's to write.
+        case bt_server_turn_on:
+        case bt_server_turn_off:
+            LOG_INFO(SERVICE_BLUETOOTH, "Bluetooth power {} asked", (ctx->msg->function == bt_server_turn_on) ? "on" : "off");
+            ctx->complete(epoc::error_none);
+            break;
+
+        default:
+            LOG_ERROR(SERVICE_BLUETOOTH, "Unimplemented opcode for Bluetooth server 0x{:X}", ctx->msg->function);
+            ctx->complete(epoc::error_none);
+            break;
+        }
     }
 }

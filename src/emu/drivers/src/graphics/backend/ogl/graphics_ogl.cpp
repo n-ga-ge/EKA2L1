@@ -44,6 +44,7 @@
 
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/graphics.h>
+#include <common/webdiag/slow.h>
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -2141,6 +2142,9 @@ namespace eka2l1::drivers {
             }
 
             delete[] list->base_;
+
+            // The slowdown switch (a test instrument) makes the list take longer.
+            webdiag::slow.stretch(webdiag::slow.graphics, started);
 
             web_graphics_busy_us.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);

@@ -126,6 +126,16 @@ built and documented in `src/emu/web/src/diag_<part>.cpp` from the atomics in
 `GET /v1/net` it is answered without the control lock, so it never reports
 "busy".
 
+`GET /v1/web/slow` and `PATCH /v1/web/slow` exist on the web frontend only
+and are a test instrument (`src/emu/web/src/slow.cpp`,
+`common/webdiag/slow.h`): `{ "factor": 4 }` makes the emulator behave as on a
+processor four times slower, by making the thread that runs the guest, the
+graphics thread and the audio mixer wait three times as long as each stretch
+of their work took; `{ "threads": { "graphics": false } }` leaves a thread
+out. 1 is off, which is how it starts, and nothing in the page sets it. Both
+answer `{ "factor", "threads": { "emulation" | "graphics" | "audio": { "on",
+"workUs", "waitUs", "waits" } } }`.
+
 `GET /v1/net` exists on the web frontend only and reports the Bluetooth link
 between players (`src/emu/web/src/net.cpp`, `services/bluetooth/protocols/web`).
 The page owns the transport and hands the emulator whole frames; this endpoint
@@ -163,7 +173,8 @@ ends. Without `image` it is an absolute address.
 | `GET /v1/debug/threads` | Every thread: `name`, `id`, `process`, `processUid`, `state`, `running`, `regs[16]`, `cpsr`. The running thread's registers are read from the core; pause the emulator for a steady picture. |
 | `GET /v1/debug/mem?addr=&len=&process=` | Guest memory as bytes (at most 16 MB). `process` is a UID; without it the process that is running at that moment. Unmapped pages read as zero and `X-Mapped-Bytes` says how much was mapped. |
 | `PUT /v1/debug/mem` | `{ "addr", "hex", "process" }`: write bytes. Code that was already translated keeps running as it was. |
-| `POST /v1/debug/profile` | `{ "ms": 1000, "limit": 400 }`: sample the program counter and the link register for that long, from the request's own thread, and return the most frequent pairs as `top[]` of `[pc, lr, count]`, with `samples` and `distinct`. |
+| `POST /v1/debug/profile` | `{ "ms": 1000, "limit": 400, "guest": false }`: sample the program counter and the link register for that long, from the request's own thread, and return the most frequent pairs (`limit` of them, at most 200,000) as `top[]` of `[pc, lr, count]`, with `samples` and `distinct`. The program counter stands still while the emulator works for the guest and while no thread runs; the browser build knows those states (`states` true) and also returns `guest` (samples that saw guest code being interpreted), `inCall` (samples inside a system call or a hook) and `calls[]` of `[pc, count]` for the latter, and with `"guest": true` keeps `top[]` to the first kind (`guestOnly` says whether it did). |
+| `GET /v1/debug/standins`, `PATCH /v1/debug/standins` | The host routines that stand in for guest ones (`cpu/include/cpu/dyncom/standin.h`): `enabled`, and `routines[]` with `name`, `address` (null for one found by its code), `found` (blocks translated that start with it), `calls`, `declined` and `instructions` (guest instructions its calls stood in for). `PATCH { "enabled": false }` makes every routine run as the guest's own code from the next call on. Both work before a device is started. |
 | `POST /v1/debug/hooks` | `{ "image", "hash", "at", "limit": 16, "stack": 0, "watch": [], "skip": false, "return" }`: hook an address. The first `limit` hits record the registers, `stack` words from the stack pointer, and the value of each `watch` expression; every hit is counted. With `skip` the hooked function returns at once (`return` sets r0), so the hook must be on a function's first instruction. |
 | `GET /v1/debug/hooks`, `GET /v1/debug/hooks/{id}` | The hooks with their hit counts; one hook with what it `captured[]` (`regs`, `cpsr`, `stack`, `values`, `thread`). |
 | `DELETE /v1/debug/hooks/{id}`, `DELETE /v1/debug/hooks` | Remove one (its last state is returned) or all. |

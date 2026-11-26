@@ -49,8 +49,12 @@ namespace eka2l1::arm {
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = instruction_count;
 
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
+#endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
 #if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(0, std::memory_order_relaxed);
         webdiag::speed.cache_bytes.store(state_->trans_cache_buf_top, std::memory_order_relaxed);
 #endif
     }
@@ -64,7 +68,13 @@ namespace eka2l1::arm {
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = 1;
 
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
+#endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::speed.interpreting.store(0, std::memory_order_relaxed);
+#endif
     }
 
     std::uint32_t dyncom_core::get_reg(size_t idx) {

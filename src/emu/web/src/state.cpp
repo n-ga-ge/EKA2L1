@@ -9,6 +9,7 @@
 #include <common/path.h>
 #include <common/version.h>
 #include <common/webdiag/graphics.h>
+#include <common/webdiag/slow.h>
 #include <dispatch/libraries/register.h>
 #include <drivers/audio/audio.h>
 #include <drivers/graphics/graphics.h>
@@ -48,8 +49,13 @@ namespace eka2l1::web {
                 const auto wait_started = std::chrono::steady_clock::now();
                 state_ptr->graphics_driver->wait_for(&state_ptr->present_status);
 
-                webdiag::graphics.note_present_wait(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - wait_started).count()));
+                const auto waited = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - wait_started).count());
+                webdiag::graphics.note_present_wait(waited);
+
+                // On the guest's thread the wait is none of its work (the
+                // slowdown switch leaves it out).
+                webdiag::slow.guest_present_wait_us.fetch_add(webdiag::guest_thread ? waited : 0, std::memory_order_relaxed);
 
                 drivers::graphics_command_builder builder;
                 state_ptr->draw(builder, scr);
