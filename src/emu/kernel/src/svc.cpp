@@ -31,6 +31,7 @@
 #include <common/common.h>
 #include <common/configure.h>
 #include <kernel/kernel.h>
+#include <kernel/guest_trace.h>
 #include <kernel/svc.h>
 
 #include <loader/rom.h>
@@ -633,6 +634,7 @@ namespace eka2l1::epoc {
         return epoc::error_general;
     }
 
+
     BRIDGE_FUNC(void, process_kill, kernel::handle h, kernel::entity_exit_type etype, std::int32_t reason, epoc::desc16 *category) {
         process_ptr pr = kern->get<kernel::process>(h);
 
@@ -649,6 +651,9 @@ namespace eka2l1::epoc {
             }
         }
 
+#if EKA2L1_PLATFORM(WEB)
+        kernel::trace_exit_call(kern, "Kill of process", pr->name(), reason);
+#endif
         pr->kill(etype, category ? category->to_std_string(kern->crr_process()) : u"None", reason);
     }
 
@@ -879,6 +884,9 @@ namespace eka2l1::epoc {
             exit_category = cage.get(pr)->to_std_string(pr);
         }
 
+#if EKA2L1_PLATFORM(WEB)
+        kernel::trace_exit_call(kern, "Kill of the client thread", msg->own_thr->name(), reason);
+#endif
         msg->own_thr->kill(etype, common::utf8_to_ucs2(exit_category), reason);
     }
 
@@ -2381,6 +2389,9 @@ namespace eka2l1::epoc {
             exit_category = reason_des.get(pr)->to_std_string(pr);
         }
 
+#if EKA2L1_PLATFORM(WEB)
+        kernel::trace_exit_call(kern, "Kill of thread", thr->name(), reason);
+#endif
         thr->kill(etype, common::utf8_to_ucs2(exit_category), reason);
         return epoc::error_none;
     }
@@ -4168,6 +4179,9 @@ namespace eka2l1::epoc {
         const std::u16string exit_category_u16 = category->to_std_string(target_thread->owning_process());
         finish_status_request_eka1(target_thread, finish_signal, epoc::error_none);
 
+#if EKA2L1_PLATFORM(WEB)
+        kernel::trace_exit_call(kern, "Panic of thread", thr->name(), reason);
+#endif
         if (!thr->kill(kernel::entity_exit_type::panic, exit_category_u16, reason)) {
             std::string thr_fullname;
             thr->full_name(thr_fullname);
@@ -4214,6 +4228,9 @@ namespace eka2l1::epoc {
         const std::int32_t reason = static_cast<std::int32_t>(create_info->arg1_);
         finish_status_request_eka1(target_thread, finish_signal, epoc::error_none);
 
+#if EKA2L1_PLATFORM(WEB)
+        kernel::trace_exit_call(kern, "Kill of thread", thr->name(), reason);
+#endif
         if (!thr->kill(kernel::entity_exit_type::kill, common::utf8_to_ucs2("None"), reason)) {
             std::string thr_fullname;
             thr->full_name(thr_fullname);
@@ -4273,6 +4290,9 @@ namespace eka2l1::epoc {
 
         // Complete before killing: the target may be the calling process itself.
         finish_status_request_eka1(target_thread, finish_signal, epoc::error_none);
+#if EKA2L1_PLATFORM(WEB)
+        kernel::trace_exit_call(kern, "Kill of process", pr->name(), reason);
+#endif
         pr->kill(exit_type, category, reason);
         return epoc::error_none;
     }
@@ -4780,6 +4800,9 @@ namespace eka2l1::epoc {
 
             finish_status_request_eka1(target_thread, finish_signal, epoc::error_none);
 
+#if EKA2L1_PLATFORM(WEB)
+            kernel::trace_exit_call(kern, "Kill of the client thread", msg->own_thr->name(), static_cast<std::int32_t>(create_info->arg2_));
+#endif
             msg->own_thr->kill(static_cast<kernel::entity_exit_type>(create_info->arg1_), category, static_cast<std::int32_t>(create_info->arg2_));
         } else {
             LOG_ERROR(KERNEL, "Fail to kill sender thread");
