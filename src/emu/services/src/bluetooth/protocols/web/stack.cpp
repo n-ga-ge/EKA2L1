@@ -373,7 +373,7 @@ namespace eka2l1::epoc::bt::web {
         send_control(chan.peer, FRAME_CLOSE, chan.initiator ? FRAME_FLAG_FROM_INITIATOR : 0, chan.id, &body, 1);
     }
 
-    void stack::drop(const std::shared_ptr<channel> &chan, const int error, const bool keep_data) {
+    void stack::drop(const std::shared_ptr<channel> &chan, const int error, const bool keep_data, const bool stays_queued) {
         if (!chan || (chan->state == channel::STATE_CLOSED)) {
             return;
         }
@@ -411,9 +411,10 @@ namespace eka2l1::epoc::bt::web {
         // Nobody accepted it yet. A connection that the other side closed
         // properly stays in its listener's queue all the same: the guest
         // accepts it, learns who called, reads what was sent and then the end.
-        // Rayman 3 joins a game this way, by connecting and hanging up at once.
-        // A connection that broke just goes.
-        if (error == epoc::error_eof) {
+        // Rayman 3 joins a game this way, by connecting and hanging up at once,
+        // and Snakes by connecting and dropping the link. A connection that
+        // broke just goes.
+        if ((error == epoc::error_eof) || stays_queued) {
             return;
         }
 
@@ -434,6 +435,8 @@ namespace eka2l1::epoc::bt::web {
                 drop(chan, epoc::error_disconnected, true);
             }
         }
+
+        set_linked(id, false);
     }
 
     void stack::drop_everything() {
@@ -443,6 +446,38 @@ namespace eka2l1::epoc::bt::web {
         }
 
         peers_.clear();
+    }
+
+    void stack::set_linked(const int peer, const bool linked) {
+        if (peer_info *found = find_peer(peer)) {
+            found->linked = linked;
+        }
+    }
+
+    int stack::disconnect_link(const device_address &addr) {
+        const peer_info *peer = peer_by_address(addr);
+        const int id = peer ? peer->id : 0;
+
+        if (!peer || !peer->linked) {
+            note("acl-disconnect", BTLINK_MANAGER_PROTOCOL_ID, 0, id, epoc::error_not_found);
+            return epoc::error_not_found;
+        }
+
+        // One CLOSE for each connection, which is what ends it on the other
+        // side, then word that the link itself went.
+        for (const auto &chan : channels_) {
+            if ((chan->peer == id) && (chan->state != channel::STATE_CLOSED)) {
+                send_close(*chan, CLOSE_LINK);
+            }
+        }
+
+        const std::uint8_t why = CLOSE_LINK;
+        send_control(id, FRAME_CLOSE, 0, 0, &why, 1);
+
+        drop_peer(id);
+        note("acl-disconnect", BTLINK_MANAGER_PROTOCOL_ID, 0, id, epoc::error_none);
+
+        return epoc::error_none;
     }
 
     std::shared_ptr<listener> stack::listen(const std::uint16_t protocol, const std::uint16_t port,
@@ -731,6 +766,7 @@ namespace eka2l1::epoc::bt::web {
 
         for (auto &peer : peers_) {
             peer.announced = false;
+            peer.linked = false;
         }
 
         epoch_ = (epoch_ % 0x7FFFFFFE) + 1;
@@ -961,6 +997,7 @@ namespace eka2l1::epoc::bt::web {
 
         channels_.push_back(chan);
         lis->queue.push_back(chan);
+        set_linked(src, true);
 
         std::vector<std::uint8_t> window;
         put32(window, 0);
@@ -997,6 +1034,7 @@ namespace eka2l1::epoc::bt::web {
 
         stop_timer(chan->timer);
         chan->state = channel::STATE_OPEN;
+        set_linked(src, true);
 
         if (chan->owner) {
             chan->owner->channel_opened(*chan);
@@ -1095,19 +1133,32 @@ namespace eka2l1::epoc::bt::web {
             return;
         }
 
+        const std::uint8_t reason = body[4];
+
+        if ((reason == CLOSE_LINK) && (get32(body) == 0)) {
+            // The other guest dropped its link to this device. The connections
+            // it had were closed by a frame each, before this one. Nothing is
+            // closed here: a connection it did not know of, because our
+            // CONNECT was still on its way, begins a new link there.
+            set_linked(src, false);
+            note("acl-down", BTLINK_MANAGER_PROTOCOL_ID, 0, src, epoc::error_disconnected);
+            return;
+        }
+
         const bool we_initiated = !(flags & FRAME_FLAG_FROM_INITIATOR);
         const std::shared_ptr<channel> chan = find_channel(src, we_initiated, get32(body));
         if (!chan) {
             return;
         }
 
-        const std::uint8_t reason = body[4];
-
         if (chan->state == channel::STATE_CONNECTING) {
             drop(chan, epoc::error_could_not_connect, false);
         } else {
+            // A dropped link ends a connection like a reset, except that one
+            // the guest has not accepted yet stays to be accepted: who drops a
+            // link has usually said what it came to say.
             drop(chan, (reason == CLOSE_NORMAL) ? epoc::error_eof : epoc::error_disconnected,
-                (reason == CLOSE_NORMAL) || (reason == CLOSE_RESET));
+                (reason == CLOSE_NORMAL) || (reason == CLOSE_RESET) || (reason == CLOSE_LINK), reason == CLOSE_LINK);
         }
     }
 
@@ -1121,7 +1172,7 @@ namespace eka2l1::epoc::bt::web {
 
         for (const auto &peer : peers_) {
             out.peers.push_back({ peer.id, peer.announced, peer.announced ? address_to_string(peer.address) : std::string(),
-                peer.name });
+                peer.name, peer.linked });
         }
 
         for (const auto &lis : listeners_) {
