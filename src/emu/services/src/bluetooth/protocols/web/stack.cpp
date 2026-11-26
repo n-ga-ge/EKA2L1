@@ -1470,23 +1470,64 @@ namespace eka2l1::epoc::bt::web {
         }
 
         const std::uint8_t reason = body[4];
+        const std::uint32_t conn = get32(body);
+        const bool we_initiated = !(flags & FRAME_FLAG_FROM_INITIATOR);
 
-        if ((reason == CLOSE_LINK) && (get32(body) == 0)) {
-            // The other guest dropped its link to this device. The connections
-            // it had were closed by a frame each, before this one. Nothing is
-            // closed here: a connection it did not know of, because our
-            // CONNECT was still on its way, begins a new link there.
-            set_linked(src, false);
+        if (reason != CLOSE_LINK) {
+            apply_close(src, we_initiated, conn, reason);
+            return;
+        }
+
+        // The other guest dropped its link to this device. Its side is closed
+        // already; on this side the link is there for LINK_DETACH_US more, as
+        // between two phones, and so are its connections. Programs count on
+        // that: the library most games use has a joiner knock, send its name
+        // and ask for the link to be dropped, and goes on to listen for the
+        // host's call back only when that request succeeded. The host,
+        // having read the name, drops the link too. On a phone its drop can
+        // never be known to the joiner before the joiner has asked; here it
+        // got there in milliseconds, the joiner was told that there was no
+        // link (ONE: under load, one try in three), and nobody listened.
+        //
+        // A call of the caller's that waits here for a listener is ended at
+        // once: nobody has heard of it.
+        if (conn && !we_initiated) {
+            end_waiting_call(src, conn);
+        }
+
+        const std::uint64_t timer = start_timer(LINK_DETACH_US, [this, src, we_initiated, conn]() {
+            if (find_peer(src)) {
+                apply_close(src, we_initiated, conn, CLOSE_LINK);
+            }
+        });
+
+        if (!timer) {
+            apply_close(src, we_initiated, conn, CLOSE_LINK);
+        }
+    }
+
+    void stack::apply_close(const int src, const bool we_initiated, const std::uint32_t conn, const std::uint8_t reason) {
+        if ((reason == CLOSE_LINK) && (conn == 0)) {
+            // The link itself. The connections the other guest had were closed
+            // by a frame each, before this one, and nothing is closed here: a
+            // connection made since begins a new link, and keeps it.
+            const bool connected = std::any_of(channels_.begin(), channels_.end(), [src](const std::shared_ptr<channel> &chan) {
+                return (chan->peer == src) && (chan->state != channel::STATE_CLOSED) && (!chan->initiator || chan->called);
+            });
+
+            if (!connected) {
+                set_linked(src, false);
+            }
+
             note("acl-down", BTLINK_MANAGER_PROTOCOL_ID, 0, src, epoc::error_disconnected);
             return;
         }
 
-        const bool we_initiated = !(flags & FRAME_FLAG_FROM_INITIATOR);
-        const std::shared_ptr<channel> chan = find_channel(src, we_initiated, get32(body));
+        const std::shared_ptr<channel> chan = find_channel(src, we_initiated, conn);
         if (!chan) {
             // The caller gave up on a call that still waits for a listener.
             if (!we_initiated) {
-                end_waiting_call(src, get32(body));
+                end_waiting_call(src, conn);
             }
 
             return;

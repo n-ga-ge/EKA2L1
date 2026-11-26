@@ -118,6 +118,11 @@ namespace eka2l1::epoc::bt::web {
     static constexpr std::int64_t LISTEN_GRACE_US = 1500 * 1000;
     /// How long a call takes to bring up a link that is not there: see connect().
     static constexpr std::int64_t LINK_SETUP_US = 500 * 1000;
+    /// How long a link that the other side dropped is still there on this
+    /// side: see handle_close(). Between two phones the one that drops a link
+    /// sends LMP_detach and both keep the link for some poll intervals more,
+    /// 75 to 150 ms with the usual interval, before they report it gone.
+    static constexpr std::int64_t LINK_DETACH_US = 150 * 1000;
     /// How long a call that was answered may stay without its caller's CONFIRM.
     static constexpr std::int64_t CONFIRM_TIMEOUT_US = 5 * 1000 * 1000;
     static constexpr std::size_t MAX_WAITING_CALLS = 8;
@@ -386,6 +391,8 @@ namespace eka2l1::epoc::bt::web {
         void handle_refuse(const int src, const std::uint8_t *body, const std::size_t size);
         void handle_data(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
         void handle_close(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
+        /// What a CLOSE does to the connection it names, or with `conn` 0 and the reason LINK to the link.
+        void apply_close(const int src, const bool we_initiated, const std::uint32_t conn, const std::uint8_t reason);
 
     public:
         /// The kernel lock, then the stack's. For every thread but the guest's own.
