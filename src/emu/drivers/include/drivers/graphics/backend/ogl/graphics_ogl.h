@@ -36,6 +36,7 @@
 #endif
 
 #include <memory>
+#include <optional>
 #include <queue>
 
 namespace eka2l1::drivers {
@@ -135,6 +136,16 @@ namespace eka2l1::drivers {
 #if EKA2L1_PLATFORM(WEB)
         bool presented_ = false;
         void run_until_present();
+
+        // A command list taken from the queue between two animation frames
+        // that turned out to present: it is kept for the next animation
+        // frame, which runs it first. The graphics thread's own.
+        std::optional<command_list> held_list_;
+
+        void execute(command_list &list);
+        void run_between_frames();
+        void ask_for_wake();
+        static void woken(void *);
 #endif
         std::atomic_bool surface_update_needed;
 

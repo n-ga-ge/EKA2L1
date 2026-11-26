@@ -41,6 +41,11 @@
 #include <common/cvt.h>
 #include <common/path.h>
 #include <common/platform.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/waits.h>
+#endif
+
 #include <common/random.h>
 #include <common/time.h>
 #include <common/types.h>
@@ -207,6 +212,9 @@ namespace eka2l1::epoc {
     BRIDGE_FUNC(void, after, std::int32_t micro_secs, eka2l1::ptr<epoc::request_status> status) {
         kernel::thread *thr = kern->crr_thread();
         thr->sleep_nof(status, micro_secs);
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::waits.after.add(micro_secs > 0 ? static_cast<std::uint64_t>(micro_secs) : 0);
+#endif
     }
 
     /****************************/

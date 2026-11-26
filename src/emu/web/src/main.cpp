@@ -23,6 +23,7 @@
 #include <web/net.h>
 #include <web/persist.h>
 #include <web/slow.h>
+#include <web/waits.h>
 #include <web/state.h>
 
 #include <common/fileutils.h>
@@ -454,7 +455,8 @@ int main(int argc, char **argv) {
         control::response written;
         if (write_piece(pending.request, written) || web::net_route(pending.request, written)
             || web::diag_route(pending.request, written) || web::exits_route(pending.request, written)
-            || web::slow_route(pending.request, written) || web::input_route(state.input, pending.request, written)) {
+            || web::slow_route(pending.request, written) || web::input_route(state.input, pending.request, written)
+            || web::waits_route(pending.request, written)) {
             deliver(id, written);
             continue;
         }
