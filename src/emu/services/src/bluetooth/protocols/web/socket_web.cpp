@@ -78,6 +78,9 @@ namespace eka2l1::epoc::bt::web {
          * disconnected, which the socket server turns into KErrDisconnected
          * for every read after the queued data; KErrEof would need the
          * protocol to announce the end of its data, and these two do not.
+         * The socket's last error and the exception a select reports stay as
+         * they were: on the phone those record an error that a protocol
+         * raised, which a disconnect by the other side is not.
          */
         int end_of_connection(const channel &chan) {
             return (chan.error && (chan.error != epoc::error_eof)) ? chan.error : epoc::error_disconnected;

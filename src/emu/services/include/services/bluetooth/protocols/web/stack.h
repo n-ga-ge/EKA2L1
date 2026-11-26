@@ -63,6 +63,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eka2l1 {
@@ -126,6 +127,7 @@ namespace eka2l1::epoc::bt::web {
     /// How long a call that was answered may stay without its caller's CONFIRM.
     static constexpr std::int64_t CONFIRM_TIMEOUT_US = 5 * 1000 * 1000;
     static constexpr std::size_t MAX_WAITING_CALLS = 8;
+    static constexpr std::size_t MAX_DETACHING_CONNECTIONS = 64;
     static constexpr std::size_t MAX_EVENTS = 32;
     static constexpr std::size_t MAX_TRACE = 4096;
     static constexpr std::size_t TRACE_HEAD = 40;
@@ -186,6 +188,7 @@ namespace eka2l1::epoc::bt::web {
         std::uint64_t rx_bytes = 0;
         std::uint64_t timer = 0;
         bool called = false; ///< Ours, and its CONNECT has left: the peer may know it.
+        bool detaching = false; ///< The peer dropped the link; it ends here when the link does (LINK_DETACH_US).
 
         /// Bytes that one read can return now: the next packet, or all of the stream.
         std::size_t readable() const;
@@ -206,6 +209,8 @@ namespace eka2l1::epoc::bt::web {
         bool announced = false; ///< We have its address and name.
         bool linked = false; ///< A connection was made with it, and no side dropped the link since.
         std::uint64_t link_timer = 0; ///< Runs while a call of ours is bringing the link up.
+        /// The connections of a link drop by the peer whose last frame has not come: which side opened each, and its number.
+        std::vector<std::pair<bool, std::uint32_t>> detaching;
         std::uint32_t epoch = 0;
         device_address address{};
         std::string name;
@@ -391,8 +396,12 @@ namespace eka2l1::epoc::bt::web {
         void handle_refuse(const int src, const std::uint8_t *body, const std::size_t size);
         void handle_data(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
         void handle_close(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size);
-        /// What a CLOSE does to the connection it names, or with `conn` 0 and the reason LINK to the link.
+        /// What a CLOSE does to the connection it names.
         void apply_close(const int src, const bool we_initiated, const std::uint32_t conn, const std::uint8_t reason);
+        /// The end of a link that the peer dropped: these connections, then the link.
+        void apply_link_drop(const int src, const std::vector<std::pair<bool, std::uint32_t>> &connections);
+        /// Stop the peer's link timer when no call of ours waits for the link any more.
+        void settle_link_timer(const int peer);
 
     public:
         /// The kernel lock, then the stack's. For every thread but the guest's own.

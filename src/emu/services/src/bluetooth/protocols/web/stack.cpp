@@ -432,6 +432,10 @@ namespace eka2l1::epoc::bt::web {
         if (was_connecting) {
             forget(*chan);
 
+            if (chan->initiator && !chan->called) {
+                settle_link_timer(chan->peer);
+            }
+
             if (chan->owner) {
                 chan->owner->channel_failed(*chan, error);
             }
@@ -506,6 +510,21 @@ namespace eka2l1::epoc::bt::web {
             // The link is there, however it came: nothing waits for it any more.
             stop_timer(found->link_timer);
             place_waiting_calls(peer);
+        }
+    }
+
+    void stack::settle_link_timer(const int peer) {
+        peer_info *found = find_peer(peer);
+        if (!found || !found->link_timer) {
+            return;
+        }
+
+        const bool waited_for = std::any_of(channels_.begin(), channels_.end(), [peer](const std::shared_ptr<channel> &chan) {
+            return (chan->peer == peer) && chan->initiator && !chan->called && (chan->state == channel::STATE_CONNECTING);
+        });
+
+        if (!waited_for) {
+            stop_timer(found->link_timer);
         }
     }
 
@@ -735,6 +754,12 @@ namespace eka2l1::epoc::bt::web {
             return epoc::error_disconnected;
         }
 
+        if (chan.detaching) {
+            // The other side has dropped the link and holds this connection
+            // no more: what a phone still takes in these moments goes nowhere.
+            return epoc::error_none;
+        }
+
         std::size_t done = 0;
         while (done < size) {
             const std::size_t piece = std::min(size - done, MAX_DATA_PAYLOAD);
@@ -828,6 +853,10 @@ namespace eka2l1::epoc::bt::web {
         }
 
         forget(*chan);
+
+        if (chan->initiator && !chan->called) {
+            settle_link_timer(chan->peer);
+        }
     }
 
     std::uint64_t stack::start_timer(const std::int64_t microseconds, std::function<void()> fire) {
@@ -1488,41 +1517,71 @@ namespace eka2l1::epoc::bt::web {
         // never be known to the joiner before the joiner has asked; here it
         // got there in milliseconds, the joiner was told that there was no
         // link (ONE: under load, one try in three), and nobody listened.
-        //
-        // A call of the caller's that waits here for a listener is ended at
-        // once: nobody has heard of it.
-        if (conn && !we_initiated) {
-            end_waiting_call(src, conn);
-        }
-
-        const std::uint64_t timer = start_timer(LINK_DETACH_US, [this, src, we_initiated, conn]() {
-            if (find_peer(src)) {
-                apply_close(src, we_initiated, conn, CLOSE_LINK);
-            }
-        });
-
-        if (!timer) {
-            apply_close(src, we_initiated, conn, CLOSE_LINK);
-        }
-    }
-
-    void stack::apply_close(const int src, const bool we_initiated, const std::uint32_t conn, const std::uint8_t reason) {
-        if ((reason == CLOSE_LINK) && (conn == 0)) {
-            // The link itself. The connections the other guest had were closed
-            // by a frame each, before this one, and nothing is closed here: a
-            // connection made since begins a new link, and keeps it.
-            const bool connected = std::any_of(channels_.begin(), channels_.end(), [src](const std::shared_ptr<channel> &chan) {
-                return (chan->peer == src) && (chan->state != channel::STATE_CLOSED) && (!chan->initiator || chan->called);
-            });
-
-            if (!connected) {
-                set_linked(src, false);
-            }
-
-            note("acl-down", BTLINK_MANAGER_PROTOCOL_ID, 0, src, epoc::error_disconnected);
+        peer_info *peer = find_peer(src);
+        if (!peer) {
             return;
         }
 
+        if (conn) {
+            // One of the link's connections: it ends with the link, in the
+            // order the frames came. A call that waits here for a listener
+            // is ended at once: nobody has heard of it.
+            if (!we_initiated && end_waiting_call(src, conn)) {
+                return;
+            }
+
+            if (const std::shared_ptr<channel> chan = find_channel(src, we_initiated, conn)) {
+                chan->detaching = true;
+
+                if (peer->detaching.size() < MAX_DETACHING_CONNECTIONS) {
+                    peer->detaching.emplace_back(we_initiated, conn);
+                }
+            }
+
+            return;
+        }
+
+        // The link itself, the last frame of the drop: one timer for all of it.
+        std::vector<std::pair<bool, std::uint32_t>> connections;
+        connections.swap(peer->detaching);
+
+        if (connections.empty() && !peer->linked) {
+            // Nothing here to end.
+            return;
+        }
+
+        const std::uint64_t timer = start_timer(LINK_DETACH_US, [this, src, connections]() {
+            apply_link_drop(src, connections);
+        });
+
+        if (!timer) {
+            apply_link_drop(src, connections);
+        }
+    }
+
+    void stack::apply_link_drop(const int src, const std::vector<std::pair<bool, std::uint32_t>> &connections) {
+        if (!find_peer(src)) {
+            return;
+        }
+
+        for (const auto &[we_initiated, conn] : connections) {
+            apply_close(src, we_initiated, conn, CLOSE_LINK);
+        }
+
+        // A connection made since belongs to a new link, which stays. A call
+        // that is only on its way says so itself when it is answered.
+        const bool connected = std::any_of(channels_.begin(), channels_.end(), [src](const std::shared_ptr<channel> &chan) {
+            return (chan->peer == src) && (chan->state == channel::STATE_OPEN);
+        });
+
+        if (!connected) {
+            set_linked(src, false);
+        }
+
+        note("acl-down", BTLINK_MANAGER_PROTOCOL_ID, 0, src, epoc::error_disconnected);
+    }
+
+    void stack::apply_close(const int src, const bool we_initiated, const std::uint32_t conn, const std::uint8_t reason) {
         const std::shared_ptr<channel> chan = find_channel(src, we_initiated, conn);
         if (!chan) {
             // The caller gave up on a call that still waits for a listener.
