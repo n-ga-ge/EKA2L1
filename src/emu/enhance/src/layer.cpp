@@ -163,6 +163,9 @@ uniform vec4 uParams;
 // window server since, and is left alone (x one) by pass three.
 uniform sampler2D uBefore;
 uniform sampler2D uAfter;
+// y: one when the picture is drawn at its own size. A pixel in the key colour
+// that no triangle covers is then one at the very edge of the 3D, and the
+// picture's pixel for it is right beside it.
 uniform vec4 uOptions;
 
 in vec2 vTexCoord;
@@ -314,9 +317,10 @@ void main() {
     // it.
     float best = 1.0e9;
     vec3 found = vec3(0.0);
+    int reach = uOptions.y > 0.5 ? 1 : REACH;
 
-    for (int dy = -REACH; dy <= REACH; dy++) {
-        for (int dx = -REACH; dx <= REACH; dx++) {
+    for (int dy = -reach; dy <= reach; dy++) {
+        for (int dx = -reach; dx <= reach; dx++) {
             ivec2 at = cell + ivec2(dx, dy);
             if (at.x < 0 || at.y < 0 || at.x > last.x || at.y > last.y) {
                 continue;
@@ -480,6 +484,11 @@ void main() {
     std::uint64_t layer::composed() {
         const std::lock_guard<std::mutex> guard(lock_);
         return composed_;
+    }
+
+    std::uint64_t layer::passed() {
+        const std::lock_guard<std::mutex> guard(lock_);
+        return passed_;
     }
 
     std::uint64_t layer::presents() {
@@ -655,6 +664,15 @@ void main() {
                 to = eka2l1::vec2(std::max(to.x, one.top.x + one.size.x), std::max(to.y, one.top.y + one.size.y));
             }
             clip = eka2l1::rect(from, to - from);
+        }
+
+        if (!has_key && scr->display_scale_factor == 1.0f) {
+            // At the game's own size the flat picture is the copy the screen
+            // made, or what the window server drew: nothing to add to it.
+            after_valid_ = false;
+            const std::lock_guard<std::mutex> guard(lock_);
+            passed_++;
+            return true;
         }
 
         return render(scr, driver, has_key ? shown : nullptr, linear, flat, from_screen, clip);
@@ -1298,11 +1316,19 @@ void main() {
         builder.recreate_buffer(vertex_buffer_, vertex_data_.data(), vertex_data_.size(),
             static_cast<drivers::buffer_upload_hint>(drivers::buffer_upload_dynamic | drivers::buffer_upload_draw));
 
-        const bool smooth = flat == flat_mode::smooth;
-        const bool scaler = flat == flat_mode::scaler;
         const bool own_picture = !f.screen_pixels.empty();
         const eka2l1::vec2 target_size = scr->current_mode().size * scr->display_scale_factor;
         const float view[4] = { static_cast<float>(target_size.x) / pw, static_cast<float>(target_size.y) / ph, 0.0f, 0.0f };
+
+        // At the picture's own size (the speed mode: the GPU draws the 3D so
+        // that the guest need not, not to make it sharper) there is nothing
+        // to enlarge. The flat picture is its pixels whichever way was
+        // chosen, so the scaler's two passes and the search around every
+        // pixel are left out.
+        const bool own_size = target_size == picture_size;
+        const bool smooth = flat == flat_mode::smooth && !own_size;
+        const bool scaler = flat == flat_mode::scaler && !own_size;
+        const float pass_options[4] = { 0.0f, own_size ? 1.0f : 0.0f, 0.0f, 0.0f };
 
         auto picture_pass = [&](const float pass) {
             const float params[4] = { pass, smooth ? 1.0f : 0.0f, pw, ph };
@@ -1310,6 +1336,7 @@ void main() {
             builder.bind_texture(picture, 0);
             builder.set_texture_for_shader(0, screen_loc_, drivers::shader_module_type::fragment);
             builder.set_dynamic_uniform(params_loc_, drivers::shader_var_type::vec4, params, sizeof(params));
+            builder.set_dynamic_uniform(options_loc_, drivers::shader_var_type::vec4, pass_options, sizeof(pass_options));
             builder.draw_arrays(drivers::graphics_primitive_mode::triangles, 0, QUAD_VERTICES, 0);
         };
 
@@ -1378,7 +1405,7 @@ void main() {
         compare = compare && !own_picture;
         builder.bind_texture(compare ? before_ : picture, 2);
         builder.bind_texture(compare ? after_ : picture, 3);
-        const float options[4] = { compare ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+        const float options[4] = { compare ? 1.0f : 0.0f, pass_options[1], 0.0f, 0.0f };
 
         if (scaler) {
             const float params[4] = { view[0], view[1], pw, ph };

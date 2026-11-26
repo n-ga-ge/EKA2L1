@@ -96,6 +96,9 @@ namespace eka2l1::enhance {
         float scale_in_use();
 
         std::uint64_t composed();
+        // Presents at the game's own size that had no 3D in them and were
+        // left as the screen made them.
+        std::uint64_t passed();
         std::uint64_t presents();
         std::size_t cached_textures();
         std::uint64_t uploads();
@@ -145,6 +148,7 @@ namespace eka2l1::enhance {
         std::shared_ptr<const frame> shown_;
         float scale_in_use_ = 0;
         std::uint64_t composed_ = 0;
+        std::uint64_t passed_ = 0;
         std::uint64_t presents_ = 0;
         std::uint64_t uploads_ = 0;
         std::size_t cache_size_ = 0;
