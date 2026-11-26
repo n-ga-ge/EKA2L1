@@ -6,6 +6,7 @@
 #include <common/thread.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <thread>
 
@@ -171,6 +172,10 @@ namespace eka2l1::epoc::bt::web {
                 evt.data.clear();
             }
 
+            // Everything takes the link's transit time, the news of who came
+            // and went too, so that nothing overtakes a frame.
+            evt.due = std::chrono::steady_clock::now() + std::chrono::microseconds(TRANSIT_US);
+
             queued_bytes_ += evt.data.size();
             queue_.push_back(std::move(evt));
         }
@@ -240,6 +245,10 @@ namespace eka2l1::epoc::bt::web {
                     overflow_queued_ = false;
                 }
             }
+
+            // The queue is in the order of arrival, so each one is due no
+            // earlier than the one before it.
+            std::this_thread::sleep_until(evt.due);
 
             handle(evt);
         }

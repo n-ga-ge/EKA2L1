@@ -21,6 +21,7 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -56,7 +57,9 @@ namespace eka2l1::web {
     }
 
     bool net_route(const control::request &req, control::response &res) {
-        if (req.path != std::vector<std::string>{ "v1", "net" }) {
+        const bool calls = (req.path == std::vector<std::string>{ "v1", "net", "trace" });
+
+        if (!calls && (req.path != std::vector<std::string>{ "v1", "net" })) {
             return false;
         }
 
@@ -66,7 +69,73 @@ namespace eka2l1::web {
         }
 
         epoc::bt::web::diagnostics diag;
+        diag.want_calls = calls;
         epoc::bt::web::diagnose(diag);
+
+        if (calls) {
+            // GET /v1/net/trace: the guest's last socket calls and the events
+            // among them, oldest first, as text. One line each:
+            //
+            //   <n> <host us> <guest us> <op> <protocol> <port> <asked> <arg> <result> <first bytes, hex>
+            //
+            // send         asked = bytes, result = bytes sent or the error
+            // recv         asked = the buffer, arg = the flags, result = bytes queued
+            //              then, or the error of a read refused at once
+            // recv-done    asked = the buffer, arg = the code the read completed
+            //              with, result = bytes read
+            // recv-cancel  result = 1 when a read was pending
+            // getopt, setopt, ioctl   asked = the option or command, arg = its
+            //              level, result = the value read (0 for the other two),
+            //              or -1 when the inet base class answers
+            // an event of GET /v1/net   arg = the peer, result = its result
+            //
+            // Text, since two players' traces are compared by eye and by grep.
+            // `n` counts the calls since the guest's Bluetooth started: `after`
+            // (a line's n) and `max` (lines) take a long trace in pieces. Times
+            // would not do for that: several calls share a microsecond.
+            std::uint64_t after = std::strtoull(req.param("after", "0").c_str(), nullptr, 10);
+            std::size_t left = static_cast<std::size_t>(std::strtoull(req.param("max", "0").c_str(), nullptr, 10));
+            if (!left) {
+                left = diag.calls.size();
+            }
+
+            // A number from before the guest was started again: there is a new trace.
+            if (diag.calls.empty() || (after > diag.calls.back().seq)) {
+                after = 0;
+            }
+
+            std::string text;
+            char line[224];
+
+            for (const auto &call : diag.calls) {
+                if (call.seq <= after) {
+                    continue;
+                }
+
+                if (!left--) {
+                    break;
+                }
+
+                const char *protocol = epoc::bt::web::protocol_name(call.protocol);
+                int length = std::snprintf(line, sizeof(line), "%llu %llu %llu %s %s %u %u %lld %lld ",
+                    static_cast<unsigned long long>(call.seq), static_cast<unsigned long long>(call.us),
+                    static_cast<unsigned long long>(call.guest_us), call.op, *protocol ? protocol : "-", call.port,
+                    call.asked, static_cast<long long>(call.arg), static_cast<long long>(call.result));
+                text.append(line, static_cast<std::size_t>(length));
+
+                for (std::size_t i = 0; i < call.head_size; i++) {
+                    length = std::snprintf(line, sizeof(line), "%02x", call.head[i]);
+                    text.append(line, static_cast<std::size_t>(length));
+                }
+
+                text.push_back('\n');
+            }
+
+            res = control::response();
+            res.content_type = "text/plain";
+            res.body = std::move(text);
+            return true;
+        }
 
         control::json::array peers;
         for (const auto &peer : diag.peers) {

@@ -105,6 +105,8 @@ namespace eka2l1::epoc::bt::web {
     static constexpr std::int64_t LISTEN_GRACE_US = 1500 * 1000;
     static constexpr std::size_t MAX_WAITING_CALLS = 8;
     static constexpr std::size_t MAX_EVENTS = 32;
+    static constexpr std::size_t MAX_TRACE = 4096;
+    static constexpr std::size_t TRACE_HEAD = 40;
 
     struct channel;
     struct listener;
@@ -222,6 +224,24 @@ namespace eka2l1::epoc::bt::web {
             int result;
         };
 
+        /// One socket call of the guest, its completion, or an event (GET /v1/net/trace).
+        /// The counters say that bytes crossed; this says when the guest asked
+        /// for them and when it got them, which is what a game that runs in
+        /// step with the other player's depends on.
+        struct call {
+            std::uint64_t seq = 0; ///< Counts every call since the stack was made: what a reader continues from.
+            std::uint64_t us = 0; ///< Host time since the stack was made.
+            std::uint64_t guest_us = 0; ///< The guest's clock at that moment.
+            const char *op = "";
+            std::uint16_t protocol = 0;
+            std::uint32_t port = 0;
+            std::uint32_t asked = 0; ///< Bytes asked for, or the option or command.
+            std::int64_t arg = 0; ///< Flags, the level, or a read's completion code.
+            std::int64_t result = 0; ///< Bytes moved, the value, or the error.
+            std::uint8_t head_size = 0;
+            std::array<std::uint8_t, TRACE_HEAD> head{}; ///< The first bytes that were sent or read.
+        };
+
         struct counters {
             std::uint64_t frames_in = 0;
             std::uint64_t frames_out = 0;
@@ -248,6 +268,9 @@ namespace eka2l1::epoc::bt::web {
         std::vector<connection> connections;
         std::vector<event> events;
         counters totals;
+
+        bool want_calls = false; ///< Ask diagnose() for `calls` too.
+        std::vector<call> calls;
     };
 
     std::string address_to_string(const device_address &addr);
@@ -292,6 +315,9 @@ namespace eka2l1::epoc::bt::web {
         std::vector<waiting_call> waiting_calls_;
 
         std::deque<diagnostics::event> events_;
+        std::vector<diagnostics::call> calls_; ///< A ring of MAX_TRACE entries.
+        std::size_t calls_next_ = 0;
+        std::uint64_t calls_total_ = 0;
         diagnostics::counters totals_;
         std::chrono::steady_clock::time_point born_;
 
@@ -364,6 +390,11 @@ namespace eka2l1::epoc::bt::web {
         bool can_complete(const epoc::notify_info &info) const;
 
         void note(const char *op, const std::uint16_t protocol, const std::uint32_t port, const int peer, const int result);
+
+        /// Record a socket call for GET /v1/net/trace. `op` is a literal; `data` is
+        /// what was sent or read, of which the first TRACE_HEAD bytes are kept.
+        void trace(const char *op, const std::uint16_t protocol, const std::uint32_t port, const std::uint32_t asked,
+            const std::int64_t arg, const std::int64_t result, const std::uint8_t *data = nullptr, const std::size_t size = 0);
 
         diagnostics::counters &totals() {
             return totals_;
