@@ -168,4 +168,98 @@ namespace eka2l1::enhance {
 
         return written;
     }
+
+    // A colour (0xAABBGGRR) as a pixel of a format that can hold the key colour.
+    static std::uint32_t encode_pixel(const texture_format format, const std::uint32_t rgba) {
+        const std::uint32_t r = rgba & 0xFF, g = (rgba >> 8) & 0xFF, b = (rgba >> 16) & 0xFF;
+        switch (format) {
+        case FORMAT_RGB444:
+            return ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+        case FORMAT_ARGB4444:
+            return 0xF000 | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+        case FORMAT_RGB565:
+            return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+        case FORMAT_RGB555:
+            return ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        case FORMAT_ARGB1555:
+            return 0x8000 | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        case FORMAT_ARGB8888:
+            return 0xFF000000 | (r << 16) | (g << 8) | b;
+        default:
+            return (r << 16) | (g << 8) | b;
+        }
+    }
+
+    std::uint64_t unkey(kernel::process *pr, const target_ref &target, const std::uint32_t *picture, const std::uint32_t width,
+        const std::uint32_t height, const float scale) {
+        std::uint32_t raw = 0, size = 0;
+        if (!pr || !picture || !key_pixel(target.format, raw, size) || !target.width || !target.height) {
+            return 0;
+        }
+
+        const std::uint32_t pitch = target.pitch ? target.pitch : target.width * size;
+        if (pitch < target.width * size) {
+            return 0;
+        }
+
+        const std::uint32_t mask = (size == 4) ? 0xFFFFFFFF : ((1U << (size * 8)) - 1);
+        // The colour bits only: a 12-bit screen keeps its top four bits as it likes.
+        const std::uint32_t colour_mask = (target.format == FORMAT_RGB444) ? 0x0FFF
+            : (target.format == FORMAT_ARGB4444)                         ? 0x0FFF
+            : (target.format == FORMAT_ARGB1555)                         ? 0x7FFF
+            : (target.format == FORMAT_ARGB8888 || target.format == FORMAT_XRGB8888) ? 0xFFFFFF
+                                                                         : mask;
+
+        std::vector<std::uint8_t> row(std::size_t(target.width) * size);
+        std::uint64_t written = 0;
+
+        for (std::uint32_t y = 0; y < target.height; y++) {
+            const std::uint32_t at = target.pixels + y * pitch;
+            const void *from = pr->get_ptr_on_addr_space(at);
+            // A row may cross a page; read it the way it is written.
+            bool readable = from && ((at & 0xFFF) + row.size() <= 0x1000);
+            if (readable) {
+                std::memcpy(row.data(), from, row.size());
+            } else {
+                readable = true;
+                for (std::size_t done = 0; done < row.size();) {
+                    const std::uint32_t addr = at + static_cast<std::uint32_t>(done);
+                    const std::size_t chunk = std::min<std::size_t>(row.size() - done, 0x1000 - (addr & 0xFFF));
+                    const void *part = pr->get_ptr_on_addr_space(addr);
+                    if (!part) {
+                        readable = false;
+                        break;
+                    }
+                    std::memcpy(row.data() + done, part, chunk);
+                    done += chunk;
+                }
+            }
+            if (!readable) {
+                continue;
+            }
+
+            const std::uint32_t source_y = std::min<std::uint32_t>(height - 1, static_cast<std::uint32_t>((y + 0.5f) * scale));
+            bool changed = false;
+            for (std::uint32_t x = 0; x < target.width; x++) {
+                std::uint32_t pixel = 0;
+                std::memcpy(&pixel, row.data() + std::size_t(x) * size, size);
+                if ((pixel & colour_mask) != (raw & colour_mask)) {
+                    continue;
+                }
+
+                const std::uint32_t source_x = std::min<std::uint32_t>(width - 1, static_cast<std::uint32_t>((x + 0.5f) * scale));
+                const std::uint32_t value = encode_pixel(target.format, picture[std::size_t(source_y) * width + source_x])
+                    | (pixel & mask & ~colour_mask);
+                std::memcpy(row.data() + std::size_t(x) * size, &value, size);
+                changed = true;
+                written++;
+            }
+
+            if (changed) {
+                write_guest(pr, at, row.data(), static_cast<std::uint32_t>(row.size()));
+            }
+        }
+
+        return written;
+    }
 }

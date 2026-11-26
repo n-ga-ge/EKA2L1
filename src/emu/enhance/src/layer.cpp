@@ -719,6 +719,57 @@ void main() {
         }
     }
 
+    bool layer::restore_picture(kernel::process *pr, const target_ref &target, std::uint64_t &written) {
+        written = 0;
+        {
+            const std::lock_guard<std::mutex> guard(lock_);
+            if (!wanted()) {
+                return false;
+            }
+        }
+
+        // `driver_` is only touched with the kernel lock held, which the
+        // guest's thread holds here; `broken_` is atomic.
+        window_server *server = window_server_of(sys_);
+        drivers::graphics_driver *driver = sys_->get_graphics_driver();
+        if (!server || !driver || broken_ || driver != driver_) {
+            return false;
+        }
+
+        for (epoc::screen *scr = server->get_screens(); scr; scr = scr->next) {
+            if (scr->compositor.load() != this || !scr->screen_texture || scr->is_framebuffer_upside_down()) {
+                continue;
+            }
+
+            // The screen texture is at the layer's scale. Read back once, as
+            // the window server does when it syncs the screen's buffer; it
+            // waits for the graphics thread to have drawn what was presented.
+            // Its size as the window server makes it (truncated).
+            const float scale = scr->display_scale_factor;
+            const eka2l1::vec2 size = scr->current_mode().size;
+            const eka2l1::vec2 scaled = size * scale;
+            if (scaled.x <= 0 || scaled.y <= 0 || !(scale >= 1.0f)) {
+                continue;
+            }
+
+            const std::uint32_t width = static_cast<std::uint32_t>(scaled.x);
+            const std::uint32_t height = static_cast<std::uint32_t>(scaled.y);
+            std::vector<std::uint32_t> picture(std::size_t(width) * height);
+            if (!drivers::read_bitmap(driver, scr->screen_texture, eka2l1::point(0, 0), eka2l1::object_size(width, height), 32,
+                    reinterpret_cast<std::uint8_t *>(picture.data()))) {
+                return false;
+            }
+
+            target_ref inside = target;
+            inside.width = std::min<std::uint32_t>(target.width, static_cast<std::uint32_t>(size.x));
+            inside.height = std::min<std::uint32_t>(target.height, static_cast<std::uint32_t>(size.y));
+            written = unkey(pr, inside, picture.data(), width, height, scale);
+            return true;
+        }
+
+        return false;
+    }
+
     bool layer::ensure_resources(drivers::graphics_driver *driver) {
         if (driver != driver_) {
             // Another driver: what was made with the old one went with it.
