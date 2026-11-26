@@ -8,6 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
+
 // Counters of the browser build's diagnostics (GET /v1/web/diag, section
 // "speed"): how busy the emulated processor is: the scheduler, the timers, the interpreter.
 //
@@ -18,33 +22,69 @@
 namespace eka2l1::webdiag {
     /// The clock every time in this file is taken on, in microseconds. Never 0,
     /// which the "since" fields below use for "not now".
+    ///
+    /// In the browser it is the page's own clock, read directly: the standard
+    /// library's clocks read it too, but through WASI's clock_time_get (a 64-bit
+    /// integer made from a BigInt, the heap's views looked at again), which
+    /// took 1 microsecond a reading in Chrome; and the calls are timed by it
+    /// hundreds of thousands of times a second (8% of the work of a game that
+    /// asks for the time that often).
     inline std::uint64_t speed_clock_us() {
+#ifdef __EMSCRIPTEN__
+        return static_cast<std::uint64_t>(emscripten_get_now() * 1000.0) + 1;
+#else
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()) + 1;
+#endif
     }
 
+    /// One batch of `readings` readings of speed_clock_us(): nanoseconds a reading.
+    inline std::uint64_t speed_clock_batch_ns(const int readings) {
+        std::uint64_t sink = 0;
+        const auto from = std::chrono::steady_clock::now();
+        for (int i = 0; i < readings; i++) {
+            sink += speed_clock_us();
+        }
+        const auto to = std::chrono::steady_clock::now();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
+        return static_cast<std::uint64_t>(ns > 0 ? ns : 0) / readings + (sink == 0 ? 1 : 0);
+    }
+
+    inline constexpr int SPEED_CLOCK_READINGS = 400;
+    inline std::atomic<std::uint64_t> speed_clock_cost{ 0 };
+
     /// What one reading of speed_clock_us() costs, in nanoseconds: measured
-    /// once, in batches long enough to see past a coarse clock, and the
-    /// cheapest batch taken, since the thread can be stopped in any of them
-    /// (one measurement in a single batch said 66 microseconds).
+    /// in batches long enough to see past a coarse clock, and the cheapest
+    /// batch taken, since the thread can be stopped in any of them (one
+    /// measurement in a single batch said 66 microseconds). First measured
+    /// at the first use, and again from time to time by
+    /// speed_clock_cost_again().
     inline std::uint64_t speed_clock_cost_ns() {
-        static const std::uint64_t cost = [] {
-            constexpr int BATCHES = 24;
-            constexpr int READINGS = 400;
-            std::uint64_t least = ~0ULL;
-            std::uint64_t sink = 0;
-            for (int batch = 0; batch < BATCHES; batch++) {
-                const auto from = std::chrono::steady_clock::now();
-                for (int i = 0; i < READINGS; i++) {
-                    sink += speed_clock_us();
-                }
-                const auto to = std::chrono::steady_clock::now();
-                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
-                least = std::min<std::uint64_t>(least, static_cast<std::uint64_t>(ns > 0 ? ns : 0) / READINGS);
-            }
-            return least + (sink == 0 ? 1 : 0);
-        }();
-        return cost;
+        const std::uint64_t known = speed_clock_cost.load(std::memory_order_relaxed);
+        if (known) {
+            return known;
+        }
+        std::uint64_t least = ~0ULL;
+        for (int batch = 0; batch < 24; batch++) {
+            least = (std::min)(least, speed_clock_batch_ns(SPEED_CLOCK_READINGS));
+        }
+        least = (std::max<std::uint64_t>)(least, 1);
+        speed_clock_cost.store(least, std::memory_order_relaxed);
+        return least;
+    }
+
+    /// One more batch, on the thread that runs the guest, and the cheaper of
+    /// it and what was known kept. A browser reads its clock through
+    /// JavaScript that it compiles only once it has run for a while, so the
+    /// first measurement, made before that, said 1 microsecond a reading in
+    /// Chrome where it later costs some 130 ns (the profile of a game that
+    /// reads the clock 750,000 times a second), and the readings taken out of
+    /// the calls' time then took all of it.
+    inline void speed_clock_cost_again() {
+        const std::uint64_t now = (std::max<std::uint64_t>)(speed_clock_batch_ns(SPEED_CLOCK_READINGS), 1);
+        if (now < speed_clock_cost_ns()) {
+            speed_clock_cost.store(now, std::memory_order_relaxed);
+        }
     }
 
     /// A time that is running: the total of the stretches that ended, and the
@@ -205,6 +245,7 @@ namespace eka2l1::webdiag {
     inline constexpr std::uint32_t SPEED_CALL_SAMPLE = 32;
     inline constexpr std::uint64_t SPEED_CALL_QUICK_US = 2;
     inline constexpr std::uint64_t SPEED_CALL_SLOW_US = 200;
+    inline constexpr std::uint32_t SPEED_CLOCK_AGAIN = 4096;
 
     /// What is known of the system calls of one number. Only the thread that
     /// runs the guest touches it.
@@ -223,6 +264,7 @@ namespace eka2l1::webdiag {
     struct speed_call_kinds {
         speed_call_kind kinds[SPEED_CALL_KINDS];
         std::uint32_t random = 0x9E3779B9U;
+        std::uint32_t timed = 0; // calls timed, for measuring the clock again every SPEED_CLOCK_AGAIN of them
 
         /// All of the number counts: its upper bits tell the classes of
         /// calls apart, the lower ones the calls of a class.
@@ -291,6 +333,10 @@ namespace eka2l1::webdiag {
                 speed.call_us.store(speed.call_us.load(std::memory_order_relaxed) + counted, std::memory_order_relaxed);
                 const std::uint64_t clock_ns = speed_clock_cost_ns() * ((sampled && !waited) ? SPEED_CALL_SAMPLE : 1);
                 speed.call_clock_ns.store(speed.call_clock_ns.load(std::memory_order_relaxed) + clock_ns, std::memory_order_relaxed);
+
+                if (++kinds.timed % SPEED_CLOCK_AGAIN == 0) {
+                    speed_clock_cost_again();
+                }
 
                 if (waited) {
                     kind.timed = 0;
