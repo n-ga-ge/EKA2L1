@@ -1315,12 +1315,20 @@ namespace eka2l1::epoc::bt::web {
         // takes the time of a new link before anything here hears of it, and
         // the caller's CLOSE in that time ends it unseen (handle_close).
         //
+        //
+        // That is for a caller that does not confirm its calls, a build from
+        // before FRAME_FLAG_CONFIRMS. One that does needs no holding and loses
+        // no time here: no listener hears of its call before it has said that
+        // it still holds it (admit_call), and its own side has taken the time
+        // of a new link already (connect).
+        //
         // Peers that never dropped a link are not held: their calls arrive as
         // they always did. A stopped emulator does not hold either, its timers
         // stand still.
         const ntimer *timing = kern_ ? kern_->get_ntimer() : nullptr;
 
-        if (peer->link_dropped && !peer->linked && timing && !timing->is_paused() && (waiting_calls_.size() < MAX_WAITING_CALLS)) {
+        if (!confirms && peer->link_dropped && !peer->linked && timing && !timing->is_paused()
+            && (waiting_calls_.size() < MAX_WAITING_CALLS)) {
             waiting_call call{ src, conn, protocol, port, 0, true, confirms };
 
             call.timer = start_timer(LINK_SETUP_US, [this, src, conn, protocol, port, confirms]() {
@@ -1597,6 +1605,8 @@ namespace eka2l1::epoc::bt::web {
         }
 
         // The link itself, the last frame of the drop: one timer for all of it.
+        peer->link_dropped = true;
+
         std::vector<std::pair<bool, std::uint32_t>> connections;
         connections.swap(peer->detaching);
 
@@ -1631,10 +1641,6 @@ namespace eka2l1::epoc::bt::web {
 
         if (!connected) {
             set_linked(src, false);
-        }
-
-        if (peer_info *peer = find_peer(src)) {
-            peer->link_dropped = true;
         }
 
         note("acl-down", BTLINK_MANAGER_PROTOCOL_ID, 0, src, epoc::error_disconnected);

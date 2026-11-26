@@ -120,8 +120,10 @@ namespace eka2l1::epoc::bt::web {
     /// How long a call takes to leave when it has to bring up a link that is
     /// not there: see connect(). The caller's part of a link's setup.
     static constexpr std::int64_t LINK_PAGE_US = 500 * 1000;
-    /// How long a call takes to arrive when the two have to make a link again
-    /// after one of them dropped it (stack::handle_connect). The callee's part.
+    /// How long a call that its caller will not confirm takes to arrive when
+    /// the two have to make a link again after one of them dropped it
+    /// (stack::handle_connect): what LINK_PAGE_US and the confirmation are
+    /// between two builds that have them.
     static constexpr std::int64_t LINK_SETUP_US = 300 * 1000;
     /// How long a link that the other side dropped is still there on this
     /// side: see handle_close(). Between two phones the one that drops a link
