@@ -70,6 +70,15 @@ export const ADAPT = {
   // time is no such sign by itself: it has a core of its own (seen with the
   // emulation slowed eight times, where the game waited 1% of the time).
   pictureWaits: 0.25,
+  // The speed mode is kept when the game draws at least this share of the
+  // frames a second it drew before it: half a minute after the page switched
+  // it on, the frames are counted again, and a mode that made the game
+  // slower is switched off for good. With the recompiler a game's own
+  // drawing is cheap, and Firefox's WebGL draws the 3D slowly enough that
+  // the mode can cost more than it saves (Stunt Car Extreme slowed four
+  // times: 21 to 28 frames a second with it, 27 to 33 without; in Chrome 48
+  // to 53 with it, 36 without).
+  keepShare: 0.9,
   // The canvas of the `canvas` step, in multiples of the game's picture, by
   // the filter that enlarges it. See canvasMultiple().
   canvas: { nearest: 1, linear: 2, other: 3 },
@@ -166,7 +175,7 @@ export function loweredSize({ on, resolution, filter, screen, scale, layer = 0 }
 //              game's 3D is drawn at now by the graphics card (0: it is not;
 //              1: the speed mode; a number)
 //   lowerable  whether the picture step would make the canvas smaller now
-// Resolves to { measured, software, pace, codes, waits, canvasOpen,
+// Resolves to { measured, fps, software, pace, codes, waits, canvasOpen,
 // canvasCosts, speedOpen, speed }.
 export function adaptFacts({ adapt, enhance, support, collected, display, lowerable }) {
   const device = own(adapt, 'device');
@@ -180,6 +189,8 @@ export function adaptFacts({ adapt, enhance, support, collected, display, lowera
     // Long enough a stretch of play for the diagnostics' word on the picture
     // to count (as for the pace: speedmode.js).
     measured: own(own(section, 'data'), 'seconds') >= SPEED_MODE.measuredS,
+    // Frames a second the game showed over that stretch.
+    fps: Number.isFinite(own(own(own(section, 'data'), 'fps'), 'average')) ? own(own(own(section, 'data'), 'fps'), 'average') : null,
     software: speed.software,
     pace: speed.pace,
     codes: speed.codes,
@@ -219,12 +230,25 @@ function canvasWanted(facts) {
 
 // One look. `state` is the session's state with the running game's speed
 // mode state as `speed` (null for a game without one); the result is
-// { state, took }: the next state, and the step this look took ('canvas',
-// 'speed' or null). app.js then makes the step happen.
+// { state, took }: the next state, and what this look did ('canvas',
+// 'speed', 'speed-undone' or null). app.js then makes it happen.
+//
+// The speed mode's state carries, once the page switched it on, `fpsBefore`
+// (the frames a second before), and after the check `checked` and
+// `fpsAfter`; a mode switched off again by the check has `undone`, and is
+// never switched on again in the session.
 export function adaptStep(state, facts) {
   const canvas = state.canvas || { on: false, why: null, seen: 0 };
   const speed = state.speed || null;
   if (state.rest > 0) return { state: { ...state, canvas, rest: state.rest - 1 }, took: null };
+
+  // Half a minute after the speed mode came on by itself: did it help?
+  if (speed && speed.on && speed.fpsBefore > 0 && !speed.checked && facts.measured && Number.isFinite(facts.fps)) {
+    if (facts.fps < ADAPT.keepShare * speed.fpsBefore) {
+      return { state: { ...state, canvas, speed: { on: false, why: 'no-gain', seen: 0, undone: true, fpsBefore: speed.fpsBefore, fpsAfter: facts.fps }, rest: 0 }, took: 'speed-undone' };
+    }
+    return { state: { ...state, canvas, speed: { ...speed, checked: true, fpsAfter: facts.fps } }, took: null };
+  }
 
   // The picture first: it is the cheaper step, and while it is being
   // counted the speed mode waits. A step that is taken is never taken again.
@@ -240,10 +264,13 @@ export function adaptStep(state, facts) {
   }
   const idle = canvas.on ? canvas : { on: false, why: null, seen: 0 };
 
-  // The speed mode: only while "3D resolution" is on its default.
-  if (!speed || speed.on || !facts.speedOpen) return { state: { ...state, canvas: idle, rest: 0 }, took: null };
+  // The speed mode: only while "3D resolution" is on its default, not again
+  // after it was undone, and from a stretch of play long enough to compare
+  // the frames with afterwards.
+  if (!speed || speed.on || speed.undone || !facts.speedOpen || !facts.measured || !(facts.fps > 0)) return { state: { ...state, canvas: idle, rest: 0 }, took: null };
   const next = speedModeStep(speed, facts.speed);
-  return { state: { ...state, canvas: idle, speed: next, rest: next.on ? ADAPT.restChecks : 0 }, took: next.on ? 'speed' : null };
+  if (!next.on) return { state: { ...state, canvas: idle, speed: next, rest: 0 }, took: null };
+  return { state: { ...state, canvas: idle, speed: { ...next, fpsBefore: facts.fps }, rest: ADAPT.restChecks }, took: 'speed' };
 }
 
 // What was done, for the dialog and the report: { device, steps }, where

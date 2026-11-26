@@ -21,9 +21,9 @@ const allowed = { engine: 'xforge', speed: true, state: 'ready', answer: { activ
 // What Diagnostics.collect() gives, as far as the decision reads it.
 // `waitShare` is the picture section's: how long the game stood still for
 // its picture, which counts with graphics-bound.
-const collected = ({ pace = null, seconds = 30, codes = [], waitShare = codes.includes('graphics-bound') ? 0.4 : 0.02 } = {}) => ({
+const collected = ({ pace = null, seconds = 30, fps = 20, codes = [], waitShare = codes.includes('graphics-bound') ? 0.4 : 0.02 } = {}) => ({
   findings: codes.map((code) => ({ code, level: 'warn' })),
-  sections: [{ id: 'speed', data: { pace, seconds } }, { id: 'graphics', data: { waitShare } }],
+  sections: [{ id: 'speed', data: { pace, seconds, fps: { average: fps } } }, { id: 'graphics', data: { waitShare } }],
 });
 
 // The looks app.js takes, one after the other, with the same facts.
@@ -86,15 +86,18 @@ test('a slow device with a graphics card: the speed mode at the first look, the 
   const start = adaptStart(deviceFacts(gpu, { score: 0.2 }));
   assert.equal(start.canvas.on, false);
   // The device test's word counts as the finding it would be in the dialog.
-  const facts = adaptFacts({ adapt: start, enhance: allowed, support: gpu, collected: collected({ pace: null, seconds: 5 }), display, lowerable: true });
-  assert.equal(facts.speed.codes.includes('device-slow'), true);
+  // It needs half a minute of play measured, so that the frames can be compared afterwards.
+  const early = adaptFacts({ adapt: start, enhance: allowed, support: gpu, collected: collected({ pace: null, seconds: 5 }), display, lowerable: true });
+  assert.equal(early.speed.codes.includes('device-slow'), true);
+  assert.equal(adaptStep({ ...start, speed: speedModeStart() }, early).took, null);
+  const facts = adaptFacts({ adapt: start, enhance: allowed, support: gpu, collected: collected({ pace: null, fps: 12 }), display, lowerable: true });
   const step = adaptStep({ ...start, speed: speedModeStart() }, facts);
   assert.equal(step.took, 'speed');
-  assert.deepEqual(step.state.speed, { on: true, why: 'device-slow', seen: 1 });
+  assert.deepEqual(step.state.speed, { on: true, why: 'device-slow', seen: 1, fpsBefore: 12 });
   assert.equal(step.state.canvas.on, false);
   // The same when the diagnostics already see the game held back.
   const held = adaptFacts({ adapt: start, enhance: allowed, support: gpu, collected: collected({ pace: 'device', codes: ['cpu-bound'] }), display, lowerable: true });
-  assert.deepEqual(adaptStep({ ...start, speed: speedModeStart() }, held).state.speed, { on: true, why: 'device-slow', seen: 1 });
+  assert.deepEqual(adaptStep({ ...start, speed: speedModeStart() }, held).state.speed, { on: true, why: 'device-slow', seen: 1, fpsBefore: 20 });
   // A game that does not allow the speed mode has nothing to take.
   const plain = adaptFacts({ adapt: start, enhance: null, support: gpu, collected: collected({ pace: 'device', codes: ['cpu-bound'] }), display, lowerable: true });
   assert.deepEqual(looks(start, plain, 10).took.filter(Boolean), []);
@@ -132,6 +135,31 @@ test('while it runs: the picture first when the picture is in the way, one step 
   assert.equal(later.state.speed.on, true);
   const worse = looks(next.state, both, 20);
   assert.deepEqual(worse.took.filter(Boolean), []);
+});
+
+test('a speed mode that made the game slower is switched off again, once and for good', () => {
+  const start = { ...adaptStart(deviceFacts(gpu, { score: 0.2 })), speed: speedModeStart() };
+  const at = (fps) => adaptFacts({ adapt: start, enhance: allowed, support: gpu, collected: collected({ pace: 'device', codes: ['cpu-bound'], fps }), display, lowerable: true });
+  const on = adaptStep(start, at(30));
+  assert.equal(on.took, 'speed');
+  // Half a minute of rest, then the frames are counted again.
+  const rested = looks(on.state, at(24), ADAPT.restChecks);
+  assert.deepEqual(rested.took, Array(ADAPT.restChecks).fill(null));
+  assert.equal(rested.state.speed.on, true);
+  // 24 is less than nine tenths of 30: off, and never on again.
+  const undone = adaptStep(rested.state, at(24));
+  assert.equal(undone.took, 'speed-undone');
+  assert.deepEqual(undone.state.speed, { on: false, why: 'no-gain', seen: 0, undone: true, fpsBefore: 30, fpsAfter: 24 });
+  assert.deepEqual(looks(undone.state, at(5), 20).took.filter(Boolean), []);
+  // A mode that kept the frames (or gained some) stays, and is not looked at again.
+  const kept = adaptStep(rested.state, at(28));
+  assert.equal(kept.took, null);
+  assert.deepEqual(kept.state.speed, { on: true, why: 'device-slow', seen: 1, fpsBefore: 30, checked: true, fpsAfter: 28 });
+  assert.deepEqual(looks(kept.state, at(10), 20).took.filter(Boolean), []);
+  assert.equal(looks(kept.state, at(10), 20).state.speed.on, true);
+  // A stretch too short to count leaves the check for the next look.
+  const short = adaptFacts({ adapt: start, enhance: allowed, support: gpu, collected: collected({ pace: 'device', codes: ['cpu-bound'], fps: 5, seconds: 10 }), display, lowerable: true });
+  assert.equal(adaptStep(rested.state, short).state.speed.checked, undefined);
 });
 
 test('a look in between that says otherwise starts the count again', () => {

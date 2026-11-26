@@ -1058,6 +1058,10 @@ async function lookAtDevice() {
     console.log(`adapting to the device: this game's 3D is now drawn by the graphics card (${state.speed.why})`);
     applyEnhance();
     enhanceChanged();
+  } else if (took === 'speed-undone') {
+    console.log(`adapting to the device: the game drew ${state.speed.fpsAfter.toFixed(1)} frames a second with its 3D drawn by the graphics card and ${state.speed.fpsBefore.toFixed(1)} before, so it draws its 3D itself again`);
+    applyEnhance();
+    enhanceChanged();
   }
 }
 
@@ -1187,6 +1191,8 @@ function renderEnhance() {
   $('enhance-hint').textContent = scale === 1 && choice.scale.id === 'off'
     ? `Switched on by itself: this device is too slow for the game's own drawing, so the graphics card draws the game's 3D, at the game's own ${width}×${height}. The picture stays the same and the game runs faster. Choose Off to have the game draw it itself.`
     : scale === 1 ? `The graphics card draws the game's 3D at the game's own ${width}×${height}, so the emulated phone need not: the picture stays the same, and the game runs faster on a slow device.`
+      : scale === 0 && enhance.speed && choice.scale.id === 'off' && enhance.auto.undone
+        ? `${itself} The graphics card took the 3D over by itself for half a minute, and the game drew fewer frames a second that way (${enhance.auto.fpsAfter.toFixed(1)} against ${enhance.auto.fpsBefore.toFixed(1)}), so it was switched off again and stays off. Choose "Game's own size, by the graphics card" to have it all the same.`
       : scale === 0 && enhance.speed && choice.scale.id === 'off'
         ? `${itself} ${software ? 'On a device too slow for that the graphics card can take the 3D over, but this browser draws without one (software rendering), so that stays off.'
           : 'If this device turns out too slow for that, the graphics card takes the 3D over at the same size, which is faster.'}`
