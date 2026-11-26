@@ -10,6 +10,9 @@ namespace eka2l1 {
     namespace kernel {
         class process;
     }
+    namespace drivers {
+        struct input_event;
+    }
 }
 namespace eka2l1::control {
     enum class native_change { devices,
@@ -29,6 +32,8 @@ namespace eka2l1::control {
         std::function<void(bool)> pause;
         std::function<void(native_change)> changed;
         std::function<void(const double *)> acceleration;
+        // Takes a key or touch event in place of the window server, for a frontend that delivers input on a thread of its own.
+        std::function<void(const drivers::input_event &)> input;
         // Runs blocking work such as a package install whose prompts the frontend answers on its own UI thread.
         std::function<void(const std::function<void()> &)> run_blocking = [](const std::function<void()> &work) { work(); };
     };

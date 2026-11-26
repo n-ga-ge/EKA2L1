@@ -165,7 +165,15 @@ namespace eka2l1::web {
             symsys->startup();
         }
 
+        // The window server goes away with the guest: no key is handed to it
+        // from here on. The reset below gives the queue the new one.
+        input.detach();
+
         if (!symsys->set_device(static_cast<std::uint8_t>(index))) {
+            // The guest that ran still does when the device was refused
+            // outright, and is gone when its ROM could not be loaded: by
+            // then the kernel was emptied. The kernel says which.
+            find_window_server();
             return false;
         }
 
@@ -192,6 +200,8 @@ namespace eka2l1::web {
         }
 
         if (symsys && stage_two_inited) {
+            // As in boot_device().
+            input.detach();
             symsys->reset();
         }
     }
