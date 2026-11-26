@@ -311,7 +311,7 @@ namespace eka2l1::enhance {
     json engine::status() {
         json::array hooks;
         for (const profile_hook &hook : profile_hooks_) {
-            static const char *kinds[] = { "begin", "end", "draw", "set" };
+            static const char *kinds[] = { "begin", "end", "draw", "set", "resolve" };
             json::array addresses;
             for (const std::uint32_t addr : hook.addresses) {
                 addresses.push_back(hex(addr));
@@ -343,6 +343,8 @@ namespace eka2l1::enhance {
             { "cachedTextures", static_cast<std::int64_t>(layer_ ? layer_->cached_textures() : 0) },
             { "textureUploads", static_cast<std::int64_t>(layer_ ? layer_->uploads() : 0) },
             { "keyPixels", static_cast<std::int64_t>(key_pixels_) },
+            { "resolves", static_cast<std::int64_t>(resolves_) },
+            { "resolvedPixels", static_cast<std::int64_t>(resolved_pixels_) },
             { "layerFailed", layer_ && layer_->failed() },
             { "frames", static_cast<std::int64_t>(frame_counter_) },
             { "triangles", static_cast<std::int64_t>(last_ ? last_->vertices.size() / 3 : 0) },

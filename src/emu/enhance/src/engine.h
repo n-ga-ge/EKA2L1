@@ -80,7 +80,10 @@ namespace eka2l1::enhance {
         KIND_BEGIN,
         KIND_END,
         KIND_DRAW,
-        KIND_SET
+        KIND_SET,
+        // The guest is about to read its own picture (blend over it, copy
+        // it): put back what the screen shows where it has the key colour.
+        KIND_RESOLVE
     };
 
     enum draw_mode : std::uint8_t {
@@ -126,6 +129,17 @@ namespace eka2l1::enhance {
      *          cannot hold the key colour or its memory is not mapped.
      */
     std::uint64_t fill_key(kernel::process *pr, const target_ref &target, const vertex *corners, std::size_t count);
+
+    /**
+     * Replace every pixel in the key colour in the buffer the guest's
+     * rasteriser draws into with the colour of the picture given, which is
+     * `width` by `height` pixels, the target's size times `scale` (0xAABBGGRR,
+     * the top row first): each pixel takes the one at its centre.
+     *
+     * \returns The number of pixels written.
+     */
+    std::uint64_t unkey(kernel::process *pr, const target_ref &target, const std::uint32_t *picture,
+        std::uint32_t width, std::uint32_t height, float scale);
 
     class engine {
     public:
@@ -205,6 +219,12 @@ namespace eka2l1::enhance {
         bool has_target_ = false;
         target_ref target_;
         std::uint64_t key_pixels_ = 0;
+        // The key colour is in the target (`keyed_target_`) and was not
+        // resolved since: a `resolve` hook has something to do.
+        bool keyed_ = false;
+        target_ref keyed_target_;
+        kernel::process *keyed_process_ = nullptr;
+        std::uint64_t resolves_ = 0, resolved_pixels_ = 0;
         // Vertices of the frame being captured that are filled in the target already.
         std::size_t filled_ = 0;
         // Ranges of the frame's vertices whose drawing the guest skipped, keyed
@@ -227,6 +247,7 @@ namespace eka2l1::enhance {
         void run_draw(profile_hook &hook, std::uint16_t index, eval_context &ctx);
         std::int32_t texture_of(frame &f, const texture_ref &ref);
         frame &building(kernel::process *pr);
+        void note_keyed(kernel::process *pr, const target_ref &target, std::uint64_t pixels);
         void publish();
         void forget_frames();
         layer &the_layer();

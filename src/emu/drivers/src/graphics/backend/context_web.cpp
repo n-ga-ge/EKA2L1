@@ -3,6 +3,7 @@
 #include "context_web.h"
 
 #include <common/log.h>
+#include <drivers/graphics/backend/ogl/web_gl_state.h>
 
 #include <emscripten/html5.h>
 
@@ -43,6 +44,7 @@ namespace eka2l1::drivers::graphics {
         }
 
         make_current();
+        webgl::forget();
 
         int width = 0, height = 0;
         emscripten_webgl_get_drawing_buffer_size(handle_, &width, &height);

@@ -287,7 +287,8 @@ namespace eka2l1::drivers {
         // BGR/BGRA memory. Unpack the source straight to RGBA8 here to match
         // the RGBA8 texture the create path now allocates. Packed tightly, so
         // the texture row length is just dim.x.
-        std::vector<std::uint8_t> expanded_rgba;
+        // Kept between uploads, one for each thread that uploads (the graphics thread).
+        static thread_local std::vector<std::uint8_t> expanded_rgba;
 #if EKA2L1_PLATFORM(WEB)
         // 12bpp pixels are stored in 16-bit words.
         const bool expand_12bpp = (bmp->bpp == 12);
@@ -317,41 +318,75 @@ namespace eka2l1::drivers {
                 return;
             }
 
-            expanded_rgba.resize(static_cast<std::size_t>(dim.x) * static_cast<std::size_t>(dim.y) * 4);
+            // Every frame of a game that draws to the screen itself comes through here,
+            // so: one loop per depth with nothing to decide inside it, and a buffer
+            // that is kept (a vector made anew is also cleared before it is filled).
+            const std::size_t row_pixels = static_cast<std::size_t>(dim.x);
+            const std::size_t expanded_size = row_pixels * static_cast<std::size_t>(dim.y) * 4;
+            if (expanded_rgba.size() < expanded_size) {
+                expanded_rgba.resize(expanded_size);
+            }
             for (int y = 0; y < dim.y; y++) {
-                for (int x = 0; x < dim.x; x++) {
-                    const std::uint8_t *s = src + static_cast<std::size_t>(y) * src_row_bytes
-                        + static_cast<std::size_t>(x) * bytes_pp;
-                    std::uint8_t *d = expanded_rgba.data() + (static_cast<std::size_t>(y) * dim.x + x) * 4;
-                    if (bmp->bpp == 8) {
-                        // Gray / alpha mask: replicate so maskValue.r is coverage.
+                const std::uint8_t *s = src + static_cast<std::size_t>(y) * src_row_bytes;
+                std::uint8_t *d = expanded_rgba.data() + static_cast<std::size_t>(y) * row_pixels * 4;
+                switch (bmp->bpp) {
+                case 8:
+                    // Gray / alpha mask: replicate so maskValue.r is coverage.
+                    for (std::size_t x = 0; x < row_pixels; x++, s += 1, d += 4) {
                         d[0] = d[1] = d[2] = d[3] = s[0];
-                    } else if (bmp->bpp == 12) {
-                        // 0x0RGB, four bits per channel.
-                        const std::uint16_t p = static_cast<std::uint16_t>(s[0] | (s[1] << 8));
+                    }
+                    break;
+
+                case 12:
+                    // 0x0RGB, four bits per channel.
+                    for (std::size_t x = 0; x < row_pixels; x++, s += 2, d += 4) {
+                        const std::uint32_t p = static_cast<std::uint32_t>(s[0] | (s[1] << 8));
                         d[0] = static_cast<std::uint8_t>(((p >> 8) & 0xF) * 17);
                         d[1] = static_cast<std::uint8_t>(((p >> 4) & 0xF) * 17);
                         d[2] = static_cast<std::uint8_t>((p & 0xF) * 17);
                         d[3] = 255;
-                    } else if (bmp->bpp == 16) {
-                        // RGB565, R in the high bits.
-                        const std::uint16_t p = static_cast<std::uint16_t>(s[0] | (s[1] << 8));
-                        const std::uint8_t r5 = (p >> 11) & 0x1F, g6 = (p >> 5) & 0x3F, b5 = p & 0x1F;
-                        d[0] = (r5 << 3) | (r5 >> 2);
-                        d[1] = (g6 << 2) | (g6 >> 4);
-                        d[2] = (b5 << 3) | (b5 >> 2);
-                        d[3] = 255;
-                    } else {
-                        // 24/32bpp color16m/u/a is stored B,G,R,(A) in memory.
-                        d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 255;
-                        if (bmp->bpp == 32) {
-                            d[3] = s[3];
-                        }
                     }
+                    break;
+
+                case 16:
+                    // RGB565, R in the high bits.
+                    for (std::size_t x = 0; x < row_pixels; x++, s += 2, d += 4) {
+                        const std::uint32_t p = static_cast<std::uint32_t>(s[0] | (s[1] << 8));
+                        const std::uint32_t r5 = (p >> 11) & 0x1F, g6 = (p >> 5) & 0x3F, b5 = p & 0x1F;
+                        d[0] = static_cast<std::uint8_t>((r5 << 3) | (r5 >> 2));
+                        d[1] = static_cast<std::uint8_t>((g6 << 2) | (g6 >> 4));
+                        d[2] = static_cast<std::uint8_t>((b5 << 3) | (b5 >> 2));
+                        d[3] = 255;
+                    }
+                    break;
+
+                case 24:
+                    // 24/32bpp color16m/u/a is stored B,G,R,(A) in memory.
+                    for (std::size_t x = 0; x < row_pixels; x++, s += 3, d += 4) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                    break;
+
+                default:
+                    for (std::size_t x = 0; x < row_pixels; x++, s += 4, d += 4) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                    }
+                    break;
                 }
             }
             bmp->tex->update_data(this, 0, eka2l1::vec3(offset.x, offset.y, 0), eka2l1::vec3(dim.x, dim.y, 0), 0,
                 texture_format::rgba, texture_data_type::ubyte, expanded_rgba.data(), 0, 4);
+
+            // A large picture now and then (a splash screen) is not worth its megabytes kept.
+            if (expanded_rgba.capacity() > 1024 * 1024) {
+                std::vector<std::uint8_t>().swap(expanded_rgba);
+            }
         } else
 #else
         // Repack 0x0RGB to RGBA4444 because some drivers ignore RGBA4 channel swizzles.
