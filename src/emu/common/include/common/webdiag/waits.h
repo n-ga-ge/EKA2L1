@@ -83,18 +83,6 @@ namespace eka2l1::webdiag {
         // game of the catalogue was tried.
         std::atomic<bool> readback{ false };
 
-        // `due`: when the game's thread has nothing left to run it looks for
-        // timer events that are due and runs them itself, before it waits to
-        // be woken (kernel/src/scheduler.cpp). A wait of zero, which
-        // Shadowkey asks for 80 times a second and Call of Duty 45 times,
-        // otherwise takes two wake-ups of host threads: the timer thread's,
-        // to find the event due at once, and this thread's in turn, about a
-        // millisecond together on a busy machine. Threads that are ready
-        // still run first, as before: only the idle wait is cut short.
-        // `due_runs` counts the idle waits it was looked for at.
-        std::atomic<bool> due{ true };
-        std::atomic<std::uint64_t> due_runs{ 0 };
-
         // The commands the guest's thread waited for, by kind, and the time
         // from when each was in the queue until it had run. Then the same
         // for every other thread. The timer thread is the one that counts

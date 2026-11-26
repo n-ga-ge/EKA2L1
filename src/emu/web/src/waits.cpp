@@ -20,9 +20,6 @@
 //                            composed it, when it is at the guest's own size
 //                            (on: upstream's behaviour; off, which is how it
 //                            starts: never)
-//         { "due": bool }    whether the game's thread, about to idle, runs
-//                            the timer events that are due itself (on), or
-//                            leaves every one to the timer thread (off)
 //
 // Both requests answer
 //
@@ -72,7 +69,6 @@ namespace eka2l1::web {
             { "wake", webdiag::waits.wake },
             { "late", webdiag::waits.late },
             { "readback", webdiag::waits.readback },
-            { "due", webdiag::waits.due },
         };
 
         double number(const std::atomic<std::uint64_t> &value) {
@@ -115,8 +111,6 @@ namespace eka2l1::web {
                 { "wake", waits.wake.load(std::memory_order_relaxed) },
                 { "late", waits.late.load(std::memory_order_relaxed) },
                 { "readback", waits.readback.load(std::memory_order_relaxed) },
-                { "due", waits.due.load(std::memory_order_relaxed) },
-                { "dueRuns", number(waits.due_runs) },
                 { "commands", control::json(std::move(commands)) },
                 { "commandsElsewhere", control::json(std::move(elsewhere)) },
                 { "wakes", control::json({
