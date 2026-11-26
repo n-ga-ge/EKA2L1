@@ -49,7 +49,10 @@ namespace eka2l1::enhance {
      * It is the capture machine's sink, and the compositor of every screen
      * while it is switched on. Every time the guest presents its screen, also
      * when there is no 3D in it (a menu, a logo), the screen texture is drawn
-     * again at the layer's scale:
+     * again at the layer's scale. (At a scale of one, the game's own size,
+     * there is nothing to enlarge: a picture without 3D is left as the screen
+     * made it, and the scaler below is not used. That is the speed mode, where
+     * the layer draws the 3D only so that the guest need not.)
      *
      *  1. for each pixel of the guest's picture, at its own size, what it
      *     puts on the screen: its colour, and how much of the 3D under it

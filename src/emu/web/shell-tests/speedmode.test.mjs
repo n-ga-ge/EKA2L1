@@ -23,9 +23,12 @@ const collected = ({ pace = null, seconds = 30, codes = [] } = {}) => ({
 test('the facts come from the game, the browser and the diagnostics', () => {
   assert.deepEqual(speedModeFacts(allowed, gpu, collected({ pace: 'device' })), { allowed: true, software: false, pace: 'device', codes: [] });
   assert.deepEqual(speedModeFacts(allowed, cpu, collected({ pace: 'game', codes: ['cpu-bound'] })), { allowed: true, software: true, pace: 'game', codes: ['cpu-bound'] });
-  // A stretch too short for the diagnostics to make a finding from says nothing.
-  assert.equal(speedModeFacts(allowed, gpu, collected({ pace: 'device', seconds: LIMITS.measured - 1 })).pace, null);
-  assert.equal(speedModeFacts(allowed, gpu, collected({ pace: 'device', seconds: LIMITS.measured })).pace, 'device');
+  // The pace counts once nearly the whole half minute was measured: a
+  // loading screen is busy for ten seconds too, which is all the diagnostics
+  // need for a finding.
+  assert.ok(SPEED_MODE.measuredS > LIMITS.measured);
+  assert.equal(speedModeFacts(allowed, gpu, collected({ pace: 'device', seconds: SPEED_MODE.measuredS - 1 })).pace, null);
+  assert.equal(speedModeFacts(allowed, gpu, collected({ pace: 'device', seconds: SPEED_MODE.measuredS })).pace, 'device');
   // The diagnostics know software rendering too.
   assert.equal(speedModeFacts(allowed, gpu, collected({ codes: ['software-rendering'] })).software, true);
   // Not allowed: no profile, a game the catalogue does not allow it for, an
@@ -33,6 +36,12 @@ test('the facts come from the game, the browser and the diagnostics', () => {
   assert.equal(speedModeFacts(null, gpu, collected()).allowed, false);
   assert.equal(speedModeFacts({ ...allowed, speed: false }, gpu, collected()).allowed, false);
   for (const state of ['loading', 'failed', 'missing']) assert.equal(speedModeFacts({ ...allowed, state }, gpu, collected()).allowed, false);
+  // ... one whose profile does not know this copy of the game, or whose layer cannot draw.
+  assert.equal(speedModeFacts({ ...allowed, answer: { active: true, scale: 0 } }, gpu, collected()).allowed, true);
+  assert.equal(speedModeFacts({ ...allowed, answer: { active: false, scale: 0 } }, gpu, collected()).allowed, false);
+  assert.equal(speedModeFacts({ ...allowed, answer: { active: true, layerFailed: true } }, gpu, collected()).allowed, false);
+  // The sections the answer is made from are the ones asked.
+  assert.deepEqual(SPEED_MODE.sections, ['speed', 'graphics', 'environment']);
   // Nothing known yet.
   assert.deepEqual(speedModeFacts(allowed, null, null), { allowed: true, software: false, pace: null, codes: [] });
   assert.deepEqual(speedModeFacts(allowed, gpu, { findings: 'no', sections: [{ id: 'speed', data: null }] }), { allowed: true, software: false, pace: null, codes: [] });

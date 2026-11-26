@@ -669,10 +669,13 @@ void main() {
         if (!has_key && scr->display_scale_factor == 1.0f) {
             // At the game's own size the flat picture is the copy the screen
             // made, or what the window server drew: nothing to add to it.
+            // What the window server drew is still the guest's own picture,
+            // which the screen may read back into the guest's buffer: only a
+            // texture the layer drew into is kept from that.
             after_valid_ = false;
             const std::lock_guard<std::mutex> guard(lock_);
             passed_++;
-            return true;
+            return !from_screen;
         }
 
         return render(scr, driver, has_key ? shown : nullptr, linear, flat, from_screen, clip);

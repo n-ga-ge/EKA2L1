@@ -201,8 +201,8 @@ void ARMul_State::RaiseHook(const std::uint32_t addr) {
         // Timed by sample, as system calls are: a hook on a function that
         // draws a triangle is hit tens of thousands of times a second, and
         // two readings of the clock cost more than most hooks do. The kinds
-        // are told apart by the hooked address.
-        const eka2l1::webdiag::speed_system_call_scope timed(addr ^ 0xA5A5A5A5U);
+        // are told apart by the hooked address, in a table of their own.
+        const eka2l1::webdiag::speed_system_call_scope timed(addr, eka2l1::webdiag::speed_hooks);
 #endif
         core->hook_handler(addr);
     }

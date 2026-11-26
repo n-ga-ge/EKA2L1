@@ -25,19 +25,20 @@
 //     triangles would be drawn by the same processor that is too slow;
 //   - the device sets the game's pace: the diagnostics' speed section says so
 //     for a stretch long enough to count, or has the finding `cpu-bound`, or
-//     the device test (when the visitor ran it) found `device-slow`.
+//     the device test (when the visitor ran it) found `device-slow`;
+//   - the emulator knows this copy of the game and its layer can draw.
 // Once on it stays on for the session: with the mode on the device may well
 // keep up, which is the point, and is no reason to switch it off again.
 
-// How often app.js asks, and how many times in a row the answer must be yes.
-// The diagnostics measure over the last half minute, so two answers ten
-// seconds apart are 40 seconds in which the device set the pace: longer than
-// a loading screen, which keeps the processor busy too.
-export const SPEED_MODE = { checkMs: 10000, checks: 2 };
-
-// The shortest stretch of play the diagnostics make a finding from
-// (LIMITS.measured in diag/speed.js), in seconds.
-const MEASURED_S = 10;
+// How often app.js asks, how many times in a row the answer must be yes, how
+// long a stretch of play the speed section must have measured for its word on
+// the pace to count, and the diagnostics' sections the answer is made from.
+// The diagnostics measure over the last half minute. A loading screen keeps
+// the processor busy too, and the diagnostics make findings from ten seconds
+// on: so the pace only counts once nearly the whole half minute was measured,
+// and twice, ten seconds apart. That is 35 seconds or more in which the
+// device set the pace.
+export const SPEED_MODE = { checkMs: 10000, checks: 2, measuredS: 25, sections: ['speed', 'graphics', 'environment'] };
 
 const own = (value, key) => (value !== null && typeof value === 'object' && Object.hasOwn(value, key) ? value[key] : undefined);
 
@@ -52,10 +53,13 @@ export function speedModeFacts(enhance, support, collected) {
   const sections = own(collected, 'sections');
   const speed = Array.isArray(sections) ? sections.find((section) => own(section, 'id') === 'speed') : null;
   const data = own(speed, 'data');
-  const pace = own(data, 'seconds') >= MEASURED_S ? own(data, 'pace') : null;
+  const pace = own(data, 'seconds') >= SPEED_MODE.measuredS ? own(data, 'pace') : null;
+  const answer = own(enhance, 'answer');
   return {
-    // The emulator must have taken the profile and be able to draw.
-    allowed: own(enhance, 'speed') === true && own(enhance, 'state') === 'ready',
+    // The emulator must have taken the profile, know this copy of the game
+    // (`active`, once the game's code is loaded) and be able to draw.
+    allowed: own(enhance, 'speed') === true && own(enhance, 'state') === 'ready'
+      && own(answer, 'active') !== false && own(answer, 'layerFailed') !== true,
     software: own(own(support, 'webgl'), 'software') === true || codes.includes('software-rendering'),
     pace: pace === 'device' || pace === 'game' ? pace : null,
     codes,

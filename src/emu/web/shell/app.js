@@ -41,7 +41,7 @@
 // origin. loader.js fetches and keeps them; this file installs them.
 
 import { Backdrop } from './backdrop.js';
-import { Diagnostics } from './diag/core.js';
+import { Diagnostics, checkedFindings } from './diag/core.js';
 import { endedStatus } from './diag/errors.js';
 import { helpLink } from './diag/help.js';
 import { setupHud } from './diag/hud.js';
@@ -978,7 +978,10 @@ function watchSpeed() {
     if (!page.diag || !page.app || page.paused || page.ended || document.hidden) return;
     let collected;
     try {
-      collected = await page.diag.collect();
+      // Whether the profile knows this copy of the game is only known once
+      // the game has loaded its code.
+      await refreshEnhance();
+      collected = await speedFindings();
     } catch (error) {
       console.warn('speed mode: the diagnostics did not answer', error);
       return;
@@ -990,6 +993,22 @@ function watchSpeed() {
     applyEnhance();
     enhanceChanged();
   }, SPEED_MODE.checkMs);
+}
+
+// What the decision reads of the diagnostics, in the shape of
+// Diagnostics.collect(). Only the sections it needs: the whole of collect()
+// also asks the relay and the browser's storage, which is for when somebody
+// looks at the dialog.
+async function speedFindings() {
+  const ctx = page.diag.context();
+  const sections = [];
+  for (const section of page.diag.sections) {
+    if (!SPEED_MODE.sections.includes(section.id) || !section.collect) continue;
+    const data = await section.collect(ctx);
+    if (data === null || data === undefined) continue;
+    sections.push({ id: section.id, data, findings: checkedFindings(section, data) });
+  }
+  return { sections, findings: sections.flatMap((entry) => entry.findings) };
 }
 
 // Hands the emulator the profile (once per launch) and the visitor's choice.
