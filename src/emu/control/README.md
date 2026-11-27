@@ -125,6 +125,41 @@ built and documented in `src/emu/web/src/diag_<part>.cpp` from the atomics in
 `common/webdiag/<part>.h`. Numbers are totals since the page loaded. Like
 `GET /v1/net` it is answered without the control lock, so it never reports
 "busy".
+`POST /v1/web/diag/stop?how=exception|abort|hang` is for tests of the
+diagnostics: the thread that runs the guest ends with an exception, aborts,
+or stops answering, the next time it goes round its loop
+(`src/emu/web/src/diag_exits.cpp`, `thread.cpp`).
+It answers `{ "how" }`, and 400 for any other `how`.
+
+`PUT /v1/files?path=<path>&offset=<n>[&size=<total>]` (web frontend only,
+`src/emu/web/src/main.cpp`) writes the body at `offset` of the file instead
+of replacing the file, so that the page can hand a large download over piece
+by piece; `size`, sent with the first piece, sets the file's length up front.
+The path is resolved as for a whole-file `PUT`. Offsets and sizes must be
+non-negative integers (400 otherwise).
+
+`GET /v1/web/recompiler` and `PUT /v1/web/recompiler` exist on the web
+frontend only (`src/emu/web/src/recompiler.cpp`, `web/recompiler.h`) and are
+the switch of the ARM to WebAssembly recompiler
+(`cpu/src/dyncom/wasmjit`), which is on from the start. `{ "on": false }`
+leaves all guest code to the interpreter from the processor's next time
+slice; `{ "on": true }` switches it back. For measurements `PUT` also takes
+the limits of the next compiled region (`threshold`, `regionInstructions`,
+`regionBlocks`, `copiedInstructions`, `batchRegions`, `batchBytes`,
+`windowUs`, `registers`) and switches for parts of it (`link`,
+`systemCalls`, `splitTransfers`, `exclusive`, `directState`, `pageTable`,
+`countExits`), with `"again": true` to have everything compiled anew under
+them; `web/recompiler.h` documents each. Both answer `{ "on", "available",
+"modules", "regions", "regionInstructions", "moduleBytes", "live",
+"compileUs", "compileMaxUs", "refused", "failed", "deferred", "flushes",
+"forgotten", "entries", "chained", "instructions" }`, totals since the page
+loaded: `available` is false once the browser was found unable to run
+compiled code, `instructions` are the guest instructions that ran as
+compiled code. `GET ...?exits=1` adds `exits`, how often compiled code went
+back to the interpreter by the interpreter's instruction index, counted
+while `countExits` is on. The same object is the `recompiler` field of the
+speed part of `GET /v1/web/diag`. Like that request it is answered without
+the control lock.
 
 `GET /v1/web/slow` and `PATCH /v1/web/slow` exist on the web frontend only
 and are a test instrument (`src/emu/web/src/slow.cpp`,
@@ -143,9 +178,11 @@ is copied into a queue, and a thread of its own hands the queue to the window
 server: the page's thread must not wait for the emulator's lock. So a key
 request is answered once its events are queued, not once the guest has them.
 `GET` answers `{ "direct", "thread", "attached", "queued", "posted",
-"delivered", "dropped": { "full", "detached", "stale" }, "held", "delay": {
-"count", "meanUs", "maxUs", "classes", "recentUs" } }`: `held` lists the
-scancodes the guest was last given as down, and `delay` is the time from the
+"delivered", "dropped": { "full", "detached", "stale" }, "held", "unpaired",
+"delay": { "count", "meanUs", "maxUs", "classes", "recentUs" } }`: `held`
+lists the scancodes the guest was last given as down, `unpaired` counts key
+events that did not alternate (a down for a key that was down, an up for one
+that was not), and `delay` is the time from the
 call that handed an event in to the event being in the guest's queue. `PATCH`
 is for tests: `{ "reset": true }` starts the counters over, and `{ "direct":
 true }` makes the calling thread deliver the events itself, as the build did
@@ -249,7 +286,8 @@ These routes are served by `src/emu/enhance` on every frontend that links
 `arm::core::set_hooks` puts a call in front of the instruction at an address
 without changing guest code, so a hook may sit on a function that runs
 thousands of times a frame. On another backend the routes answer, but no hook
-is ever hit.
+is ever hit. The web build's recompiler ends compiled code in front of a
+hooked address, so there the interpreter's hook runs as before.
 
 Addresses and UIDs are JSON numbers or hexadecimal strings (`"0xE00A280C"`).
 An `at` together with an `image` (an executable's file name, any letter case)
@@ -263,13 +301,13 @@ ends. Without `image` it is an absolute address.
 | `GET /v1/debug/threads` | Every thread: `name`, `id`, `process`, `processUid`, `state`, `running`, `regs[16]`, `cpsr`. The running thread's registers are read from the core; pause the emulator for a steady picture. |
 | `GET /v1/debug/mem?addr=&len=&process=` | Guest memory as bytes (at most 16 MB). `process` is a UID; without it the process that is running at that moment. Unmapped pages read as zero and `X-Mapped-Bytes` says how much was mapped. |
 | `PUT /v1/debug/mem` | `{ "addr", "hex", "process" }`: write bytes. Code that was already translated keeps running as it was. |
-| `POST /v1/debug/profile` | `{ "ms": 1000, "limit": 400, "guest": false }`: sample the program counter and the link register for that long, from the request's own thread, and return the most frequent pairs (`limit` of them, at most 200,000) as `top[]` of `[pc, lr, count]`, with `samples` and `distinct`. The program counter stands still while the emulator works for the guest and while no thread runs; the browser build knows those states (`states` true) and also returns `guest` (samples that saw guest code being interpreted), `inCall` (samples inside a system call or a hook) and `calls[]` of `[pc, count]` for the latter, and with `"guest": true` keeps `top[]` to the first kind (`guestOnly` says whether it did). |
+| `POST /v1/debug/profile` | `{ "ms": 1000, "limit": 400, "guest": false }`: sample the program counter and the link register for that long, from the request's own thread, and return the most frequent pairs (`limit` of them, at most 200,000) as `top[]` of `[pc, lr, count]`, with `samples` and `distinct`. The program counter stands still while the emulator works for the guest and while no thread runs; the browser build knows those states (`states` true) and also returns `guest` (samples that saw guest code being interpreted), `inCall` (samples inside a system call or a hook) and `calls[]` of `[pc, count]` for the latter, and with `"guest": true` keeps `top[]` to the first kind (`guestOnly` says whether it did). Where the recompiler exists, it is switched off while the samples are taken (and for 30 ms before), since compiled code writes the program counter only where it leaves a function. |
 | `GET /v1/debug/standins`, `PATCH /v1/debug/standins` | The host routines that stand in for guest ones (`cpu/include/cpu/dyncom/standin.h`): `enabled`, and `routines[]` with `name`, `address` (null for one found by its code), `found` (blocks translated that start with it), `calls`, `declined` and `instructions` (guest instructions its calls stood in for). `PATCH { "enabled": false }` makes every routine run as the guest's own code from the next call on. Both work before a device is started. |
 | `POST /v1/debug/hooks` | `{ "image", "hash", "at", "limit": 16, "stack": 0, "watch": [], "skip": false, "return" }`: hook an address. The first `limit` hits record the registers, `stack` words from the stack pointer, and the value of each `watch` expression; every hit is counted. With `skip` the hooked function returns at once (`return` sets r0), so the hook must be on a function's first instruction. |
 | `GET /v1/debug/hooks`, `GET /v1/debug/hooks/{id}` | The hooks with their hit counts; one hook with what it `captured[]` (`regs`, `cpsr`, `stack`, `values`, `thread`). |
 | `DELETE /v1/debug/hooks/{id}`, `DELETE /v1/debug/hooks` | Remove one (its last state is returned) or all. |
 | `PUT /v1/enhance/profile` | Load an enhancement profile: which addresses of which images begin and end a frame and draw triangles, and how to read a triangle there. The format and its expression language are described in the arcade repository's `docs/enhancements.md` and `catalog/enhance.schema.json`. Returns the status below. `DELETE` unloads it. |
-| `GET /v1/enhance` | `available` (a profile is loaded), `engine`, `active` (one of its images is loaded), `replace`, `frames`, `triangles` and `textures` of the last frame, `droppedDraws`, and `hooks[]` with `addresses`, `hits` and `faults` (draws dropped because memory they name is not mapped). The GPU layer: `scale` (the factor it draws at, 0 when it is off; a fraction with `"auto"`), `auto`, `filter`, `flat`, `composed` (pictures it drew), `passed` (presents at a scale of one that had no 3D in them and were left as the screen made them), `cachedTextures`, `textureUploads`, `keyPixels` (guest pixels filled with the key colour), `resolves` and `resolvedPixels` (times a profile's `resolve` hook read the screen back into the guest's picture, and the pixels it wrote), `layerFailed` (it tried to draw and cannot: no OpenGL, a shader that does not compile, an upside-down screen; the guest then draws its 3D itself). |
+| `GET /v1/enhance` | `available` (a profile is loaded), `engine`, `active` (one of its images is loaded), `replace`, `frames`, `triangles` and `textures` of the last frame, `droppedDraws`, and `hooks[]` with `addresses`, `hits` and `faults` (draws dropped because memory they name is not mapped). The GPU layer: `scale` (the factor it draws at, 0 when it is off; a fraction with `"auto"`), `auto`, `filter`, `flat`, `composed` (pictures it drew), `presents` (presents of the screen it was offered), `passed` (presents at a scale of one that had no 3D in them and were left as the screen made them), `cachedTextures`, `textureUploads`, `keyPixels` (guest pixels filled with the key colour), `resolves` and `resolvedPixels` (times a profile's `resolve` hook read the screen back into the guest's picture, and the pixels it wrote), `layerFailed` (it tried to draw and cannot: no OpenGL, a shader that does not compile, an upside-down screen; the guest then draws its 3D itself). |
 | `PATCH /v1/enhance` | `{ "scale": 0\|1\|2\|3\|4\|6\|"auto", "filter": "nearest"\|"linear", "flat": "scaler"\|"smooth"\|"sharp", "replace": bool }`, each optional. `scale` switches the GPU layer: 0 (the default) off, a whole number (up to 8) draws the loaded profile's triangles at that multiple of the screen's size, `"auto"` at the scale the frontend shows the screen at (at most 8). Setting it also sets `replace` (on with the layer, off without), since the layer shows what the guest no longer draws. `filter` is how the triangles' textures are sampled. While the layer is on, everything else the game shows (its menus, text, logos, the 2D over its 3D) is drawn at the same scale, enlarged as `flat` says: `"scaler"` (the default) with xBRZ, an edge-directed pixel-art scaler, which also rounds off the edges of what is over the 3D; `"smooth"` blended between pixels; `"sharp"` a block for each pixel. A `scale` of 1 is the game's own size: nothing is enlarged (`flat` then changes nothing, a picture without 3D is not drawn again, and the screen texture is not read back into the guest's buffer after the layer drew into it), and the layer's use is that the guest no longer draws its 3D itself, which is faster. `replace` alone: whether hooks marked `skip` return from the guest function instead of letting it draw (off by default; for proving a profile). Returns the status above. |
 | `GET /v1/enhance/frame` | The last completed frame: `width`, `height`, `vertexLayout`, `vertices` (eight numbers each: x, y, z, w, u, v, colour as `0xAARRGGBB`, and the palette row), `draws[]` (`first`, `count`, `texture`, `blend`, `depth`, `hook`), `textures[]` (with `paletteRows` and `paletteRowStride`, zero for a texture without palette rows) and `target`. |
 | `POST /v1/enhance/test-frame` | Show a made-up frame, for testing the layer without a profile; the layer must be on (409 otherwise). The body is what `GET /v1/enhance/frame` returns (`width`, `height`, `vertices`, `draws`, `textures`), where a texture may carry its pixels inline as `data` (base64 of R, G, B, A bytes, `width` × `height` of them) instead of a guest address, or, for a texture with palette rows, `paletteRows` with `indices` (base64 of one byte a texel) and `table` (base64 of R, G, B, A bytes, 256 of them a row); `vertices` may have seven numbers each (no row) when `vertexLayout` lists seven; plus an optional `screen`: `{ "width", "height", "data" }`, a picture that stands in for the guest's screen while the frame is shown (pixels in the key colour `#FF00FF` are where the triangles show). It is drawn at once, also while the emulator is paused, and every time the guest presents after, until a captured frame with triangles replaces it, the layer is switched off, or `DELETE /v1/enhance/test-frame` removes it. `tools/re/layertest.py` in the arcade repository uses it. |

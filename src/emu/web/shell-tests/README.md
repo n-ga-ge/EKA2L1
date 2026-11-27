@@ -5,4 +5,10 @@ Tests of the page's logic that need no browser. Run them all with
 Each file imports modules of `../shell/` directly, which works for a module
 that does not touch `document` or `window` when it is loaded. The diagnostics
 sections (`shell/diag/`) are written that way so that what they conclude
-(`findings(data)`) can be tested here, one file per section.
+(`findings(data)`) can be tested here, one file per section. So are the
+page's own decisions: `adapt.test.mjs` (the steps the page takes on a slow
+device, `shell/adapt.js`), `speedmode.test.mjs` (when the speed mode comes on
+by itself, `shell/speedmode.js`), `chooser.test.mjs` (the device chooser,
+`shell/chooser.js`, with the parts of `net.js` and `input.js` it works with)
+and `canvas.test.mjs` (how the canvas is handed to the graphics thread,
+`shell/canvas.js`).
