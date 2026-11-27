@@ -113,6 +113,29 @@ function reportError(error) {
   setStatus(String(error && error.message ? error.message : error), true);
 }
 
+// A request that changes something in the emulator. The control service takes
+// one such request at a time and answers any other that comes meanwhile with
+// 409 "busy"; the page sends several at once (a choice in the Display dialog
+// sends the texture filter and the 3D resolution together), so a busy answer
+// is asked again, a little later, a few times. `stillWanted`, when given, is
+// asked before each new try: a change that a newer one has replaced is not
+// sent again. Resolves to the last answer.
+const BUSY_RETRIES = 20;
+const BUSY_WAIT_MS = 50;
+async function changeEmulator(method, target, body = null, stillWanted = () => true) {
+  for (let tries = 0; ; tries++) {
+    const response = await page.emu.request(method, target, body);
+    if (response.status !== 409 || tries >= BUSY_RETRIES || !stillWanted()) return response;
+    let busy = false;
+    try {
+      const error = response.json().error; // { code, message }
+      busy = Boolean(error) && error.code === 'busy';
+    } catch { /* not the control service's answer */ }
+    if (!busy) return response;
+    await new Promise((resolve) => setTimeout(resolve, BUSY_WAIT_MS * (tries + 1)));
+  }
+}
+
 function escapeHtml(text) {
   return String(text).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 }
@@ -878,6 +901,7 @@ function applySize() {
   if (page.adapt) page.adapt.lowered = plan.lowered || null;
 }
 
+let filterTicket = 0; // the last texture filter asked for, so that an older one is not retried over it
 function applyDisplay() {
   if (!page.emu) return;
   const filter = FILTERS.find((item) => item.id === settings.display.filter) || FILTERS[0];
@@ -894,7 +918,10 @@ function applyDisplay() {
   const { width, height } = plan;
   module._eka2l1_web_set_surface_size(width, height);
   module.ccall('eka2l1_web_set_upscale_shader', null, ['string'], [filter.shader || '']);
-  page.emu.request('PATCH', '/v1/config', { nearestNeighborFiltering: filter.id === 'nearest' || Boolean(filter.nearest) });
+  const ticket = ++filterTicket;
+  changeEmulator('PATCH', '/v1/config', { nearestNeighborFiltering: filter.id === 'nearest' || Boolean(filter.nearest) }, () => ticket === filterTicket)
+    .then((response) => { if (!response.ok && ticket === filterTicket) console.warn(`texture filter not set (${response.status}): ${response.text()}`); })
+    .catch((error) => console.warn('texture filter not set:', error));
 
   // Where the browser scales the canvas the rest of the way, match the look.
   canvas.style.imageRendering = filter.id === 'nearest' ? 'pixelated' : 'auto';
@@ -988,8 +1015,9 @@ function followEnhancement() {
     page.enhance = null;
     enhanceRequest(async () => {
       if (!enhanceHeld) return;
-      enhanceHeld = false;
-      await page.emu.request('DELETE', '/v1/enhance/profile');
+      const gone = await changeEmulator('DELETE', '/v1/enhance/profile');
+      if (gone.ok || gone.status === 404) enhanceHeld = false;
+      else console.warn(`enhancement profile not unloaded (${gone.status}): ${gone.text()}`);
     });
   }
   if (!wanted) return;
@@ -1012,21 +1040,58 @@ function followEnhancement() {
 // the picture is in the way, and adaptStep() says which step to take, if
 // any. One watcher for both steps, so that they come one at a time. A step
 // is kept for the session; the speed mode's with the game it was taken for.
+//
+// One look at a time. A look waits for the emulator (how the profile is
+// doing) and for the diagnostics; one that has not finished after
+// LOOK_PATIENCE_MS is given up, said in the console, and the next goes ahead,
+// so that one answer that never comes does not end the watching for the
+// session. What the watcher is doing is page.adapt.watch: { looks (begun),
+// done, abandoned, waiting (what the look under way waits for, or null),
+// last (what the last finished look ended in), facts (what the last look
+// that got to deciding decided from) }.
+const LOOK_PATIENCE_MS = 30000;
 let deviceWatch = null;
-let looking = false; // a look is under way: the next one waits its turn
+let look = null; // the look under way: { started, waiting }
 function watchDevice() {
   if (deviceWatch) return;
   deviceWatch = setInterval(() => {
-    if (looking) return;
-    looking = true;
-    lookAtDevice().catch((error) => console.warn('adapting to the device: the diagnostics did not answer', error)).finally(() => { looking = false; });
+    const watch = page.adapt && page.adapt.watch;
+    if (!watch) return;
+    if (look && performance.now() - look.started < LOOK_PATIENCE_MS) return;
+    if (look) {
+      watch.abandoned += 1;
+      console.warn(`adapting to the device: a look waited ${Math.round((performance.now() - look.started) / 1000)} s for ${look.waiting}; the next one goes ahead`);
+    }
+    const mine = { started: performance.now(), waiting: 'nothing' };
+    look = mine;
+    watch.looks += 1;
+    lookAtDevice(mine).then((last) => {
+      if (look !== mine) return;
+      watch.done += 1;
+      watch.last = last;
+    }, (error) => {
+      if (look !== mine) return; // given up already, and said so
+      watch.last = `failed: ${error && error.message ? error.message : error}`;
+      console.warn('adapting to the device: the diagnostics did not answer', error);
+    }).finally(() => {
+      if (look === mine) look = null;
+      watch.waiting = look ? look.waiting : null;
+    });
   }, SPEED_MODE.checkMs);
 }
 
-async function lookAtDevice() {
+// One look. `mine` is the watcher's record of it ({ waiting }): what it waits
+// for now, and whether it was given up meanwhile (it then acts on nothing).
+// Resolves to a word on how it ended, for page.adapt.watch.
+async function lookAtDevice(mine) {
   const adapt = page.adapt;
   const enhance = page.enhance;
-  if (!adapt || !page.diag || !page.app || page.paused || page.ended || document.hidden) return;
+  const wait = (what) => {
+    mine.waiting = what;
+    if (look === mine) adapt.watch.waiting = what;
+  };
+  if (!adapt || !page.diag || !page.app) return 'no game';
+  if (page.paused || page.ended || document.hidden) return 'not played';
   // The visitor's settings as they are now, and whether the picture step
   // would make the canvas smaller.
   const choices = () => ({
@@ -1037,16 +1102,28 @@ async function lookAtDevice() {
   const before = choices();
   const canvasOpen = before.resolution === 'auto' && before.lowerable && !adapt.canvas.on;
   const speedOpen = Boolean(enhance && enhance.speed && !enhance.auto.on && before.enhance === 'off');
-  if (!canvasOpen && !speedOpen && !adapt.rest) return;
+  if (!canvasOpen && !speedOpen && !adapt.rest) return 'nothing open';
   // Whether the profile knows this copy of the game is only known once the
   // game has loaded its code.
-  if (speedOpen) await refreshEnhance();
+  if (speedOpen) {
+    // Bounded: the request waits in the queue of the enhancement's requests,
+    // behind any of them that is slow, and the look can go on without it
+    // (the facts then use the answer the page had).
+    wait('the emulator\'s word on the profile');
+    await Promise.race([refreshEnhance(), new Promise((resolve) => setTimeout(resolve, 5000))]);
+  }
+  wait('the diagnostics');
   const collected = await deviceFindings();
-  if (page.enhance !== enhance) return;
+  wait(null);
+  if (look !== mine) return 'given up';
+  if (page.enhance !== enhance) return 'another game';
 
   // Read again: the visitor may have chosen something while the diagnostics answered.
   const { lowerable, ...display } = choices();
   const facts = adaptFacts({ adapt, enhance, support: page.support, collected, display, lowerable });
+  // What this look decided from, for a test or a reader of the console.
+  adapt.watch.facts = { measured: facts.measured, fps: facts.fps, pace: facts.pace, codes: facts.codes, canvasOpen: facts.canvasOpen, speedOpen: facts.speedOpen,
+    allowed: facts.speed.allowed, software: facts.speed.software, state: enhance ? enhance.state : null };
   const { state, took } = adaptStep({ canvas: adapt.canvas, rest: adapt.rest, speed: enhance ? enhance.auto : null }, facts);
   adapt.canvas = state.canvas;
   adapt.rest = state.rest;
@@ -1064,6 +1141,7 @@ async function lookAtDevice() {
     applyEnhance();
     enhanceChanged();
   }
+  return took || 'no step';
 }
 
 // What the page did by itself that is in effect now, for the diagnostics
@@ -1093,12 +1171,24 @@ async function deviceFindings() {
 }
 
 // Hands the emulator the profile (once per launch) and the visitor's choice.
+// A choice the emulator refused as busy even after changeEmulator()'s
+// retries is sent again this long after, as long as it is still the one
+// wanted: nothing else may come to send it (a step the page took by itself).
+const ENHANCE_AGAIN_MS = 2000;
+
 function applyEnhance() {
   const enhance = page.enhance;
   if (!page.emu || !page.app || !enhance || !enhance.profile) return;
   const launch = launches;
   const choice = enhanceChoice();
   const wanted = { scale: enhanceScale(choice.scale, enhance.auto), filter: choice.filter.id, flat: choice.flat.id };
+  const same = (a, b) => Boolean(a) && Boolean(b) && a.scale === b.scale && a.filter === b.filter && a.flat === b.flat;
+  // Still the choice to send: the same game and launch, and no newer choice made.
+  const current = () => {
+    const now = enhanceChoice();
+    return page.enhance === enhance && launch === launches
+      && same(wanted, { scale: enhanceScale(now.scale, enhance.auto), filter: now.filter.id, flat: now.flat.id });
+  };
 
   enhanceRequest(async () => {
     if (page.enhance !== enhance || !page.app || launch !== launches) return;
@@ -1109,7 +1199,7 @@ function applyEnhance() {
       Object.assign(enhance, { state: 'loading', loaded: false, sent: null, answer: null });
       let put;
       try {
-        put = await page.emu.request('PUT', '/v1/enhance/profile', enhance.profile);
+        put = await changeEmulator('PUT', '/v1/enhance/profile', enhance.profile, () => page.enhance === enhance && launch === launches);
       } catch (error) {
         enhance.state = 'failed';
         throw error;
@@ -1138,7 +1228,18 @@ function applyEnhance() {
     const { sent } = enhance;
     if (sent && sent.scale === wanted.scale && sent.filter === wanted.filter && sent.flat === wanted.flat
       && wanted.scale !== 'auto') return;
-    const patch = await page.emu.request('PATCH', '/v1/enhance', wanted);
+    if (!current()) return; // a newer choice follows in the queue
+    const patch = await changeEmulator('PATCH', '/v1/enhance', wanted, current);
+    if (!patch.ok && ![404, 405, 501].includes(patch.status)) {
+      // Not an emulator without the layer: it could not take the choice
+      // now. The profile is loaded, so the layer is there ('ready'), unless
+      // the choice itself was refused. A busy emulator is asked again a
+      // little later, while the choice is still the one wanted.
+      console.warn(`3D resolution not applied (${patch.status}): ${patch.text()}`);
+      enhance.state = patch.status === 409 ? 'ready' : 'failed';
+      if (patch.status === 409) setTimeout(() => { if (current()) applyEnhance(); }, ENHANCE_AGAIN_MS);
+      return;
+    }
     enhance.sent = wanted;
     enhance.answer = patch.ok ? patch.json() : null;
     enhance.state = enhance.answer && enhance.answer.scale !== undefined ? 'ready' : 'missing';
@@ -2001,7 +2102,7 @@ async function main() {
   const early = wanted ? startLoad(wanted) : null;
 
   [page.support, page.site] = await Promise.all([detectSupport(), loadSiteConfig()]);
-  page.adapt = { ...adaptStart(deviceFacts(page.support, null)), lowered: null };
+  page.adapt = { ...adaptStart(deviceFacts(page.support, null)), lowered: null, watch: { looks: 0, done: 0, abandoned: 0, waiting: null, last: null, facts: null } };
   quick.then((result) => { page.adapt.device = deviceFacts(page.support, result); });
 
   const wantTouch = params.get('touch');
