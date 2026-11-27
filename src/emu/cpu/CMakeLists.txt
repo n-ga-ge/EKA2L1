@@ -66,6 +66,7 @@ set(SOURCE_DYNCOM
         include/cpu/dyncom/arm_regformat.h
         include/cpu/dyncom/armstate.h
         include/cpu/dyncom/armsupp.h
+        include/cpu/dyncom/standin.h
         src/dyncom/vfp/vfp.cpp
         src/dyncom/vfp/vfpdouble.cpp
         src/dyncom/vfp/vfpsingle.cpp
@@ -75,7 +76,10 @@ set(SOURCE_DYNCOM
         src/dyncom/arm_dyncom_thumb.cpp
         src/dyncom/arm_dyncom_trans.cpp
         src/dyncom/armstate.cpp
-        src/dyncom/armsupp.cpp)
+        src/dyncom/armsupp.cpp
+        src/dyncom/standin.cpp
+        src/dyncom/standin_detail.h
+        src/dyncom/standin_routines.cpp)
 
 add_library(cpu
         include/cpu/arm_analyser.h
@@ -131,6 +135,18 @@ else()
     target_link_libraries(cpu
             PRIVATE
             dynarmic)
+endif()
+
+if (EMSCRIPTEN)
+    # The ARM to WebAssembly recompiler: part of every WebAssembly build of the
+    # interpreter (EKA2L1_DYNCOM_WASMJIT in armstate.h), switched at run time.
+    # The frontend that links it needs -sALLOW_TABLE_GROWTH.
+    target_sources(cpu PRIVATE
+            include/cpu/dyncom/wasmjit/wasmjit.h
+            src/dyncom/wasmjit/compiler.cpp
+            src/dyncom/wasmjit/compiler.h
+            src/dyncom/wasmjit/emitter.h
+            src/dyncom/wasmjit/runtime.cpp)
 endif()
 
 if (EKA2L1_DYNCOM_PROFILE)

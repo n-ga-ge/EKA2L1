@@ -27,7 +27,17 @@
 //                 for the guest (drawing, files, waiting for the picture
 //                 before to be shown). A call still under way is not in it.
 //                 What is left of the busy time after callUs is the time the
-//                 guest's own code was interpreted.
+//                 guest's own code was interpreted. The calls are timed by
+//                 sample (common/webdiag/speed.h), and the readings of the
+//                 clock they hold are taken out again; with the stand-ins'
+//                 time, which counts here too.
+//   clockNs       what one reading of that clock costs, in nanoseconds.
+//   slowFactor    the slowdown switch (PATCH /v1/web/slow, a test
+//                 instrument): 1 unless a test made the emulator behave as on
+//                 a processor that many times slower. The waiting it adds is
+//                 not idle time: its share for the emulator's own work is in
+//                 callUs, the rest counts as the guest's code, so a report
+//                 made under it reads as one from a slow device and says so.
 //   timers        events of the emulator's timer thread that came due:
 //                 `fired` of them, `lateUs` the sum of how long after their
 //                 time the thread woke up for them, `maxLateUs` the longest
@@ -40,11 +50,25 @@
 //                 (counted in, a game on an idle machine had 3.6% of its
 //                 timers more than 20 ms late). An event that was asked for
 //                 with a time already past counts as late by that much.
+//   recompiler    the ARM to WebAssembly recompiler: whether it is `on` and
+//                 `available` in this browser, and its counters (web/recompiler.h).
+//                 `instructions` of it are the guest instructions that ran as
+//                 compiled code; the rest of `instructions` above was
+//                 interpreted.
 //   cache         the interpreter's translation cache: `bytes` in use of
 //                 `sizeBytes`, `blocks` of guest code translated, `flushes`
 //                 (emptied because it was full) and `clears` (emptied on
 //                 request: the guest's code changed, as when a program or
 //                 library is loaded, or the system was reset).
+//
+//   standins      host code that does the work of guest routines the
+//                 interpreter would otherwise run instruction by instruction
+//                 (cpu/dyncom/standin.h): `enabled` (the switch, PATCH
+//                 /v1/debug/standins), the `calls` they did, the calls they
+//                 `declined` (the guest's own code ran), and the guest
+//                 `instructions` the calls they did stood in for. Those are
+//                 part of `instructions` above; the page takes them off where
+//                 it works out how fast the device interprets.
 //
 // And, when the emulator can be looked into (see system_access) and has a
 // screen:
@@ -57,14 +81,41 @@
 //                 that draws faster is put to sleep, which shows as idle time.
 
 #include <web/diag.h>
+
+#include <algorithm>
+#include <web/recompiler.h>
 #include <web/state.h>
 
+#include <common/webdiag/slow.h>
 #include <common/webdiag/speed.h>
 #include <cpu/dyncom/armstate.h>
+#include <cpu/dyncom/standin.h>
 #include <services/window/screen.h>
 #include <services/window/window.h>
 
 namespace eka2l1::web {
+    namespace {
+        // The system calls made most since the start, by number (a kind
+        // shared by two numbers shows the last one): which call to make
+        // cheaper when `own` is large and `calls` many.
+        control::json busiest_calls() {
+            constexpr std::size_t SHOWN = 6;
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> seen;
+            for (const webdiag::speed_call_kind &kind : webdiag::speed_calls.kinds) {
+                const std::uint64_t count = kind.count.load(std::memory_order_relaxed);
+                if (count) {
+                    seen.emplace_back(count, kind.number.load(std::memory_order_relaxed));
+                }
+            }
+            std::sort(seen.begin(), seen.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            control::json::array list;
+            for (std::size_t i = 0; i < seen.size() && i < SHOWN; i++) {
+                list.push_back(control::json({ { "number", static_cast<double>(seen[i].second) }, { "count", static_cast<double>(seen[i].first) } }));
+            }
+            return control::json(std::move(list));
+        }
+    }
+
     control::json diag_speed(emulator &state) {
         const webdiag::speed_counters &counters = webdiag::speed;
         const std::uint64_t now = webdiag::speed_clock_us();
@@ -79,6 +130,16 @@ namespace eka2l1::web {
                 number(counters.timers_late_over[i]));
         }
 
+        double standin_calls = 0;
+        double standin_declined = 0;
+        double standin_instructions = 0;
+        for (std::size_t n = 0; n < arm::standin::count(); n++) {
+            const arm::standin::counters &counted = arm::standin::counters_at(n);
+            standin_calls += number(counted.calls);
+            standin_declined += number(counted.declined);
+            standin_instructions += number(counted.instructions);
+        }
+
         control::json::object speed{
             { "clockUs", static_cast<double>(now) },
             { "idleCounted", state.conf.cpu_load_save },
@@ -88,16 +149,25 @@ namespace eka2l1::web {
             { "instructions", number(counters.instructions) },
             { "slices", number(counters.slices) },
             { "calls", number(counters.calls) },
-            { "callUs", number(counters.call_us) },
+            // Less what reading the clock took (webdiag::speed::call_clock_ns).
+            { "callUs", std::max(0.0, number(counters.call_us) - number(counters.call_clock_ns) / 1000.0) },
+            { "clockNs", static_cast<double>(webdiag::speed_clock_cost_ns()) },
+            { "busiestCalls", busiest_calls() },
+            { "slowFactor", webdiag::slow.factor.load(std::memory_order_relaxed) / 1000.0 },
             { "timers", control::json({ { "fired", number(counters.timers_fired) },
                             { "lateUs", number(counters.timers_late_us) },
                             { "maxLateUs", number(counters.timers_max_late_us) },
                             { "lateOver", late_over } }) },
+            { "recompiler", recompiler_state() },
             { "cache", control::json({ { "bytes", number(counters.cache_bytes) },
                            { "sizeBytes", static_cast<double>(TRANS_CACHE_SIZE) },
                            { "blocks", number(counters.cache_blocks) },
                            { "flushes", number(counters.cache_flushes) },
                            { "clears", number(counters.cache_clears) } }) },
+            { "standins", control::json({ { "enabled", arm::standin::enabled() },
+                              { "calls", standin_calls },
+                              { "declined", standin_declined },
+                              { "instructions", standin_instructions } }) },
         };
 
         // The screen belongs to the guest's window server. Its numbers are

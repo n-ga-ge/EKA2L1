@@ -19,6 +19,7 @@
  */
 
 #include <common/log.h>
+#include <common/platform.h>
 
 #include <services/context.h>
 #include <services/featmgr/featmgr.h>
@@ -48,7 +49,8 @@ namespace eka2l1 {
         feature_id_flash_lite_browser_plugin = 1146,
         feature_id_pen_calibration = 1658,
         feature_id_tactile_feedback = 1718,
-        feature_id_help = 1012
+        feature_id_help = 1012,
+        feature_id_bluetooth = 12
     };
 
     void featmgr_server::do_feature_scanning(system *sys) {
@@ -68,6 +70,16 @@ namespace eka2l1 {
         // here, so anything not listed reads as unsupported: the Calculator's Options
         // menu then panics with EIKCOCTL 8 instead of opening.
         enable_features.push_back(feature_id_help);
+
+#if EKA2L1_PLATFORM(WEB)
+        // The phone has Bluetooth. S60 3rd Edition's Bluetooth engine settings
+        // (btengsettings.dll) refuse to be constructed on a phone without the
+        // feature, and a game that asks them for the power state then has no
+        // Bluetooth at all (ONE for N-Gage 2.0 went on with a null object and
+        // faulted). Web only, like the rest of what such a game then needs (the
+        // power setting, the stack's properties): only that build was tried.
+        enable_features.push_back(feature_id_bluetooth);
+#endif
 
         // Browser-hosted Flash Lite is a separate feature from the standalone viewer
         // below, so report it only when the ROM carries the browser plug-in itself.

@@ -292,7 +292,23 @@ namespace eka2l1 {
             // Stack size is rounded to page unit in actual kernel
             stack_size = static_cast<int>(common::align(static_cast<std::size_t>(stack_size), mem->get_page_size()));
 
-            stack_chunk = kern->create<kernel::chunk>(kern->get_memory_system(), owning_process(), "", 0, static_cast<std::uint32_t>(common::align(stack_size, mem->get_page_size())), common::align(stack_size, mem->get_page_size()), prot_read_write,
+            // On EKA1 a thread's own heap follows its stack in one chunk: the kernel
+            // makes $DAT for a process (the main thread's stack, the static data,
+            // the heap) and $STK for another thread, and no chunk for a heap. So
+            // on a phone the memory above a stack's top is there, and a program
+            // may read it without knowing: Snakes sends its game setup with twice
+            // its length from a buffer at the top of a frame, 448 bytes past the
+            // stack, and The Sims Bustin' Out writes 8 KiB to a file from a
+            // variable near the top of its stack. Here the guest's ChunkHeap makes
+            // the heap a chunk of its own, so the stack's chunk keeps memory where
+            // the start of the heap would be. It is inside the megabyte the chunk
+            // owns in any case.
+            static constexpr std::size_t ABOVE_STACK_SIZE = 0x10000;
+            const std::size_t above_stack_size = (kern->is_eka1() && !allocator) ? ABOVE_STACK_SIZE : 0;
+
+            const std::size_t stack_chunk_size = common::align(stack_size, mem->get_page_size()) + above_stack_size;
+
+            stack_chunk = kern->create<kernel::chunk>(kern->get_memory_system(), owning_process(), "", 0, static_cast<std::uint32_t>(stack_chunk_size), stack_chunk_size, prot_read_write,
                 chunk_type::normal, chunk_access::local, chunk_attrib::none, 0x00);
 
             name_chunk = kern->create<kernel::chunk>(kern->get_memory_system(), owning_process(), "", 0, static_cast<std::uint32_t>(common::align(name.length() * 2 + 4, mem->get_page_size())), common::align(name.length() * 2 + 4, mem->get_page_size()), prot_read_write,

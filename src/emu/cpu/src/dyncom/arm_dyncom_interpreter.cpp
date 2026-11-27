@@ -22,12 +22,17 @@
 #include <cpu/dyncom/arm_dyncom_trans.h>
 #include <cpu/dyncom/armstate.h>
 #include <cpu/dyncom/armsupp.h>
+#include <cpu/dyncom/standin.h>
 #include <cpu/dyncom/vfp/vfp.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include <cpu/arm_interface.h>
+
+#if EKA2L1_DYNCOM_WASMJIT
+#include <cpu/dyncom/wasmjit/wasmjit.h>
+#endif
 
 #define RM BITS(sht_oper, 0, 3)
 #define RS BITS(sht_oper, 8, 11)
@@ -298,17 +303,21 @@ static constexpr unsigned int CMP_B_COND_THUMB_IDX = 207;
 // Synthetic instruction emitted in front of a hooked address (ARMul_State::
 // hook_addrs). It calls the core's hook handler and then falls through to the
 // real instruction, unless the handler moved PC.
+//
+// The same instruction carries a stand-in (cpu/dyncom/standin.h): host code
+// that does the work of the guest routine starting here. It is emitted in
+// front of a block whose first address is such a routine's; the handler calls
+// the stand-in, and either goes on where the routine would have (the stand-in
+// did the work and says how many instructions that was) or falls through to
+// the routine's own code (it declined, having changed nothing).
 static constexpr unsigned int HOOK_IDX = 208;
 
 struct hook_inst {
     std::uint32_t addr;
+    std::int32_t standin; // Index of the stand-in, or -1 for a hook.
 };
 
-static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
-    if (cpu->hook_addrs.empty() || !std::binary_search(cpu->hook_addrs.begin(), cpu->hook_addrs.end(), addr & ~1U)) {
-        return false;
-    }
-
+static void emit_hook_inst(ARMul_State *cpu, const std::uint32_t addr, const std::int32_t standin) {
     const std::size_t alloc_size = sizeof(arm_inst) + sizeof(hook_inst);
     arm_inst *base = reinterpret_cast<arm_inst *>(&cpu->trans_cache_buf[cpu->trans_cache_buf_top]);
     cpu->trans_cache_buf_top += ((alloc_size + 7) >> 3) << 3;
@@ -316,7 +325,36 @@ static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
     base->cond = ConditionCode::AL;
     base->br = TransExtData::NON_BRANCH;
     reinterpret_cast<hook_inst *>(base->component)->addr = addr;
+    reinterpret_cast<hook_inst *>(base->component)->standin = standin;
+}
+
+static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
+    if (cpu->hook_addrs.empty() || !std::binary_search(cpu->hook_addrs.begin(), cpu->hook_addrs.end(), addr & ~1U)) {
+        return false;
+    }
+
+    emit_hook_inst(cpu, addr, -1);
     return true;
+}
+
+// For the first address of a block only: a routine is entered by a branch, so
+// its first instruction always starts one. A routine with a hook anywhere in
+// the code its stand-in replaces is left to its own code, or the hook would
+// never be reached.
+static int emit_standin_if_known(ARMul_State *cpu, const std::uint32_t addr) {
+    const int standin = eka2l1::arm::standin::find(cpu, addr);
+    if (standin < 0) {
+        return -1;
+    }
+
+    for (const std::uint32_t hooked : cpu->hook_addrs) {
+        if (eka2l1::arm::standin::covers(standin, addr & ~1U, hooked)) {
+            return -1;
+        }
+    }
+
+    emit_hook_inst(cpu, addr, standin);
+    return standin;
 }
 
 enum accel_chain_op : std::uint8_t {
@@ -1896,6 +1934,16 @@ static unsigned int InterpreterTranslateInstruction(ARMul_State *cpu, const std:
     return inst_size;
 }
 
+#if EKA2L1_DYNCOM_WASMJIT
+namespace eka2l1::arm::wasmjit {
+    // For the recompiler, which leaves such a block to the interpreter.
+    bool interpreter_accelerates(ARMul_State *cpu, const std::uint32_t pc) {
+        loop_accel_inst desc;
+        return analyze_thumb_bulk_loop(cpu, pc, desc);
+    }
+}
+#endif
+
 static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, std::uint32_t addr) {
     // Decode instruction, get index
     // Allocate memory and init InsCream
@@ -1904,6 +1952,9 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
     ARM_INST_PTR inst_base = nullptr;
     TransExtData ret = TransExtData::NON_BRANCH;
     int size = 0; // instruction size of basic block
+#if EKA2L1_DYNCOM_WASMJIT
+    eka2l1::arm::wasmjit::put_header(cpu);
+#endif
     bb_start = cpu->trans_cache_buf_top;
 
     std::uint32_t phys_addr = addr;
@@ -1930,11 +1981,16 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
     }
 
     ARM_INST_PTR prev_base = nullptr;
+    int standin = -1;
     while (ret == TransExtData::NON_BRANCH) {
         if (emit_hook_if_wanted(cpu, phys_addr)) {
             // The fused compare-and-branch expects the branch right behind the
             // compare; a hook in between must keep them apart.
             prev_base = nullptr;
+        }
+
+        if (size == 0) {
+            standin = emit_standin_if_known(cpu, phys_addr);
         }
 
         unsigned int inst_size = InterpreterTranslateInstruction(cpu, phys_addr, inst_base);
@@ -1963,12 +2019,34 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
     };
 
     cpu->instruction_cache[cpu->make_instruction_cache_key(pc_start)] = bb_start;
+#if EKA2L1_DYNCOM_WASMJIT
+    cpu->note_block(cpu->make_instruction_cache_key(pc_start), pc_start);
+    // A stand-in in front relies on the routine's code: the block is
+    // forgotten when any of that changes too, and translated again with the
+    // stand-in's code checked again.
+    if (standin >= 0) {
+        for (const eka2l1::arm::standin::stretch &part : eka2l1::arm::standin::routine_at(standin).code) {
+            if (!part.length) {
+                break;
+            }
+            const std::uint32_t from = (pc_start & ~1U) + part.offset;
+            for (std::uint32_t page = from >> 12; page <= (from + part.length - 1) >> 12; page++) {
+                if (page != (pc_start >> 12)) {
+                    cpu->blocks_by_page[page].push_back(cpu->make_instruction_cache_key(pc_start));
+                }
+            }
+        }
+    }
+#endif
 
     return KEEP_GOING;
 }
 
 static int InterpreterTranslateSingle(ARMul_State *cpu, std::size_t &bb_start, std::uint32_t addr) {
     ARM_INST_PTR inst_base = nullptr;
+#if EKA2L1_DYNCOM_WASMJIT
+    eka2l1::arm::wasmjit::put_header(cpu);
+#endif
     bb_start = cpu->trans_cache_buf_top;
 
     std::uint32_t phys_addr = addr;
@@ -1986,6 +2064,9 @@ static int InterpreterTranslateSingle(ARMul_State *cpu, std::size_t &bb_start, s
     }
 
     cpu->instruction_cache[cpu->make_instruction_cache_key(pc_start)] = bb_start;
+#if EKA2L1_DYNCOM_WASMJIT
+    cpu->note_block(cpu->make_instruction_cache_key(pc_start), pc_start);
+#endif
 
     return KEEP_GOING;
 }
@@ -2502,6 +2583,20 @@ unsigned InterpreterMainLoop(ARMul_State *cpu, std::uint32_t &num_instrs) {
 
 #define PC (cpu->Reg[15])
 
+// The recompiler's door: where the block at `ptr` is about to be interpreted,
+// run its compiled region instead when it has one (or is due one). Compiled
+// code leaves Reg[15] and the flags where the interpreter keeps them, so the
+// loop just looks the next block up.
+#if EKA2L1_DYNCOM_WASMJIT
+#define WASMJIT_ENTER                                                    \
+    if (cpu->jit && eka2l1::arm::wasmjit::enter(cpu, ptr, num_instrs)) { \
+        link = nullptr;                                                  \
+        goto DISPATCH;                                                   \
+    }
+#else
+#define WASMJIT_ENTER
+#endif
+
 // GCC and Clang have a C++ extension to support a lookup table of labels. Otherwise, fallback
 // to a clunky switch statement.
 #if defined __GNUC__ || defined __clang__
@@ -2749,6 +2844,7 @@ DISPATCH : {
     if (link && link_gen == gen && link->gen == gen && link->pc == cpu->Reg[15]) {
         ptr = link->ptr;
         link = nullptr;
+        WASMJIT_ENTER;
         inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
         GOTO_NEXT_INST;
     }
@@ -2771,9 +2867,7 @@ DISPATCH : {
             // largest possible single basic block (capped at one page).
             constexpr std::size_t TRANS_CACHE_FLUSH_RESERVE = 2 * 1024 * 1024;
             if (cpu->trans_cache_buf_top + TRANS_CACHE_FLUSH_RESERVE > TRANS_CACHE_SIZE) {
-                cpu->instruction_cache.clear();
-                cpu->trans_cache_buf_top = 0;
-                cpu->flush_block_l1_cache();
+                cpu->forget_all_blocks();
 #if EKA2L1_PLATFORM(WEB)
                 eka2l1::webdiag::speed.cache_flushes.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -2808,6 +2902,7 @@ DISPATCH : {
     link = nullptr;
     link_gen = cpu->trans_gen;
 
+    WASMJIT_ENTER;
     inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
     GOTO_NEXT_INST;
 }
@@ -2840,6 +2935,25 @@ LOOP_ACCEL_INST : {
 }
 HOOK_INST : {
     const std::uint32_t pc = cpu->Reg[15];
+    const std::int32_t standin = reinterpret_cast<const hook_inst *>(inst_base->component)->standin;
+
+    if (standin >= 0) {
+        // The flags are in the state's own fields here, which is where a
+        // stand-in reads and leaves them.
+        const std::uint32_t stood_in_for = eka2l1::arm::standin::run(standin, cpu, pc);
+
+        if (stood_in_for) {
+            num_instrs += stood_in_for - 1;
+            goto DISPATCH;
+        }
+
+        // The routine's own code runs. This instruction is not one of the
+        // guest's and is not counted as one.
+        INC_PC(sizeof(hook_inst));
+        inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
+        num_instrs--;
+        GOTO_NEXT_INST;
+    }
 
     SAVE_NZCVT;
     cpu->RaiseHook(pc);

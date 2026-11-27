@@ -152,6 +152,7 @@ namespace eka2l1::epoc::bt::web {
         dead_ = true;
         attached_ = false;
         timers_.clear();
+        waiting_calls_.clear();
 
         for (auto &chan : channels_) {
             if (chan->state != channel::STATE_CLOSED) {
@@ -188,6 +189,43 @@ namespace eka2l1::epoc::bt::web {
         while (events_.size() > MAX_EVENTS) {
             events_.pop_front();
         }
+
+        // In the trace too, between the reads and writes it happened among.
+        trace(op, protocol, port, 0, peer, result);
+    }
+
+    void stack::trace(const char *op, const std::uint16_t protocol, const std::uint32_t port, const std::uint32_t asked,
+        const std::int64_t arg, const std::int64_t result, const std::uint8_t *data, const std::size_t size) {
+        diagnostics::call entry;
+        entry.seq = ++calls_total_;
+        entry.us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - born_).count());
+
+        if (kern_ && !dead_) {
+            if (ntimer *timing = kern_->get_ntimer()) {
+                entry.guest_us = timing->microseconds();
+            }
+        }
+
+        entry.op = op;
+        entry.protocol = protocol;
+        entry.port = port;
+        entry.asked = asked;
+        entry.arg = arg;
+        entry.result = result;
+
+        if (data && size) {
+            entry.head_size = static_cast<std::uint8_t>(std::min(size, TRACE_HEAD));
+            std::memcpy(entry.head.data(), data, entry.head_size);
+        }
+
+        if (calls_.size() < MAX_TRACE) {
+            calls_.push_back(entry);
+        } else {
+            calls_[calls_next_] = entry;
+        }
+
+        calls_next_ = (calls_next_ + 1) % MAX_TRACE;
     }
 
     void stack::remember_given_name(const std::u16string &name) {
@@ -345,10 +383,63 @@ namespace eka2l1::epoc::bt::web {
         return link::get().send(dst, frame.data(), frame.size());
     }
 
+    bool stack::listening() const {
+        // An accept that is pending, not a listener alone: a game that has
+        // all its players often keeps its listening sockets, and a joiner
+        // that was called back keeps the ones it was called on. Service
+        // discovery's port is the phone's own (the guest's SDP server), there
+        // whether or not a game waits for anybody.
+        return std::any_of(listeners_.begin(), listeners_.end(), [](const std::shared_ptr<listener> &lis) {
+            return lis->accepting && !((lis->protocol == L2CAP_PROTOCOL_ID) && (lis->port == 1));
+        });
+    }
+
+    void stack::listening_changed() {
+        const bool now = listening();
+        if (now != listening_last_) {
+            listening_last_ = now;
+            listening_since_ = std::chrono::steady_clock::now();
+        }
+
+        // A game that accepts in a loop has no accept pending for a moment
+        // each time a connection comes. Only what lasts is news.
+        if (listening_timer_ || !link_up() || !kern_ || kern_->wipeout_in_progress() || (now == announced_listening_)) {
+            return;
+        }
+
+        listening_timer_ = start_timer(LISTENING_NEWS_US, [this]() { listening_news(); });
+    }
+
+    void stack::listening_news() {
+        listening_timer_ = 0;
+
+        if (!link_up() || (listening() != listening_last_) || (listening_last_ == announced_listening_)) {
+            return;
+        }
+
+        // It changed again while the timer ran: not news before that has lasted too.
+        const std::int64_t lasted = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - listening_since_).count();
+
+        if (lasted < LISTENING_NEWS_US) {
+            listening_timer_ = start_timer(LISTENING_NEWS_US - lasted, [this]() { listening_news(); });
+            return;
+        }
+
+        send_announce(0);
+    }
+
     void stack::send_announce(const int dst) {
         const std::string name = announced_name();
 
-        std::vector<std::uint8_t> frame = new_frame(FRAME_ANNOUNCE, 0, 12 + name.size());
+        // What it says of listening is the latest, to one member as to all;
+        // only what all were told counts as announced.
+        const bool listens = listening();
+        if (dst == 0) {
+            announced_listening_ = listens;
+        }
+
+        std::vector<std::uint8_t> frame = new_frame(FRAME_ANNOUNCE, listens ? FRAME_FLAG_LISTENS : 0, 12 + name.size());
         put32(frame, epoch_);
         frame.insert(frame.end(), address_.addr_, address_.addr_ + ADDRESS_SIZE);
         frame.push_back(static_cast<std::uint8_t>(name.size()));
@@ -373,7 +464,7 @@ namespace eka2l1::epoc::bt::web {
         send_control(chan.peer, FRAME_CLOSE, chan.initiator ? FRAME_FLAG_FROM_INITIATOR : 0, chan.id, &body, 1);
     }
 
-    void stack::drop(const std::shared_ptr<channel> &chan, const int error, const bool keep_data) {
+    void stack::drop(const std::shared_ptr<channel> &chan, const int error, const bool keep_data, const bool stays_queued) {
         if (!chan || (chan->state == channel::STATE_CLOSED)) {
             return;
         }
@@ -394,6 +485,10 @@ namespace eka2l1::epoc::bt::web {
         if (was_connecting) {
             forget(*chan);
 
+            if (chan->initiator && !chan->called) {
+                settle_link_timer(chan->peer);
+            }
+
             if (chan->owner) {
                 chan->owner->channel_failed(*chan, error);
             }
@@ -411,9 +506,10 @@ namespace eka2l1::epoc::bt::web {
         // Nobody accepted it yet. A connection that the other side closed
         // properly stays in its listener's queue all the same: the guest
         // accepts it, learns who called, reads what was sent and then the end.
-        // Rayman 3 joins a game this way, by connecting and hanging up at once.
-        // A connection that broke just goes.
-        if (error == epoc::error_eof) {
+        // Rayman 3 joins a game this way, by connecting and hanging up at once,
+        // and Snakes by connecting and dropping the link. A connection that
+        // broke just goes.
+        if ((error == epoc::error_eof) || stays_queued) {
             return;
         }
 
@@ -428,21 +524,115 @@ namespace eka2l1::epoc::bt::web {
     }
 
     void stack::drop_peer(const int id) {
+        end_waiting_calls(id);
+
         const std::vector<std::shared_ptr<channel>> all = channels_;
         for (const auto &chan : all) {
             if (chan->peer == id) {
                 drop(chan, epoc::error_disconnected, true);
             }
         }
+
+        set_linked(id, false);
     }
 
     void stack::drop_everything() {
+        end_waiting_calls(0);
+
         const std::vector<std::shared_ptr<channel>> all = channels_;
         for (const auto &chan : all) {
             drop(chan, epoc::error_disconnected, true);
         }
 
+        for (peer_info &peer : peers_) {
+            stop_timer(peer.link_timer);
+        }
+
         peers_.clear();
+    }
+
+    void stack::set_linked(const int peer, const bool linked) {
+        peer_info *found = find_peer(peer);
+        if (!found) {
+            return;
+        }
+
+        found->linked = linked;
+
+        if (linked) {
+            // The link is there, however it came: nothing waits for it any more.
+            stop_timer(found->link_timer);
+            place_waiting_calls(peer);
+        }
+    }
+
+    void stack::settle_link_timer(const int peer) {
+        peer_info *found = find_peer(peer);
+        if (!found || !found->link_timer) {
+            return;
+        }
+
+        const bool waited_for = std::any_of(channels_.begin(), channels_.end(), [peer](const std::shared_ptr<channel> &chan) {
+            return (chan->peer == peer) && chan->initiator && !chan->called && (chan->state == channel::STATE_CONNECTING);
+        });
+
+        if (!waited_for) {
+            stop_timer(found->link_timer);
+        }
+    }
+
+    void stack::place_waiting_calls(const int peer) {
+        const std::vector<std::shared_ptr<channel>> all = channels_;
+        for (const auto &chan : all) {
+            if ((chan->peer == peer) && chan->initiator && !chan->called && (chan->state == channel::STATE_CONNECTING)
+                && !place_call(chan)) {
+                drop(chan, epoc::error_could_not_connect, false);
+            }
+        }
+    }
+
+    int stack::disconnect_link(const device_address &addr) {
+        const peer_info *peer = peer_by_address(addr);
+        const int id = peer ? peer->id : 0;
+
+        // A call of ours that has left and is not answered yet: between two
+        // phones the link is up by then, the answer being what is awaited.
+        const auto calls = [&](const bool called) {
+            return peer && std::any_of(channels_.begin(), channels_.end(), [&](const std::shared_ptr<channel> &chan) {
+                return (chan->peer == id) && chan->initiator && (chan->state == channel::STATE_CONNECTING)
+                    && (chan->called == called);
+            });
+        };
+
+        if (!peer || (!peer->linked && !calls(true))) {
+            // No link. One that a call of ours is bringing up is not there to
+            // be dropped yet: the phone's stack says so and leaves the call be.
+            const int answer = calls(false) ? epoc::error_could_not_disconnect : epoc::error_not_found;
+
+            note("acl-disconnect", BTLINK_MANAGER_PROTOCOL_ID, 0, id, answer);
+            return answer;
+        }
+
+        // One CLOSE for each connection the peer knows of, which is what ends
+        // it on the other side, then word that the link itself went.
+        for (const auto &chan : channels_) {
+            if ((chan->peer == id) && (chan->state != channel::STATE_CLOSED) && (!chan->initiator || chan->called)) {
+                send_close(*chan, CLOSE_LINK);
+            }
+        }
+
+        const std::uint8_t why = CLOSE_LINK;
+        send_control(id, FRAME_CLOSE, 0, 0, &why, 1);
+
+        drop_peer(id);
+
+        if (peer_info *dropped = find_peer(id)) {
+            dropped->link_dropped = true;
+        }
+
+        note("acl-disconnect", BTLINK_MANAGER_PROTOCOL_ID, 0, id, epoc::error_none);
+
+        return epoc::error_none;
     }
 
     std::shared_ptr<listener> stack::listen(const std::uint16_t protocol, const std::uint16_t port,
@@ -466,6 +656,17 @@ namespace eka2l1::epoc::bt::web {
 
         error = epoc::error_none;
         note("listen", protocol, port, 0, error);
+        listening_changed();
+
+        // Calls that came before this listener (handle_connect) go to it, a
+        // moment from now: whoever listens holds the listener by then.
+        const bool awaited = std::any_of(waiting_calls_.begin(), waiting_calls_.end(), [&](const waiting_call &call) {
+            return !call.setting_up && (call.protocol == protocol) && (call.port == port);
+        });
+
+        if (awaited) {
+            start_timer(0, [this, protocol, port]() { admit_waiting_calls(protocol, port); });
+        }
 
         return lis;
     }
@@ -490,7 +691,18 @@ namespace eka2l1::epoc::bt::web {
         lis->queue.clear();
         listeners_.erase(std::remove(listeners_.begin(), listeners_.end(), lis), listeners_.end());
 
+        // Calls answered and not confirmed yet were for this listener too.
+        const std::vector<std::shared_ptr<channel>> all = channels_;
+        for (const auto &chan : all) {
+            if (!chan->initiator && (chan->state == channel::STATE_CONNECTING) && (chan->protocol == lis->protocol)
+                && (chan->port == lis->port)) {
+                send_close(*chan, CLOSE_RESET);
+                drop(chan, epoc::error_disconnected, false);
+            }
+        }
+
         note("unlisten", lis->protocol, lis->port, 0, epoc::error_none);
+        listening_changed();
     }
 
     std::shared_ptr<channel> stack::connect(const device_address &addr, const std::uint16_t protocol,
@@ -515,22 +727,70 @@ namespace eka2l1::epoc::bt::web {
         chan->remote = addr;
         chan->owner = owner;
 
-        std::vector<std::uint8_t> body;
-        put16(body, protocol);
-        put16(body, port);
-        body.insert(body.end(), addr.addr_, addr.addr_ + ADDRESS_SIZE);
-        put32(body, 0);
-
-        std::vector<std::uint8_t> frame = new_frame(FRAME_CONNECT, 0, 4 + body.size());
-        put32(frame, chan->id);
-        frame.insert(frame.end(), body.begin(), body.end());
-
-        if (!emit(chan->peer, frame)) {
+        if (!link_up()) {
             error = epoc::error_could_not_connect;
             return nullptr;
         }
 
         channels_.push_back(chan);
+
+        // Without a link the call leaves when the link is there (see the
+        // header): LINK_PAGE_US from the first call that wanted it, one
+        // timer for the peer. A call that has left and is not answered yet is
+        // as good as a link for this, its answer being milliseconds away.
+        const int id = chan->peer;
+        const bool on_its_way = std::any_of(channels_.begin(), channels_.end(), [id](const std::shared_ptr<channel> &other) {
+            return (other->peer == id) && other->called && (other->state == channel::STATE_CONNECTING);
+        });
+
+        bool waits = false;
+
+        if (!peer->linked && !on_its_way) {
+            peer_info *callee = find_peer(id);
+
+            if (!callee->link_timer) {
+                callee->link_timer = start_timer(LINK_PAGE_US, [this, id]() {
+                    if (peer_info *due = find_peer(id)) {
+                        due->link_timer = 0;
+                    }
+
+                    place_waiting_calls(id);
+                });
+            }
+
+            waits = (callee->link_timer != 0);
+        }
+
+        // With a link, or with no timer to be had (no guest clock), the call
+        // leaves now. The caller is not holding the channel yet, so a failure
+        // is its to report.
+        if (!waits && !place_call(chan)) {
+            forget(*chan);
+
+            error = epoc::error_could_not_connect;
+            return nullptr;
+        }
+
+        error = epoc::error_none;
+        return chan;
+    }
+
+    bool stack::place_call(const std::shared_ptr<channel> &chan) {
+        std::vector<std::uint8_t> body;
+        put16(body, chan->protocol);
+        put16(body, chan->port);
+        body.insert(body.end(), chan->remote.addr_, chan->remote.addr_ + ADDRESS_SIZE);
+        put32(body, 0);
+
+        std::vector<std::uint8_t> frame = new_frame(FRAME_CONNECT, FRAME_FLAG_CONFIRMS, 4 + body.size());
+        put32(frame, chan->id);
+        frame.insert(frame.end(), body.begin(), body.end());
+
+        if (!emit(chan->peer, frame)) {
+            return false;
+        }
+
+        chan->called = true;
 
         const std::weak_ptr<channel> weak = chan;
         chan->timer = start_timer(CONNECT_TIMEOUT_US, [this, weak]() {
@@ -542,8 +802,7 @@ namespace eka2l1::epoc::bt::web {
             }
         });
 
-        error = epoc::error_none;
-        return chan;
+        return true;
     }
 
     int stack::send(channel &chan, const std::uint8_t *data, const std::size_t size) {
@@ -553,6 +812,12 @@ namespace eka2l1::epoc::bt::web {
 
         if (chan.state != channel::STATE_OPEN) {
             return epoc::error_disconnected;
+        }
+
+        if (chan.detaching) {
+            // The other side has dropped the link and holds this connection
+            // no more: what a phone still takes in these moments goes nowhere.
+            return epoc::error_none;
         }
 
         std::size_t done = 0;
@@ -634,7 +899,10 @@ namespace eka2l1::epoc::bt::web {
         stop_timer(chan->timer);
 
         if (chan->state != channel::STATE_CLOSED) {
-            send_close(*chan, (chan->state == channel::STATE_CONNECTING) ? CLOSE_RESET : reason);
+            // A call of ours that has not left yet is nothing the peer knows of.
+            if (!chan->initiator || chan->called) {
+                send_close(*chan, (chan->state == channel::STATE_CONNECTING) ? CLOSE_RESET : reason);
+            }
 
             if (chan->state == channel::STATE_OPEN) {
                 note("close", chan->protocol, chan->port, chan->peer, epoc::error_none);
@@ -645,6 +913,10 @@ namespace eka2l1::epoc::bt::web {
         }
 
         forget(*chan);
+
+        if (chan->initiator && !chan->called) {
+            settle_link_timer(chan->peer);
+        }
     }
 
     std::uint64_t stack::start_timer(const std::int64_t microseconds, std::function<void()> fire) {
@@ -724,6 +996,8 @@ namespace eka2l1::epoc::bt::web {
         // and the new epoch makes the others close theirs and say who they are.
         LOG_WARN(SERVICE_BLUETOOTH, "The Bluetooth link fell too far behind and lost frames; resetting every connection");
 
+        end_waiting_calls(0);
+
         const std::vector<std::shared_ptr<channel>> all = channels_;
         for (const auto &chan : all) {
             drop(chan, epoc::error_disconnected, false);
@@ -731,6 +1005,9 @@ namespace eka2l1::epoc::bt::web {
 
         for (auto &peer : peers_) {
             peer.announced = false;
+            peer.linked = false;
+            peer.listens = false;
+            peer.link_dropped = false;
         }
 
         epoch_ = (epoch_ % 0x7FFFFFFE) + 1;
@@ -794,6 +1071,11 @@ namespace eka2l1::epoc::bt::web {
             }
 
             drop_peer(id);
+
+            if (peer_info *gone = find_peer(id)) {
+                stop_timer(gone->link_timer);
+            }
+
             peers_.erase(std::remove_if(peers_.begin(), peers_.end(), [id](const peer_info &peer) { return peer.id == id; }),
                 peers_.end());
 
@@ -824,15 +1106,19 @@ namespace eka2l1::epoc::bt::web {
 
         switch (type) {
         case FRAME_ANNOUNCE:
-            handle_announce(src, body, body_size);
+            handle_announce(src, flags, body, body_size);
             break;
 
         case FRAME_CONNECT:
-            handle_connect(src, body, body_size);
+            handle_connect(src, flags, body, body_size);
             break;
 
         case FRAME_ACCEPT:
-            handle_accept(src, body, body_size);
+            handle_accept(src, flags, body, body_size);
+            break;
+
+        case FRAME_CONFIRM:
+            handle_confirm(src, body, body_size);
             break;
 
         case FRAME_REFUSE:
@@ -856,7 +1142,7 @@ namespace eka2l1::epoc::bt::web {
         }
     }
 
-    void stack::handle_announce(const int src, const std::uint8_t *body, const std::size_t size) {
+    void stack::handle_announce(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size) {
         if ((size < 11) || (body[10] > link::MAX_NAME_SIZE) || (size < 11u + body[10])) {
             totals_.bad_frames++;
             return;
@@ -875,11 +1161,13 @@ namespace eka2l1::epoc::bt::web {
         const bool started_over = peer.announced && (peer.epoch != epoch);
         if (started_over) {
             drop_peer(src);
+            peer.link_dropped = false;
         }
 
         const bool first = !peer.announced;
 
         peer.announced = true;
+        peer.listens = (flags & FRAME_FLAG_LISTENS) != 0;
         peer.epoch = epoch;
         std::memcpy(peer.address.addr_, body + 4, ADDRESS_SIZE);
         peer.address.padding_ = 0;
@@ -896,7 +1184,150 @@ namespace eka2l1::epoc::bt::web {
         }
     }
 
-    void stack::handle_connect(const int src, const std::uint8_t *body, const std::size_t size) {
+    void stack::refuse_call(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
+        const std::uint8_t reason) {
+        send_control(src, FRAME_REFUSE, 0, conn, &reason, 1);
+
+        totals_.refused++;
+        note("incoming", protocol, port, src, epoc::error_could_not_connect);
+    }
+
+    std::shared_ptr<listener> stack::find_listener(const std::uint16_t protocol, const std::uint16_t port) {
+        for (const auto &candidate : listeners_) {
+            if ((candidate->protocol == protocol) && (candidate->port == port)) {
+                return candidate;
+            }
+        }
+
+        return nullptr;
+    }
+
+    void stack::admit_call(const std::shared_ptr<listener> &lis, const int src, const std::uint32_t conn, const bool confirms) {
+        const peer_info *peer = find_peer(src);
+        if (!peer || !peer->announced) {
+            return;
+        }
+
+        // The calls answered and not confirmed yet have their place already.
+        const std::size_t answered = std::count_if(channels_.begin(), channels_.end(), [&](const std::shared_ptr<channel> &chan) {
+            return !chan->initiator && (chan->state == channel::STATE_CONNECTING) && (chan->protocol == lis->protocol)
+                && (chan->port == lis->port);
+        });
+
+        const std::uint32_t room = std::min<std::uint32_t>(std::max<std::uint32_t>(lis->backlog, 1), MAX_QUEUED_CONNECTIONS);
+        if (lis->queue.size() + answered >= room) {
+            refuse_call(src, conn, lis->protocol, lis->port, REFUSE_BUSY);
+            return;
+        }
+
+        auto chan = std::make_shared<channel>();
+        chan->peer = src;
+        chan->initiator = false;
+        chan->id = conn;
+        chan->protocol = lis->protocol;
+        chan->port = lis->port;
+        chan->packets = (lis->protocol == L2CAP_PROTOCOL_ID);
+        chan->state = channel::STATE_CONNECTING;
+        chan->remote = peer->address;
+
+        channels_.push_back(chan);
+
+        std::vector<std::uint8_t> window;
+        put32(window, 0);
+        send_control(src, FRAME_ACCEPT, confirms ? FRAME_FLAG_CONFIRMS : 0, conn, window.data(), window.size());
+
+        // The guest hears of the call when the caller has confirmed it
+        // (handle_confirm); a caller that does not know the step has it now.
+        if (!confirms) {
+            seat_call(lis, chan);
+            return;
+        }
+
+        // A caller that neither confirms nor closes must not keep the place.
+        const std::weak_ptr<channel> weak = chan;
+        chan->timer = start_timer(CONFIRM_TIMEOUT_US, [this, weak]() {
+            const std::shared_ptr<channel> answered = weak.lock();
+            if (answered && (answered->state == channel::STATE_CONNECTING)) {
+                answered->timer = 0;
+                send_close(*answered, CLOSE_RESET);
+                drop(answered, epoc::error_timed_out, false);
+            }
+        });
+    }
+
+    void stack::seat_call(const std::shared_ptr<listener> &lis, const std::shared_ptr<channel> &chan) {
+        stop_timer(chan->timer);
+        chan->state = channel::STATE_OPEN;
+        lis->queue.push_back(chan);
+        set_linked(chan->peer, true);
+
+        totals_.connects_in++;
+        note("incoming", lis->protocol, lis->port, chan->peer, epoc::error_none);
+
+        if (lis->owner) {
+            lis->owner->listener_ready(*lis);
+        }
+    }
+
+    void stack::admit_waiting_calls(const std::uint16_t protocol, const std::uint16_t port) {
+        std::shared_ptr<listener> lis;
+        for (const auto &candidate : listeners_) {
+            if ((candidate->protocol == protocol) && (candidate->port == port)) {
+                lis = candidate;
+                break;
+            }
+        }
+
+        if (!lis) {
+            // It went again already: the calls wait on, or are refused in time.
+            return;
+        }
+
+        // In the order they came.
+        std::vector<waiting_call> admitted;
+        for (auto it = waiting_calls_.begin(); it != waiting_calls_.end();) {
+            if (!it->setting_up && (it->protocol == protocol) && (it->port == port)) {
+                admitted.push_back(*it);
+                it = waiting_calls_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        for (waiting_call &call : admitted) {
+            stop_timer(call.timer);
+            admit_call(lis, call.peer, call.conn, call.confirms);
+        }
+    }
+
+    bool stack::end_waiting_call(const int peer, const std::uint32_t conn) {
+        const auto found = std::find_if(waiting_calls_.begin(), waiting_calls_.end(), [&](const waiting_call &call) {
+            return (call.peer == peer) && (call.conn == conn);
+        });
+
+        if (found == waiting_calls_.end()) {
+            return false;
+        }
+
+        stop_timer(found->timer);
+        waiting_calls_.erase(found);
+
+        return true;
+    }
+
+    // The calls of a peer that is gone, or with zero all of them, end without an answer.
+    void stack::end_waiting_calls(const int peer) {
+        for (auto it = waiting_calls_.begin(); it != waiting_calls_.end();) {
+            if (!peer || (it->peer == peer)) {
+                stop_timer(it->timer);
+                it = waiting_calls_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void stack::handle_connect(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size) {
         if (size < 18) {
             totals_.bad_frames++;
             return;
@@ -905,18 +1336,11 @@ namespace eka2l1::epoc::bt::web {
         const std::uint32_t conn = get32(body);
         const std::uint16_t protocol = get16(body + 4);
         const std::uint16_t port = get16(body + 6);
-
-        const auto refuse = [&](const refuse_reason reason) {
-            const std::uint8_t why = reason;
-            send_control(src, FRAME_REFUSE, 0, conn, &why, 1);
-
-            totals_.refused++;
-            note("incoming", protocol, port, src, epoc::error_could_not_connect);
-        };
+        const bool confirms = (flags & FRAME_FLAG_CONFIRMS) != 0;
 
         const peer_info *peer = find_peer(src);
         if (!peer || !peer->announced || (std::memcmp(body + 8, address_.addr_, ADDRESS_SIZE) != 0)) {
-            refuse(REFUSE_WRONG_ADDRESS);
+            refuse_call(src, conn, protocol, port, REFUSE_WRONG_ADDRESS);
             return;
         }
 
@@ -930,51 +1354,106 @@ namespace eka2l1::epoc::bt::web {
             forget(*stale);
         }
 
-        std::shared_ptr<listener> lis;
-        for (const auto &candidate : listeners_) {
-            if ((candidate->protocol == protocol) && (candidate->port == port)) {
-                lis = candidate;
-                break;
+        end_waiting_call(src, conn);
+
+        // Between two phones a call takes time to arrive: the radio link is
+        // made first (the other phone is paged, a second or more), then the
+        // L2CAP channel and the RFCOMM session, and only then does the other
+        // phone's program hear of it. A caller that gives up in that time was
+        // never there. Here a call arrives as fast as the page link carries
+        // it, which is fine until one of the two drops the link: then each
+        // side takes down what it has with the other, and a call made in that
+        // moment is taken down with the rest a few milliseconds after it
+        // arrived. Xanadu Next trades cards that way. The joiner knocks, hangs
+        // up, drops the link and listens; the host hears the knock, calls
+        // back, and only then drops the link itself, which ends its own call,
+        // and calls again. The joiner accepted the first call here, lost it at
+        // once, and never looked at the second. So after a dropped link a call
+        // takes the time of a new link before anything here hears of it, and
+        // the caller's CLOSE in that time ends it unseen (handle_close).
+        //
+        //
+        // That is for a caller that does not confirm its calls, a build from
+        // before FRAME_FLAG_CONFIRMS. One that does needs no holding and loses
+        // no time here: no listener hears of its call before it has said that
+        // it still holds it (admit_call), and its own side has taken the time
+        // of a new link already (connect).
+        //
+        // Peers that never dropped a link are not held: their calls arrive as
+        // they always did. A stopped emulator does not hold either, its timers
+        // stand still.
+        const ntimer *timing = kern_ ? kern_->get_ntimer() : nullptr;
+
+        if (!confirms && peer->link_dropped && !peer->linked && timing && !timing->is_paused()
+            && (waiting_calls_.size() < MAX_WAITING_CALLS)) {
+            waiting_call call{ src, conn, protocol, port, 0, true, confirms };
+
+            call.timer = start_timer(LINK_SETUP_US, [this, src, conn, protocol, port, confirms]() {
+                const auto found = std::find_if(waiting_calls_.begin(), waiting_calls_.end(), [&](const waiting_call &waiting) {
+                    return (waiting.peer == src) && (waiting.conn == conn);
+                });
+
+                if (found != waiting_calls_.end()) {
+                    waiting_calls_.erase(found);
+                    call_arrived(src, conn, protocol, port, confirms);
+                }
+            });
+
+            if (call.timer) {
+                waiting_calls_.push_back(call);
+                note("link-setup", protocol, port, src, epoc::error_none);
+
+                return;
             }
         }
 
-        if (!lis) {
-            refuse(REFUSE_NO_LISTENER);
-            return;
-        }
-
-        const std::uint32_t room = std::min<std::uint32_t>(std::max<std::uint32_t>(lis->backlog, 1), MAX_QUEUED_CONNECTIONS);
-        if (lis->queue.size() >= room) {
-            refuse(REFUSE_BUSY);
-            return;
-        }
-
-        auto chan = std::make_shared<channel>();
-        chan->peer = src;
-        chan->initiator = false;
-        chan->id = conn;
-        chan->protocol = protocol;
-        chan->port = port;
-        chan->packets = (protocol == L2CAP_PROTOCOL_ID);
-        chan->state = channel::STATE_OPEN;
-        chan->remote = peer->address;
-
-        channels_.push_back(chan);
-        lis->queue.push_back(chan);
-
-        std::vector<std::uint8_t> window;
-        put32(window, 0);
-        send_control(src, FRAME_ACCEPT, 0, conn, window.data(), window.size());
-
-        totals_.connects_in++;
-        note("incoming", protocol, port, src, epoc::error_none);
-
-        if (lis->owner) {
-            lis->owner->listener_ready(*lis);
-        }
+        call_arrived(src, conn, protocol, port, confirms);
     }
 
-    void stack::handle_accept(const int src, const std::uint8_t *body, const std::size_t size) {
+    void stack::call_arrived(const int src, const std::uint32_t conn, const std::uint16_t protocol, const std::uint16_t port,
+        const bool confirms) {
+        if (const std::shared_ptr<listener> lis = find_listener(protocol, port)) {
+            admit_call(lis, src, conn, confirms);
+            return;
+        }
+
+        // Nobody listens on that port. Between two phones the answer to a call
+        // takes a second or more to come, whatever it is: the radio link, the
+        // L2CAP channel and the RFCOMM session are set up first, and only then
+        // does the other phone look for a listener. Games count on it. Worms
+        // World Party's host hangs up on the joiner and calls it back at once,
+        // and the joiner starts to listen when it sees the hang-up: here the
+        // call can arrive a few milliseconds before the listener. So the call
+        // waits that long for one before it is refused.
+        //
+        // A stopped emulator refuses at once, as it always did: its guest
+        // will not listen in time, and its timers stand still.
+        waiting_call call{ src, conn, protocol, port, 0, false, confirms };
+        const ntimer *timing = kern_ ? kern_->get_ntimer() : nullptr;
+
+        if (timing && !timing->is_paused() && (waiting_calls_.size() < MAX_WAITING_CALLS)) {
+            call.timer = start_timer(LISTEN_GRACE_US, [this, src, conn, protocol, port]() {
+                const auto found = std::find_if(waiting_calls_.begin(), waiting_calls_.end(), [&](const waiting_call &waiting) {
+                    return (waiting.peer == src) && (waiting.conn == conn);
+                });
+
+                if (found != waiting_calls_.end()) {
+                    waiting_calls_.erase(found);
+                    refuse_call(src, conn, protocol, port, REFUSE_NO_LISTENER);
+                }
+            });
+        }
+
+        if (!call.timer) {
+            refuse_call(src, conn, protocol, port, REFUSE_NO_LISTENER);
+            return;
+        }
+
+        waiting_calls_.push_back(call);
+        note("call-waits", protocol, port, src, epoc::error_none);
+    }
+
+    void stack::handle_accept(const int src, const std::uint8_t flags, const std::uint8_t *body, const std::size_t size) {
         if (size < 8) {
             totals_.bad_frames++;
             return;
@@ -997,10 +1476,46 @@ namespace eka2l1::epoc::bt::web {
 
         stop_timer(chan->timer);
         chan->state = channel::STATE_OPEN;
+        set_linked(src, true);
+
+        // We still hold the call: now the other guest may have it.
+        if (flags & FRAME_FLAG_CONFIRMS) {
+            send_control(src, FRAME_CONFIRM, 0, conn, nullptr, 0);
+        }
 
         if (chan->owner) {
             chan->owner->channel_opened(*chan);
         }
+    }
+
+    void stack::handle_confirm(const int src, const std::uint8_t *body, const std::size_t size) {
+        if (size < 4) {
+            totals_.bad_frames++;
+            return;
+        }
+
+        const std::uint32_t conn = get32(body);
+        const std::shared_ptr<channel> chan = find_channel(src, false, conn);
+
+        if (!chan) {
+            // Not ours any more: the listener went, or the peer was dropped.
+            const std::uint8_t why = CLOSE_UNKNOWN;
+            send_control(src, FRAME_CLOSE, 0, conn, &why, 1);
+            return;
+        }
+
+        if (chan->state != channel::STATE_CONNECTING) {
+            return;
+        }
+
+        const std::shared_ptr<listener> lis = find_listener(chan->protocol, chan->port);
+        if (!lis) {
+            send_close(*chan, CLOSE_RESET);
+            drop(chan, epoc::error_disconnected, false);
+            return;
+        }
+
+        seat_call(lis, chan);
     }
 
     void stack::handle_refuse(const int src, const std::uint8_t *body, const std::size_t size) {
@@ -1036,6 +1551,14 @@ namespace eka2l1::epoc::bt::web {
         if (!chan) {
             const std::uint8_t why = CLOSE_UNKNOWN;
             send_control(src, FRAME_CLOSE, we_initiated ? FRAME_FLAG_FROM_INITIATOR : 0, conn, &why, 1);
+            return;
+        }
+
+        if (!chan->initiator && (chan->state == channel::STATE_CONNECTING)) {
+            // Data on a call that its caller has not confirmed: not a caller
+            // that keeps to the order of things.
+            send_close(*chan, CLOSE_RESET);
+            drop(chan, epoc::error_disconnected, false);
             return;
         }
 
@@ -1095,19 +1618,110 @@ namespace eka2l1::epoc::bt::web {
             return;
         }
 
+        const std::uint8_t reason = body[4];
+        const std::uint32_t conn = get32(body);
         const bool we_initiated = !(flags & FRAME_FLAG_FROM_INITIATOR);
-        const std::shared_ptr<channel> chan = find_channel(src, we_initiated, get32(body));
-        if (!chan) {
+
+        if (reason != CLOSE_LINK) {
+            apply_close(src, we_initiated, conn, reason);
             return;
         }
 
-        const std::uint8_t reason = body[4];
+        // The other guest dropped its link to this device. Its side is closed
+        // already; on this side the link is there for LINK_DETACH_US more, as
+        // between two phones, and so are its connections. Programs count on
+        // that: the library most games use has a joiner knock, send its name
+        // and ask for the link to be dropped, and goes on to listen for the
+        // host's call back only when that request succeeded. The host,
+        // having read the name, drops the link too. On a phone its drop can
+        // never be known to the joiner before the joiner has asked; here it
+        // got there in milliseconds, the joiner was told that there was no
+        // link (ONE: under load, one try in three), and nobody listened.
+        peer_info *peer = find_peer(src);
+        if (!peer) {
+            return;
+        }
+
+        if (conn) {
+            // One of the link's connections: it ends with the link, in the
+            // order the frames came. A call that waits here for a listener
+            // is ended at once: nobody has heard of it.
+            if (!we_initiated && end_waiting_call(src, conn)) {
+                return;
+            }
+
+            if (const std::shared_ptr<channel> chan = find_channel(src, we_initiated, conn)) {
+                chan->detaching = true;
+
+                if (peer->detaching.size() < MAX_DETACHING_CONNECTIONS) {
+                    peer->detaching.emplace_back(we_initiated, conn);
+                }
+            }
+
+            return;
+        }
+
+        // The link itself, the last frame of the drop: one timer for all of it.
+        peer->link_dropped = true;
+
+        std::vector<std::pair<bool, std::uint32_t>> connections;
+        connections.swap(peer->detaching);
+
+        if (connections.empty() && !peer->linked) {
+            // Nothing here to end.
+            return;
+        }
+
+        const std::uint64_t timer = start_timer(LINK_DETACH_US, [this, src, connections]() {
+            apply_link_drop(src, connections);
+        });
+
+        if (!timer) {
+            apply_link_drop(src, connections);
+        }
+    }
+
+    void stack::apply_link_drop(const int src, const std::vector<std::pair<bool, std::uint32_t>> &connections) {
+        if (!find_peer(src)) {
+            return;
+        }
+
+        for (const auto &[we_initiated, conn] : connections) {
+            apply_close(src, we_initiated, conn, CLOSE_LINK);
+        }
+
+        // A connection made since belongs to a new link, which stays. A call
+        // that is only on its way says so itself when it is answered.
+        const bool connected = std::any_of(channels_.begin(), channels_.end(), [src](const std::shared_ptr<channel> &chan) {
+            return (chan->peer == src) && (chan->state == channel::STATE_OPEN);
+        });
+
+        if (!connected) {
+            set_linked(src, false);
+        }
+
+        note("acl-down", BTLINK_MANAGER_PROTOCOL_ID, 0, src, epoc::error_disconnected);
+    }
+
+    void stack::apply_close(const int src, const bool we_initiated, const std::uint32_t conn, const std::uint8_t reason) {
+        const std::shared_ptr<channel> chan = find_channel(src, we_initiated, conn);
+        if (!chan) {
+            // The caller gave up on a call that still waits for a listener.
+            if (!we_initiated) {
+                end_waiting_call(src, conn);
+            }
+
+            return;
+        }
 
         if (chan->state == channel::STATE_CONNECTING) {
             drop(chan, epoc::error_could_not_connect, false);
         } else {
+            // A dropped link ends a connection like a reset, except that one
+            // the guest has not accepted yet stays to be accepted: who drops a
+            // link has usually said what it came to say.
             drop(chan, (reason == CLOSE_NORMAL) ? epoc::error_eof : epoc::error_disconnected,
-                (reason == CLOSE_NORMAL) || (reason == CLOSE_RESET));
+                (reason == CLOSE_NORMAL) || (reason == CLOSE_RESET) || (reason == CLOSE_LINK), reason == CLOSE_LINK);
         }
     }
 
@@ -1121,7 +1735,7 @@ namespace eka2l1::epoc::bt::web {
 
         for (const auto &peer : peers_) {
             out.peers.push_back({ peer.id, peer.announced, peer.announced ? address_to_string(peer.address) : std::string(),
-                peer.name });
+                peer.name, peer.linked, peer.listens });
         }
 
         for (const auto &lis : listeners_) {
@@ -1142,5 +1756,13 @@ namespace eka2l1::epoc::bt::web {
         }
 
         out.events.assign(events_.begin(), events_.end());
+
+        if (out.want_calls) {
+            // Oldest first.
+            const std::size_t start = (calls_.size() < MAX_TRACE) ? 0 : calls_next_;
+            for (std::size_t i = 0; i < calls_.size(); i++) {
+                out.calls.push_back(calls_[(start + i) % calls_.size()]);
+            }
+        }
     }
 }

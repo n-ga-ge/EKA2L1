@@ -44,11 +44,16 @@
 
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/graphics.h>
+#include <common/webdiag/slow.h>
+#include <common/webdiag/waits.h>
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
+#include <emscripten/proxying.h>
+#include <pthread.h>
 
 #include <chrono>
+#include <utility>
 
 namespace eka2l1::drivers {
     // Time the graphics thread spent executing commands, for the page's
@@ -65,6 +70,41 @@ namespace eka2l1::drivers {
         std::chrono::steady_clock::time_point web_last_animation_frame;
         std::chrono::steady_clock::time_point web_last_frame_request;
         long web_frame_timer = 0;
+
+        // For the wake-up between two animation frames (see run()): the
+        // driver the graphics thread runs and that thread, set once it runs,
+        // and whether a wake-up is on its way. Any thread reads them.
+        std::atomic<ogl_graphics_driver *> web_running_driver{ nullptr };
+        pthread_t web_graphics_thread{};
+        std::atomic<bool> web_wake_asked{ false };
+
+        // Set while the graphics thread executes a command list, which may
+        // sleep (the slowdown switch does, in a wait that runs the thread's
+        // mailbox): a wake-up that arrives then finds the thread at work.
+        bool web_executing = false;
+
+        // Whether a command list presents a frame, and whether a thread
+        // waits for something in it: a command that returns a result has a
+        // place to put it (drivers/src/itc.cpp), and so has a present.
+        bool web_list_presents(const command_list &list) {
+            for (std::size_t i = 0; i < list.size_; i++) {
+                if (list.base_[i].opcode_ == graphics_driver_display) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        bool web_list_is_waited_for(const command_list &list) {
+            for (std::size_t i = 0; i < list.size_; i++) {
+                if (list.base_[i].status_) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
     }
 }
 #endif
@@ -257,6 +297,17 @@ namespace eka2l1::drivers {
     }
 
     ogl_graphics_driver::~ogl_graphics_driver() {
+#if EKA2L1_PLATFORM(WEB)
+        // A wake-up still on its way finds no driver.
+        ogl_graphics_driver *self = this;
+        web_running_driver.compare_exchange_strong(self, nullptr);
+
+        if (held_list_) {
+            delete[] held_list_->base_;
+            held_list_.reset();
+        }
+#endif
+
         bmp_textures.clear();
         graphic_objects.clear();
 
@@ -1927,10 +1978,21 @@ namespace eka2l1::drivers {
         }
 
 #if EKA2L1_PLATFORM(WEB)
-        const webdiag::timed waited(webdiag::graphics.submit_wait_us, webdiag::guest_thread);
-#endif
+        // Looked at before the list is handed over: from then on it is the
+        // graphics thread's, which frees it.
+        const bool wake = web_list_is_waited_for(list) && !web_list_presents(list);
 
+        {
+            const webdiag::timed waited(webdiag::graphics.submit_wait_us, webdiag::guest_thread);
+            list_queue.push(list);
+        }
+
+        if (wake) {
+            ask_for_wake();
+        }
+#else
         list_queue.push(list);
+#endif
     }
 
     void ogl_graphics_driver::display(command &cmd) {
@@ -2117,6 +2179,27 @@ namespace eka2l1::drivers {
     }
 
 #if EKA2L1_PLATFORM(WEB)
+    // One command list, executed and freed, and its time counted.
+    void ogl_graphics_driver::execute(command_list &list) {
+        const auto started = std::chrono::steady_clock::now();
+
+        web_executing = true;
+
+        for (std::size_t i = 0; i < list.size_; i++) {
+            dispatch(list.base_[i]);
+        }
+
+        delete[] list.base_;
+
+        // The slowdown switch (a test instrument) makes the list take longer.
+        webdiag::slow.stretch(webdiag::slow.graphics, started);
+
+        web_executing = false;
+
+        web_graphics_busy_us.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+    }
+
     // A browser only shows what was drawn to an OffscreenCanvas once its worker
     // returns to the event loop, so the driver cannot sit in a blocking loop.
     // It runs as the thread's animation-frame callback instead: each call
@@ -2128,27 +2211,109 @@ namespace eka2l1::drivers {
         presented_ = false;
 
         while (!should_stop && !presented_) {
-            std::optional<command_list> list = list_queue.pop(WAIT_MICROSECONDS);
+            // A list that a wake-up left for this call comes first.
+            std::optional<command_list> list = std::exchange(held_list_, std::nullopt);
+
+            if (!list) {
+                list = list_queue.pop(WAIT_MICROSECONDS);
+            }
 
             if (!list) {
                 break;
             }
 
-            const auto started = std::chrono::steady_clock::now();
-
-            for (std::size_t i = 0; i < list->size_; i++) {
-                dispatch(list->base_[i]);
-            }
-
-            delete[] list->base_;
-
-            web_graphics_busy_us.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+            execute(*list);
         }
 
         if (should_stop) {
             emscripten_clear_interval(web_frame_timer);
             emscripten_cancel_main_loop();
+
+            if (held_list_) {
+                delete[] held_list_->base_;
+                held_list_.reset();
+            }
+        } else if (presented_) {
+            // This call ends with the present, so that the frame reaches the
+            // page. What is queued behind it, a command somebody waits for
+            // perhaps, would stay there until the next animation frame: the
+            // thread wakes itself for it once the browser has the frame.
+            ask_for_wake();
+        }
+    }
+
+    // Between two animation frames the graphics thread is back in the
+    // browser's event loop and executes nothing. A thread that sends a command
+    // with a result (a new bitmap, the pixels of one) would wait for the next
+    // animation frame, up to a sixtieth of a second and half of that on
+    // average, and a game does that about once a frame, mostly with the
+    // kernel's lock held. So such a command wakes this thread: a task is put
+    // in its mailbox, which the event loop runs within a fraction of a
+    // millisecond (Emscripten notifies the thread through Atomics.waitAsync
+    // where the browser has it, and else by a message relayed by the page's
+    // thread, which is slower and needs that thread free; the command is then
+    // run by the next animation frame as before, whichever comes first).
+    //
+    // The wake-up executes what is queued, in order, up to a list that
+    // presents. That one waits for the animation frame (or the timer that
+    // stands in for it): a present outside of one is not what the pacing of
+    // the frames is built on, and a command queued behind it waits with it,
+    // until the wake-up the thread asks of itself after the present.
+    void ogl_graphics_driver::ask_for_wake() {
+        if (!webdiag::waits.wake.load(std::memory_order_relaxed)) {
+            return;
+        }
+
+        // Before the thread runs the driver the animation frame is all
+        // there is. One wake-up answers every list queued until it runs.
+        if ((web_running_driver.load() != this) || web_wake_asked.exchange(true)) {
+            return;
+        }
+
+        webdiag::waits.wakes_asked.fetch_add(1, std::memory_order_relaxed);
+
+        if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), web_graphics_thread, &ogl_graphics_driver::woken, nullptr)) {
+            web_wake_asked.store(false);
+        }
+    }
+
+    void ogl_graphics_driver::woken(void *) {
+        // Cleared before the queue is looked at: a list queued from here on
+        // asks again, one queued before is found below.
+        web_wake_asked.store(false);
+
+        if (ogl_graphics_driver *const driver = web_running_driver.load()) {
+            driver->run_between_frames();
+        }
+    }
+
+    void ogl_graphics_driver::run_between_frames() {
+        // A test that switched everything off (mode 2) wants a graphics
+        // thread that does nothing at all. And a wake-up that arrives inside
+        // a list's own wait (see web_executing) leaves the queue to the call
+        // that is under way.
+        if (should_stop || web_executing || (web_debug_animation_frames.load(std::memory_order_relaxed) == 2)) {
+            return;
+        }
+
+        webdiag::waits.wake_runs.fetch_add(1, std::memory_order_relaxed);
+
+        while (!should_stop && !held_list_) {
+            // Whatever is there now; this does not wait for more.
+            std::optional<command_list> list = list_queue.pop(1);
+
+            if (!list) {
+                break;
+            }
+
+            if (web_list_presents(*list)) {
+                held_list_ = list;
+                webdiag::waits.wake_stops.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+
+            execute(*list);
+            webdiag::waits.wake_lists.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -2183,6 +2348,10 @@ namespace eka2l1::drivers {
 
         web_last_animation_frame = std::chrono::steady_clock::now();
         web_last_frame_request = web_last_animation_frame;
+
+        // From here on a waiting thread may wake this one (ask_for_wake).
+        web_graphics_thread = pthread_self();
+        web_running_driver.store(this);
 
         web_frame_timer = emscripten_set_interval([](void *self) {
             if (const EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context = emscripten_webgl_get_current_context()) {

@@ -7,6 +7,9 @@
 #include <services/bluetooth/protocols/web/socket_web.h>
 
 #include <common/log.h>
+#include <kernel/kernel.h>
+#include <kernel/process.h>
+#include <kernel/thread.h>
 #include <utils/err.h>
 
 #include <algorithm>
@@ -29,7 +32,59 @@ namespace eka2l1::epoc::bt::web {
             SELECT_EXCEPT = 4
         };
 
+        /**
+         * @brief Whether a phone with Bluetooth on already uses this L2CAP port itself.
+         *
+         * On a phone from Symbian OS 9 on, port 1 is its service discovery
+         * server's and port 3 is RFCOMM's from the moment Bluetooth is on. A
+         * program that looks for a free port by binding 1, 3, 5, ... until one
+         * is not in use (the N-Gage 2.0 runtime's Bluetooth library does) counts
+         * on that. Here RFCOMM does not run over L2CAP, and the discovery server
+         * is the phone's own program, started only when the first service is
+         * registered: without this the game got port 1, and the discovery
+         * server, started a moment later for the game's own record, could not
+         * listen and ended (KErrInUse), so the game never hosted.
+         *
+         * Devices before EKA2 are left as they were: their games were all
+         * tried as it is.
+         */
+        bool phone_holds_port(kernel::thread *requester, const std::uint16_t protocol, const std::uint16_t port) {
+            static constexpr std::uint16_t SDP_PORT = 1;
+            static constexpr std::uint16_t RFCOMM_PORT = 3;
+            static constexpr std::uint32_t SDP_SERVER_UID = 0x10009220;
+
+            if ((protocol != L2CAP_PROTOCOL_ID) || !requester || requester->get_kernel_object_owner()->is_eka1()) {
+                return false;
+            }
+
+            if (port == RFCOMM_PORT) {
+                return true;
+            }
+
+            kernel::process *asking = requester->owning_process();
+            return (port == SDP_PORT) && (!asking || (asking->get_uid() != SDP_SERVER_UID));
+        }
+
         constexpr std::uint32_t K_UNDEFINED_PROTOCOL_OPTION_LEVEL = 0xFFFFFFFE;
+
+        /**
+         * @brief What a read gets where a connection has ended.
+         *
+         * The stack keeps apart that the other side closed its socket
+         * (KErrEof in `channel::error`): such a connection still waits in a
+         * listener's queue, and is no error for a select. The guest is not
+         * told the difference. On the phone RFCOMM and L2CAP answer a
+         * disconnect from the other side by telling the socket that it is
+         * disconnected, which the socket server turns into KErrDisconnected
+         * for every read after the queued data; KErrEof would need the
+         * protocol to announce the end of its data, and these two do not.
+         * The socket's last error and the exception a select reports stay as
+         * they were: on the phone those record an error that a protocol
+         * raised, which a disconnect by the other side is not.
+         */
+        int end_of_connection(const channel &chan) {
+            return (chan.error && (chan.error != epoc::error_eof)) ? chan.error : epoc::error_disconnected;
+        }
 
         // KSockReadContinuation: read a datagram like a stream, without
         // discarding what does not fit the buffer.
@@ -123,6 +178,11 @@ namespace eka2l1::epoc::bt::web {
         , packets_(protocol_id == L2CAP_PROTOCOL_ID) {
     }
 
+    void endpoint::trace(const char *op, const std::uint32_t asked, const std::int64_t arg, const std::int64_t result,
+        const std::uint8_t *data, const std::size_t size) {
+        stack_->trace(op, protocol_id_, channel_ ? channel_->port : port_, asked, arg, result, data, size);
+    }
+
     void endpoint::give_back_port() {
         // The midman goes when its server does, which can be before the sockets
         // of a session; the stack knows (shutdown() runs in its destructor).
@@ -154,6 +214,7 @@ namespace eka2l1::epoc::bt::web {
             acceptor_->accept_target_ = nullptr;
             if (acceptor_->listener_) {
                 acceptor_->listener_->accepting = false;
+                stack_->listening_changed();
             }
             stack_->complete(acceptor_->accept_info_, epoc::error_cancel);
             acceptor_ = nullptr;
@@ -195,6 +256,12 @@ namespace eka2l1::epoc::bt::web {
                 info.complete(epoc::error_eof);
                 return false;
             }
+        }
+
+        if (phone_holds_port(info.requester, protocol_id_, wanted)) {
+            stack_->note("bind", protocol_id_, wanted, 0, epoc::error_in_use);
+            info.complete(epoc::error_in_use);
+            return false;
         }
 
         give_back_port();
@@ -282,6 +349,7 @@ namespace eka2l1::epoc::bt::web {
         accept_target_ = target;
         target->acceptor_ = this;
         listener_->accepting = true;
+        stack_->listening_changed();
 
         // Completes at once when a connection is waiting; otherwise when one comes.
         serve_accept();
@@ -295,6 +363,7 @@ namespace eka2l1::epoc::bt::web {
         const std::shared_ptr<channel> chan = listener_->queue.front();
         listener_->queue.pop_front();
         listener_->accepting = false;
+        stack_->listening_changed();
 
         endpoint *target = accept_target_;
         accept_target_ = nullptr;
@@ -330,6 +399,7 @@ namespace eka2l1::epoc::bt::web {
 
         if (listener_) {
             listener_->accepting = false;
+            stack_->listening_changed();
         }
 
         stack_->complete(accept_info_, epoc::error_cancel);
@@ -414,11 +484,14 @@ namespace eka2l1::epoc::bt::web {
         const std::lock_guard<std::mutex> guard(stack_->lock());
 
         if (!channel_) {
+            trace("send", size, 0, epoc::error_not_ready);
             info.complete(epoc::error_not_ready);
             return;
         }
 
         const int error = stack_->send(*channel_, data, size);
+        trace("send", size, 0, (error == epoc::error_none) ? static_cast<std::int64_t>(size) : static_cast<std::int64_t>(error),
+            data, size);
         if (error == epoc::error_none) {
             if (sent) {
                 *sent = size;
@@ -435,11 +508,14 @@ namespace eka2l1::epoc::bt::web {
         const std::lock_guard<std::mutex> guard(stack_->lock());
 
         if (!receive_.info.empty()) {
+            trace("recv", size, flags, epoc::error_in_use);
             info.complete(epoc::error_in_use);
             return;
         }
 
         if (!channel_ || (channel_->state == channel::STATE_CONNECTING)) {
+            trace("recv", size, flags, epoc::error_not_ready);
+
             if (done) {
                 done(epoc::error_not_ready);
             }
@@ -447,6 +523,8 @@ namespace eka2l1::epoc::bt::web {
             info.complete(epoc::error_not_ready);
             return;
         }
+
+        trace("recv", size, flags, static_cast<std::int64_t>(channel_->rx_queued));
 
         if (!packets_ && (size == 0)) {
             if (received) {
@@ -457,6 +535,7 @@ namespace eka2l1::epoc::bt::web {
                 done(0);
             }
 
+            trace("recv-done", 0, epoc::error_none, 0);
             info.complete(epoc::error_none);
             return;
         }
@@ -534,12 +613,12 @@ namespace eka2l1::epoc::bt::web {
             // A read for a full buffer that the end of the connection cut
             // short hands over what there was, together with the reason.
             const bool cut_short = !receive_.available_only && (length < receive_.size);
-            finish_receive(cut_short ? (chan.error ? chan.error : epoc::error_disconnected) : epoc::error_none, length, length);
+            finish_receive(cut_short ? end_of_connection(chan) : epoc::error_none, length, length);
             return true;
         }
 
         if (closed) {
-            finish_receive(chan.error ? chan.error : epoc::error_disconnected, 0, 0);
+            finish_receive(end_of_connection(chan), 0, 0);
             return true;
         }
 
@@ -557,6 +636,9 @@ namespace eka2l1::epoc::bt::web {
         if (!stack_->can_complete(request.info)) {
             return;
         }
+
+        // Both: a read that the end of the connection cut short has bytes and an error.
+        trace("recv-done", request.size, code, static_cast<std::int64_t>(length), request.data, length);
 
         if (request.received) {
             *request.received = static_cast<std::uint32_t>(reported);
@@ -593,6 +675,8 @@ namespace eka2l1::epoc::bt::web {
 
     void endpoint::ep_cancel_receive() {
         const std::lock_guard<std::mutex> guard(stack_->lock());
+
+        trace("recv-cancel", 0, 0, receive_.info.empty() ? 0 : 1);
 
         if (!receive_.info.empty()) {
             finish_receive(epoc::error_cancel, 0, 0);
@@ -721,6 +805,8 @@ namespace eka2l1::epoc::bt::web {
     bool endpoint::ep_get_option(const std::uint32_t option_id, const std::uint32_t option_family, std::uint8_t *buffer,
         const std::size_t avail_size, std::size_t &result) {
         if (option_family != epoc::socket::SOCKET_OPTION_FAMILY_BASE) {
+            const std::lock_guard<std::mutex> guard(stack_->lock());
+            trace("getopt", option_id, option_family, -1);
             return false;
         }
 
@@ -752,8 +838,11 @@ namespace eka2l1::epoc::bt::web {
                 break;
 
             default:
+                trace("getopt", option_id, option_family, -1);
                 return false;
             }
+
+            trace("getopt", option_id, option_family, value);
         }
 
         if (!buffer || (avail_size < sizeof(value))) {
@@ -768,13 +857,16 @@ namespace eka2l1::epoc::bt::web {
     }
 
     bool endpoint::ep_set_option(const std::uint32_t option_id, const std::uint32_t option_family) {
+        const std::lock_guard<std::mutex> guard(stack_->lock());
+
         if ((option_family != epoc::socket::SOCKET_OPTION_FAMILY_BASE)
             || ((option_id != epoc::socket::SOCKET_OPTION_ID_NON_BLOCKING_IO)
                 && (option_id != epoc::socket::SOCKET_OPTION_ID_BLOCKING_IO))) {
+            trace("setopt", option_id, option_family, -1);
             return false;
         }
 
-        const std::lock_guard<std::mutex> guard(stack_->lock());
+        trace("setopt", option_id, option_family, 0);
         non_blocking_ = (option_id == epoc::socket::SOCKET_OPTION_ID_NON_BLOCKING_IO);
 
         return true;
@@ -782,8 +874,15 @@ namespace eka2l1::epoc::bt::web {
 
     bool endpoint::ep_ioctl(const std::uint32_t command, epoc::notify_info &info, std::uint8_t *buffer,
         const std::size_t available_size, const std::size_t max_buffer_size, const std::uint32_t level) {
-        if ((level != epoc::socket::SOCKET_IOCTL_LEVEL_BASE)
-            || (command != epoc::socket::SOCKET_IOCTL_LEVEL_BASE_COMMAND_SELECT)) {
+        const bool ours = (level == epoc::socket::SOCKET_IOCTL_LEVEL_BASE)
+            && (command == epoc::socket::SOCKET_IOCTL_LEVEL_BASE_COMMAND_SELECT);
+
+        {
+            const std::lock_guard<std::mutex> guard(stack_->lock());
+            trace("ioctl", command, level, ours ? 0 : -1, buffer, available_size);
+        }
+
+        if (!ours) {
             return false;
         }
 

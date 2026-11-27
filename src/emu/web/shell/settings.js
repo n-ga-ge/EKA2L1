@@ -11,15 +11,22 @@ const DEFAULTS = {
   display: {
     // 'nearest', 'linear', or the name of an upscale shader.
     filter: 'nearest',
-    // 'auto' matches the size the picture is shown at; a number is that many
-    // times the guest's own resolution.
+    // 'auto' matches the size the picture is shown at, and is what the page
+    // may lower by itself on a slow device (adapt.js; nothing the page chose
+    // by itself is ever stored here); 'full' is the same, never lowered;
+    // 'fit' the largest whole multiple; a number is that many times the
+    // guest's own resolution.
     resolution: 'auto',
     // What fills the space beside the picture on a wide screen: 'none',
     // 'stretch' or 'ambient' (beta).
     fill: 'none',
-    // For a game with an enhancement profile: the size its 3D is drawn at.
-    // 'off' leaves it to the game, a number is that many times the guest's
-    // own resolution, 'auto' the size the picture is shown at (beta).
+    // For a game with an enhancement profile: the size its 3D is drawn at
+    // (speedmode.js has the list). 'off' leaves it to the game, and for a
+    // game that allows the speed mode lets the page switch that on by itself
+    // on a device too slow for the game; 'never' leaves it to the game
+    // whatever happens; 'speed' is the speed mode: the game's own size, drawn
+    // by the graphics card. A number is that many times the guest's own
+    // resolution, 'auto' the size the picture is shown at (beta).
     enhance: 'off',
     // How textures are sampled there: 'nearest' or 'linear'.
     enhanceFilter: 'nearest',

@@ -103,7 +103,8 @@ namespace eka2l1::epoc {
          * than through the screen's framebuffer. The picture is then the
          * screen texture itself.
          *
-         * \returns True when it drew the screen texture.
+         * \returns True when the screen texture is its picture now, which is
+         *          then not read back into the guest's screen buffer.
          */
         virtual bool compose_redrawn(screen *scr, drivers::graphics_driver *driver) {
             return false;
@@ -138,6 +139,7 @@ namespace eka2l1::epoc {
         framebuffer_depth_tracker framebuffer_depth;
 
         std::uint64_t last_vsync;
+        std::uint64_t update_paced_until = 0; ///< The refresh the last update of the frame buffer belongs to (see vsync).
         std::uint64_t last_fps_check;
         std::uint64_t last_fps;
         std::uint64_t frame_passed_per_sec;
@@ -222,7 +224,13 @@ namespace eka2l1::epoc {
         std::size_t add_screen_mode_change_callback(void *userdata, screen_mode_change_callback_handler handler);
         bool remove_screen_mode_change_callback(const std::size_t cb);
 
-        void vsync(ntimer *timing, std::uint64_t &next_vsync_us);
+        /**
+         * @brief Count a frame, and say how long its thread should sleep for the screen's refresh.
+         *
+         * @param for_update    The frame is an update of the frame buffer by the guest, whose thread
+         *                      the caller puts to sleep, and not a wait for the refresh the guest asked for.
+         */
+        void vsync(ntimer *timing, std::uint64_t &next_vsync_us, const bool for_update = false);
 
         explicit screen(const int number, epoc::config::screen &scr_conf, bool reserve_host_focus = false);
 

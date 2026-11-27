@@ -43,6 +43,7 @@
 #include <kernel/kernel.h>
 #include <kernel/libmanager.h>
 #include <kernel/guomen_process.h>
+#include <kernel/guest_trace.h>
 #include <kernel/scheduler.h>
 #include <kernel/thread.h>
 #include <loader/romimage.h>
@@ -386,6 +387,12 @@ namespace eka2l1 {
             }
 
             LOG_ERROR(KERNEL, "Access violation {} address 0x{:X} in thread {}", (exception_type == arm::exception_type_access_violation_read) ? "reading" : "writing", exception_data, crr_thread()->name());
+#if EKA2L1_PLATFORM(WEB)
+            // No debugger can be attached to a page: where the guest was is all there is to go by.
+            LOG_ERROR(KERNEL, "  at pc 0x{:X} lr 0x{:X} sp 0x{:X} r0 0x{:X} r1 0x{:X} r2 0x{:X} r3 0x{:X} r4 0x{:X} r5 0x{:X} r6 0x{:X} r7 0x{:X}", core->get_pc(), core->get_lr(), core->get_sp(), core->get_reg(0), core->get_reg(1), core->get_reg(2), core->get_reg(3), core->get_reg(4), core->get_reg(5), core->get_reg(6), core->get_reg(7));
+            LOG_ERROR(KERNEL, "  r8 0x{:X} r9 0x{:X} r10 0x{:X} r11 0x{:X} r12 0x{:X} cpsr 0x{:X}", core->get_reg(8), core->get_reg(9), core->get_reg(10), core->get_reg(11), core->get_reg(12), core->get_cpsr());
+            kernel::log_guest_stack(crr_process(), core->get_sp(), 64, true);
+#endif
             break;
 
         case arm::exception_type_undefined_inst:

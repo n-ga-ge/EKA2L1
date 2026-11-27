@@ -64,6 +64,49 @@ namespace eka2l1::enhance {
         return true;
     }
 
+    // What the expressions of one hook hit read guest memory through. A
+    // triangle's corners lie beside each other, and every read of them went
+    // through the process, the memory system and two page tables: the pages
+    // read are remembered for the length of the hit (not longer: the guest
+    // may free or move memory between two hits).
+    struct guest_reader {
+        static constexpr std::uint32_t SLOTS = 8;
+        static constexpr std::uint32_t NO_PAGE = 0xFFFFFFFF;
+
+        kernel::process *process = nullptr;
+        std::uint32_t pages[SLOTS];
+        const std::uint8_t *hosts[SLOTS];
+
+        explicit guest_reader(kernel::process *pr)
+            : process(pr) {
+            std::fill(std::begin(pages), std::end(pages), NO_PAGE);
+        }
+
+        static bool read(void *opaque, const std::uint32_t addr, void *out, const std::uint32_t size) {
+            auto *reader = static_cast<guest_reader *>(opaque);
+            const std::uint32_t page = addr >> 12;
+            const std::uint32_t offset = addr & 0xFFF;
+
+            if (offset + size > 0x1000) {
+                return read_guest(reader->process, addr, out, size);
+            }
+
+            const std::uint32_t slot = page & (SLOTS - 1);
+            if (reader->pages[slot] != page) {
+                const void *host = reader->process->get_ptr_on_addr_space(page << 12);
+                if (!host) {
+                    return false;
+                }
+
+                reader->pages[slot] = page;
+                reader->hosts[slot] = static_cast<const std::uint8_t *>(host);
+            }
+
+            std::memcpy(out, reader->hosts[slot] + offset, size);
+            return true;
+        }
+    };
+
     static std::string base_name(const std::string &path) {
         const auto cut = path.find_last_of("\\/");
         return common::lowercase_string(cut == std::string::npos ? path : path.substr(cut + 1));
@@ -216,6 +259,12 @@ namespace eka2l1::enhance {
                     forget_frames();
                     has_target_ = false;
                 }
+
+                // Its picture went with it.
+                if (keyed_process_ == ended) {
+                    keyed_ = false;
+                    keyed_process_ = nullptr;
+                }
             });
         }
 
@@ -265,6 +314,7 @@ namespace eka2l1::enhance {
         }
 
         eval_context ctx;
+        guest_reader reader(pr);
         bool filled = false;
         bool skip = false;
         bool has_ret = false;
@@ -283,8 +333,8 @@ namespace eka2l1::enhance {
                 ctx.regs[15] = addr;
                 ctx.cpsr = cpu->get_cpsr();
                 ctx.vars = &vars_;
-                ctx.read = read_guest;
-                ctx.opaque = pr;
+                ctx.read = guest_reader::read;
+                ctx.opaque = &reader;
             }
 
             ctx.fault = false;
@@ -317,7 +367,7 @@ namespace eka2l1::enhance {
             record.cpsr = ctx.cpsr;
 
             record.stack.resize(hook.stack_words);
-            if (hook.stack_words && !read_guest(ctx.opaque, ctx.regs[13], record.stack.data(), hook.stack_words * 4)) {
+            if (hook.stack_words && !ctx.read(ctx.opaque, ctx.regs[13], record.stack.data(), hook.stack_words * 4)) {
                 record.stack.clear();
             }
 
@@ -344,6 +394,15 @@ namespace eka2l1::enhance {
         }
     }
 
+    void engine::note_keyed(kernel::process *pr, const target_ref &target, const std::uint64_t pixels) {
+        key_pixels_ += pixels;
+        if (pixels) {
+            keyed_ = true;
+            keyed_target_ = target;
+            keyed_process_ = pr;
+        }
+    }
+
     frame &engine::building(kernel::process *pr) {
         if (!current_) {
             current_ = std::make_unique<frame>();
@@ -355,6 +414,12 @@ namespace eka2l1::enhance {
             current_->target = target_;
             filled_ = 0;
             skipped_.clear();
+            texture_index_.clear();
+            last_texture_ = -1;
+            // As large as the frame before, so that the lists do not grow
+            // step by step every frame.
+            current_->vertices.reserve(reserve_vertices_);
+            current_->draws.reserve(reserve_draws_);
         }
 
         return *current_;
@@ -364,6 +429,9 @@ namespace eka2l1::enhance {
         if (!current_) {
             return;
         }
+
+        reserve_vertices_ = current_->vertices.size();
+        reserve_draws_ = current_->draws.size();
 
         std::shared_ptr<const frame> done(current_.release());
         last_ = done;
@@ -420,7 +488,7 @@ namespace eka2l1::enhance {
             if (f.has_target) {
                 for (const auto &[first, count] : skipped_) {
                     if (first + count <= f.vertices.size()) {
-                        key_pixels_ += fill_key(pr, f.target, f.vertices.data() + first, count);
+                        note_keyed(pr, f.target, fill_key(pr, f.target, f.vertices.data() + first, count));
                     }
                 }
             }
@@ -449,6 +517,20 @@ namespace eka2l1::enhance {
             building(pr);
             run_draw(hook, index, ctx);
             break;
+
+        case KIND_RESOLVE:
+            // Once after the key colour went in: the guest's own picture is
+            // then whole again, until the next frame keys its 3D.
+            // A readback that could not be made leaves it for the next hook.
+            if (keyed_ && layer_ && layer_->enabled() && !layer_->failed() && keyed_process_ == pr) {
+                std::uint64_t written = 0;
+                if (layer_->restore_picture(pr, keyed_target_, written)) {
+                    keyed_ = false;
+                    resolves_++;
+                    resolved_pixels_ += written;
+                }
+            }
+            break;
         }
 
         // Skipping makes sense only while something shows the triangles the
@@ -473,12 +555,35 @@ namespace eka2l1::enhance {
                     if (has_end_) {
                         skipped_.emplace_back(filled_, f.vertices.size() - filled_);
                     } else {
-                        key_pixels_ += fill_key(pr, f.target, f.vertices.data() + filled_, f.vertices.size() - filled_);
+                        note_keyed(pr, f.target, fill_key(pr, f.target, f.vertices.data() + filled_, f.vertices.size() - filled_));
                     }
                 }
                 filled_ = f.vertices.size();
             }
         }
+    }
+
+    // Where the frame has this texture, added when it is new. Most draws use
+    // the texture of the draw before; the others are found by a hash, because
+    // a frame can name hundreds (Ashen: one for each light level of each).
+    std::int32_t engine::texture_of(frame &f, const texture_ref &ref) {
+        if (last_texture_ >= 0 && static_cast<std::size_t>(last_texture_) < f.textures.size() && f.textures[last_texture_] == ref) {
+            return last_texture_;
+        }
+
+        const std::uint32_t key = (ref.id * 0x9E3779B1U) ^ (ref.palette * 0x85EBCA6BU) ^ (ref.pixels * 0xC2B2AE35U) ^ ref.key;
+        const auto range = texture_index_.equal_range(key);
+        for (auto known = range.first; known != range.second; ++known) {
+            if (f.textures[known->second] == ref) {
+                last_texture_ = static_cast<std::int32_t>(known->second);
+                return last_texture_;
+            }
+        }
+
+        f.textures.push_back(ref);
+        last_texture_ = static_cast<std::int32_t>(f.textures.size() - 1);
+        texture_index_.emplace(key, static_cast<std::uint32_t>(last_texture_));
+        return last_texture_;
     }
 
     void engine::run_draw(profile_hook &hook, const std::uint16_t index, eval_context &ctx) {
@@ -563,11 +668,7 @@ namespace eka2l1::enhance {
 
             // A draw without a texture (pixels null) is a plain coloured one.
             if (ref.pixels && ref.width && ref.height && ref.width <= MAX_TEXTURE_SIDE && ref.height <= MAX_TEXTURE_SIDE) {
-                const auto known = std::find(f.textures.begin(), f.textures.end(), ref);
-                texture = static_cast<std::int32_t>(known - f.textures.begin());
-                if (known == f.textures.end()) {
-                    f.textures.push_back(ref);
-                }
+                texture = texture_of(f, ref);
             }
         }
 
@@ -1039,6 +1140,9 @@ namespace eka2l1::enhance {
         has_target_ = false;
         dropped_draws_ = 0;
         key_pixels_ = 0;
+        keyed_ = false;
+        keyed_process_ = nullptr;
+        resolves_ = resolved_pixels_ = 0;
     }
 
     void engine::load_profile(const json &profile) {
@@ -1095,6 +1199,11 @@ namespace eka2l1::enhance {
                     }
                     for (const auto &[name, value] : entry["vars"].members()) {
                         hook.sets.emplace_back(names.slot(name), required_field(value, names, where + " vars." + name));
+                    }
+                } else if (kind == "resolve") {
+                    hook.kind = KIND_RESOLVE;
+                    if (hook.skip || !hook.ret.empty()) {
+                        throw api_error(400, "bad_profile", where + ": a resolve hook does not skip");
                     }
                 } else if (kind == "draw") {
                     hook.kind = KIND_DRAW;

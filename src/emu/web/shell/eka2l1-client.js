@@ -7,6 +7,8 @@
 
 /* global createEka2l1 */
 
+import { directCanvas } from './canvas.js';
+
 // Symbian scan codes the emulator expects (same table as GET /v1/keys).
 export const KEYS = {
   up: 0x10, down: 0x11, left: 0x0e, right: 0x0f, ok: 0xa7,
@@ -59,6 +61,8 @@ export class Eka2l1 {
     this.audio = null;
     this.audioError = null;
     this.audioStarting = null;
+    // How the canvas got to the graphics thread (canvas.js), once started.
+    this.canvasHandoff = null;
     // Whether this build takes a file in pieces (see uploadFrom).
     this.pieces = false;
     // The emulator's last log lines for a report: the last LOG_KEEP different
@@ -104,7 +108,12 @@ export class Eka2l1 {
 
     const { memory: wasmMemory, mb } = makeMemory(memoryMB);
     this.memoryMB = mb;
-    this.module = await createEka2l1({
+    // The canvas goes to the graphics thread in one transfer (canvas.js).
+    // `canvasHandoff.state` is 'direct' once it has. The watching ends by
+    // itself then; a start that fails ends it here, and so does a new start.
+    if (this.canvasHandoff) this.canvasHandoff.stop();
+    this.canvasHandoff = canvas ? directCanvas(canvas.id) : null;
+    const loaded = createEka2l1({
       canvas,
       ...(wasmMemory ? { wasmMemory } : {}),
       arguments: persist ? [] : ['--no-persist'],
@@ -146,7 +155,14 @@ export class Eka2l1 {
       },
     });
 
-    await whenReady;
+    try {
+      this.module = await loaded;
+      await whenReady;
+    } catch (error) {
+      // Nothing will hand the canvas over any more.
+      if (this.canvasHandoff) this.canvasHandoff.stop();
+      throw error;
+    }
     return this;
   }
 
@@ -264,6 +280,9 @@ export class Eka2l1 {
     return hostPath;
   }
 
+  // A key transition for the guest. The call only queues it: the emulator
+  // hands it to the game on a thread of its own, in the order of the calls,
+  // so this never waits (GET /v1/web/input says how long a key takes).
   key(scancode, down) {
     this.module._eka2l1_web_key(scancode, down ? 1 : 0);
   }

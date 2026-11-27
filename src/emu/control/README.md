@@ -126,6 +126,58 @@ built and documented in `src/emu/web/src/diag_<part>.cpp` from the atomics in
 `GET /v1/net` it is answered without the control lock, so it never reports
 "busy".
 
+`GET /v1/web/slow` and `PATCH /v1/web/slow` exist on the web frontend only
+and are a test instrument (`src/emu/web/src/slow.cpp`,
+`common/webdiag/slow.h`): `{ "factor": 4 }` makes the emulator behave as on a
+processor four times slower, by making the thread that runs the guest, the
+graphics thread and the audio mixer wait three times as long as each stretch
+of their work took; `{ "threads": { "graphics": false } }` leaves a thread
+out. 1 is off, which is how it starts, and nothing in the page sets it. Both
+answer `{ "factor", "threads": { "emulation" | "graphics" | "audio": { "on",
+"workUs", "waitUs", "waits" } } }`.
+
+`GET /v1/web/input` and `PATCH /v1/web/input` exist on the web frontend only
+(`src/emu/web/src/input.cpp`, `web/input.h`). There a key or a touch, from
+the page's exports and from `POST /v1/input/key` and `/v1/input/touch` alike,
+is copied into a queue, and a thread of its own hands the queue to the window
+server: the page's thread must not wait for the emulator's lock. So a key
+request is answered once its events are queued, not once the guest has them.
+`GET` answers `{ "direct", "thread", "attached", "queued", "posted",
+"delivered", "dropped": { "full", "detached", "stale" }, "held", "delay": {
+"count", "meanUs", "maxUs", "classes", "recentUs" } }`: `held` lists the
+scancodes the guest was last given as down, and `delay` is the time from the
+call that handed an event in to the event being in the guest's queue. `PATCH`
+is for tests: `{ "reset": true }` starts the counters over, and `{ "direct":
+true }` makes the calling thread deliver the events itself, as the build did
+before it had the queue (in Firefox that froze the page when a key met a
+pixel read). A frontend opts in with `native_frontend::input`; without it the
+control API hands its events to the window server directly, as before.
+
+`GET /v1/web/waits` and `PATCH /v1/web/waits` exist on the web frontend only
+and are a test instrument too (`src/emu/web/src/waits.cpp`,
+`common/webdiag/waits.h`): the account of the time the thread that runs the
+guest waits inside a frame without computing, and the switches that put the
+build's cures for such waits back to what they replaced, so that both can
+be measured in one session. `{ "wake": false }`: a draw command that returns
+something is run at the graphics thread's next animation frame instead of
+waking that thread. `{ "late": false }`: upstream's rules for the sleep
+after an update hold again (every update of a window sleeps until the
+emulated screen's next refresh, and an update of the frame buffer does when
+it comes between one and two refreshes after the one before) instead of the
+web build's, by which only an update that is ahead of the screen sleeps.
+`{ "readback": true }`: the screen is read back into the guest's frame
+buffer after each composition while it is at the guest's own size, as
+upstream does for EKA1 and the web build does not. `wake` and `late` start
+on and `readback` off, and nothing in the page sets them. Both requests
+answer `{ "wake", "late", "readback", "commands" and "commandsElsewhere": {
+"newBitmap" | "newTexture" | "newBuffer" | "newOther" | "readBitmap" |
+"readFramebuffer": { "count", "waitMs" } } (the commands waited for by the
+guest's thread, and by every other thread), "wakes": { "asked", "runs",
+"lists", "stops" }, "screenUpdate" and "windowUpdate": { "count", "sleeps",
+"sleepMs" }, "readbacksLeftOut", "after" and "timer": { "count", "ms" }
+(what the guest asked of the kernel's timers itself) }`, all totals since
+the page loaded.
+
 `GET /v1/net` exists on the web frontend only and reports the Bluetooth link
 between players (`src/emu/web/src/net.cpp`, `services/bluetooth/protocols/web`).
 The page owns the transport and hands the emulator whole frames; this endpoint
@@ -136,11 +188,59 @@ shows what the emulator makes of them:
 | `link` | `up`, `self` (our id in the room, 0 while down), `name` (the device name the page gave), `thread` (whether the link's thread was started: it is not until the link first comes up), `dropped` (frames thrown away because the emulator fell more than 8 MB behind; every connection is reset when that happens). |
 | `attached` | Whether a guest is running and has a Bluetooth stack. Without one the lists below are empty and `address` is null. |
 | `address` | The device's Bluetooth address, `aa:bb:cc:dd:ee:ff`. A new one for every start of the emulator. |
-| `peers[]` | `id`, and `address` and `name` once that member's emulator has announced itself (null before). |
+| `peers[]` | `id`, and `address` and `name` once that member's emulator has announced itself (null before); `linked`: a connection was made with it and neither guest has dropped the link since (`KLMDisconnectACL`); `listening`: its guest has an accept pending on a port that is not service discovery's, as it last announced (a game that waits for a connection). |
 | `listeners[]` | `protocol` (`l2cap` or `rfcomm`), `port`, `queued` (connections not yet accepted by the guest), `accepting` (the guest has an accept pending). L2CAP port 1 is the guest's own service discovery server. |
 | `connections[]` | `peer`, `id` and `initiator` (which together name a connection), `protocol`, `port`, `state` (`connecting`, `queued`, `open`, `closed`), `txBytes`, `rxBytes`, `rxQueued` (received and not yet read by the guest). |
 | `totals` | `framesIn`, `framesOut` (since the page loaded), and for the running guest `badFrames`, `seqErrors`, `connectsIn`, `connectsOut`, `refused`, `inquiries`, `selections`, `sdpQueries`. |
-| `events[]` | The last 32 operations: `ms` (since the guest started), `op` (`bind`, `listen`, `unlisten`, `accept`, `incoming`, `connect`, `send`, `shutdown`, `close`, `inquiry`, `select`, `sdp-connect`, `sdp-query`, `link-up`, `link-down`, `peer-join`, `peer-announce`, `peer-leave`, `overflow`), `protocol`, `port`, `peer` and `result`, a Symbian error code (0 is success, -36 a lost connection, -34 nobody to connect to, -25 the other side closed). |
+| `events[]` | The last 32 operations: `ms` (since the guest started), `op` (`bind`, `listen`, `unlisten`, `accept`, `incoming`, `connect`, `send`, `shutdown`, `close`, `inquiry`, `select` (the answer to the guest's "choose a device": `peer` is the device, or 0 with -1 when nobody was there, with -3 when the player cancelled and with -13 when the guest that asked had ended), `select-asks` (that question was put to the player on the page), `sdp-connect`, `sdp-query`, `set-name`, `acl-disconnect` (the guest dropped the link to a device; `peer` 0 for an address nobody has), `acl-down` (the other guest dropped it; noted 150 ms after its word came, when the link ends here), `call-waits` (a call for a port nobody listens on yet: it waits up to 1.5 s for a listener), `link-setup` (a call that its caller will not confirm, an older build's, from a device with which a link was dropped: it arrives 0.3 s later, or never if its caller gives up in that time), `link-up`, `link-down`, `peer-join`, `peer-announce`, `peer-leave`, `overflow`), `protocol`, `port`, `peer` and `result`, a Symbian error code (0 is success, -36 a lost connection or a dropped link, -34 nobody to connect to, -25 on a `close`: the other side closed its socket (the guest itself is told -36 there, as on a phone), -1 no link to drop, -35 a link that a connect is still bringing up). A connection in `connections[]` that is `connecting` and not the initiator's is a call answered and not confirmed by its caller yet. |
+
+`/v1/net/choice` (web frontend only) is the device a guest asks the player to
+choose. A game may ask the phone which Bluetooth device to connect to (the
+device selection notifier, `0x100069D1`). With one other member in the room
+that member is the answer. With more, and a page that has said that it asks
+its player, the guest's request waits, the page gets the event `net-choice`
+(also when the request stops waiting), reads the question and answers it:
+
+| Request | Meaning |
+|---|---|
+| `GET` | `{ "asks", "request", "devices": [{ "peer", "address", "name", "listening" }] }`: whether the page said that it asks, the number of the waiting request (0: none waits) and the members that can be chosen now, lowest id first. `name` is the device's Bluetooth name as its game set it, `listening` as in `peers[]` above. |
+| `PATCH { "ask": bool }` | The page has a chooser (or no longer). Until a page says so no request ever waits: the answer is the member with the lowest id. Answers like `GET`. |
+| `POST { "request": n, "peer": id }` | The player chose that member: the guest's request completes with its address and name. Answers like `GET`; 409 `stale` when request `n` no longer waits, 404 `no_peer` when that member is not there (the request waits on). |
+| `POST { "request": n, "cancel": true }` | The player cancelled: the guest gets `KErrCancel` (-3), as from the phone's own list. |
+
+One request waits at a time; a second gets `KErrInUse` (-14). A guest that
+cancels its request takes the question back, and so does the end of the
+guest; a request whose thread has ended is found out at the next `GET`.
+
+`GET /v1/net/trace` is the guest's last 4096 socket calls on its Bluetooth
+sockets, with the events above among them, oldest first, as text. The
+counters say that bytes crossed; this says when the guest asked for them and
+when it got them, which is what a game that runs in step with the other
+player's depends on. One line each:
+
+```text
+<n> <host us> <guest us> <op> <protocol> <port> <asked> <arg> <result> <first bytes in hex>
+```
+
+`n` counts the calls since the guest's Bluetooth stack was made. Both times
+are microseconds: the host's since then, and the guest's own clock.
+`protocol` is `-` where an event has none, and `port` is the port of the
+socket's connection, or the one it is bound to while it has none.
+
+| `op` | `asked` | `arg` | `result` |
+|---|---|---|---|
+| `send` | bytes | 0 | bytes sent, or the error; the bytes follow (the first 40) |
+| `recv` | the buffer's size | the flags of the call | bytes that were queued at that moment, or the error of a read refused at once |
+| `recv-done` | the buffer's size | the code the read completed with | bytes read; they follow |
+| `recv-cancel` | 0 | 0 | 1 when a read was pending |
+| `getopt` | the option | its level | the value, or -1 where the inet base class answers |
+| `setopt`, `ioctl` | the option or command | its level | 0, or -1 where the inet base class answers; an ioctl's argument follows |
+| an event's `op` | 0 | the peer | the event's result |
+
+`?after=<n>` leaves out the lines up to that one and `?max=<count>` stops
+after so many, so a long trace can be taken in pieces and a later call can
+continue where the last one ended. An `after` beyond the newest line (the
+guest was started again) gives the whole trace.
 
 ## Looking into the guest, and enhancement profiles
 
@@ -163,13 +263,14 @@ ends. Without `image` it is an absolute address.
 | `GET /v1/debug/threads` | Every thread: `name`, `id`, `process`, `processUid`, `state`, `running`, `regs[16]`, `cpsr`. The running thread's registers are read from the core; pause the emulator for a steady picture. |
 | `GET /v1/debug/mem?addr=&len=&process=` | Guest memory as bytes (at most 16 MB). `process` is a UID; without it the process that is running at that moment. Unmapped pages read as zero and `X-Mapped-Bytes` says how much was mapped. |
 | `PUT /v1/debug/mem` | `{ "addr", "hex", "process" }`: write bytes. Code that was already translated keeps running as it was. |
-| `POST /v1/debug/profile` | `{ "ms": 1000, "limit": 400 }`: sample the program counter and the link register for that long, from the request's own thread, and return the most frequent pairs as `top[]` of `[pc, lr, count]`, with `samples` and `distinct`. |
+| `POST /v1/debug/profile` | `{ "ms": 1000, "limit": 400, "guest": false }`: sample the program counter and the link register for that long, from the request's own thread, and return the most frequent pairs (`limit` of them, at most 200,000) as `top[]` of `[pc, lr, count]`, with `samples` and `distinct`. The program counter stands still while the emulator works for the guest and while no thread runs; the browser build knows those states (`states` true) and also returns `guest` (samples that saw guest code being interpreted), `inCall` (samples inside a system call or a hook) and `calls[]` of `[pc, count]` for the latter, and with `"guest": true` keeps `top[]` to the first kind (`guestOnly` says whether it did). |
+| `GET /v1/debug/standins`, `PATCH /v1/debug/standins` | The host routines that stand in for guest ones (`cpu/include/cpu/dyncom/standin.h`): `enabled`, and `routines[]` with `name`, `address` (null for one found by its code), `found` (blocks translated that start with it), `calls`, `declined` and `instructions` (guest instructions its calls stood in for). `PATCH { "enabled": false }` makes every routine run as the guest's own code from the next call on. Both work before a device is started. |
 | `POST /v1/debug/hooks` | `{ "image", "hash", "at", "limit": 16, "stack": 0, "watch": [], "skip": false, "return" }`: hook an address. The first `limit` hits record the registers, `stack` words from the stack pointer, and the value of each `watch` expression; every hit is counted. With `skip` the hooked function returns at once (`return` sets r0), so the hook must be on a function's first instruction. |
 | `GET /v1/debug/hooks`, `GET /v1/debug/hooks/{id}` | The hooks with their hit counts; one hook with what it `captured[]` (`regs`, `cpsr`, `stack`, `values`, `thread`). |
 | `DELETE /v1/debug/hooks/{id}`, `DELETE /v1/debug/hooks` | Remove one (its last state is returned) or all. |
 | `PUT /v1/enhance/profile` | Load an enhancement profile: which addresses of which images begin and end a frame and draw triangles, and how to read a triangle there. The format and its expression language are described in the arcade repository's `docs/enhancements.md` and `catalog/enhance.schema.json`. Returns the status below. `DELETE` unloads it. |
-| `GET /v1/enhance` | `available` (a profile is loaded), `engine`, `active` (one of its images is loaded), `replace`, `frames`, `triangles` and `textures` of the last frame, `droppedDraws`, and `hooks[]` with `addresses`, `hits` and `faults` (draws dropped because memory they name is not mapped). The GPU layer: `scale` (the factor it draws at, 0 when it is off; a fraction with `"auto"`), `auto`, `filter`, `flat`, `composed` (pictures it drew), `cachedTextures`, `textureUploads`, `keyPixels` (guest pixels filled with the key colour), `layerFailed` (it tried to draw and cannot: no OpenGL, a shader that does not compile, an upside-down screen; the guest then draws its 3D itself). |
-| `PATCH /v1/enhance` | `{ "scale": 0\|1\|2\|3\|4\|6\|"auto", "filter": "nearest"\|"linear", "flat": "scaler"\|"smooth"\|"sharp", "replace": bool }`, each optional. `scale` switches the GPU layer: 0 (the default) off, a whole number (up to 8) draws the loaded profile's triangles at that multiple of the screen's size, `"auto"` at the scale the frontend shows the screen at (at most 8). Setting it also sets `replace` (on with the layer, off without), since the layer shows what the guest no longer draws. `filter` is how the triangles' textures are sampled. While the layer is on, everything else the game shows (its menus, text, logos, the 2D over its 3D) is drawn at the same scale, enlarged as `flat` says: `"scaler"` (the default) with xBRZ, an edge-directed pixel-art scaler, which also rounds off the edges of what is over the 3D; `"smooth"` blended between pixels; `"sharp"` a block for each pixel. `replace` alone: whether hooks marked `skip` return from the guest function instead of letting it draw (off by default; for proving a profile). Returns the status above. |
+| `GET /v1/enhance` | `available` (a profile is loaded), `engine`, `active` (one of its images is loaded), `replace`, `frames`, `triangles` and `textures` of the last frame, `droppedDraws`, and `hooks[]` with `addresses`, `hits` and `faults` (draws dropped because memory they name is not mapped). The GPU layer: `scale` (the factor it draws at, 0 when it is off; a fraction with `"auto"`), `auto`, `filter`, `flat`, `composed` (pictures it drew), `passed` (presents at a scale of one that had no 3D in them and were left as the screen made them), `cachedTextures`, `textureUploads`, `keyPixels` (guest pixels filled with the key colour), `resolves` and `resolvedPixels` (times a profile's `resolve` hook read the screen back into the guest's picture, and the pixels it wrote), `layerFailed` (it tried to draw and cannot: no OpenGL, a shader that does not compile, an upside-down screen; the guest then draws its 3D itself). |
+| `PATCH /v1/enhance` | `{ "scale": 0\|1\|2\|3\|4\|6\|"auto", "filter": "nearest"\|"linear", "flat": "scaler"\|"smooth"\|"sharp", "replace": bool }`, each optional. `scale` switches the GPU layer: 0 (the default) off, a whole number (up to 8) draws the loaded profile's triangles at that multiple of the screen's size, `"auto"` at the scale the frontend shows the screen at (at most 8). Setting it also sets `replace` (on with the layer, off without), since the layer shows what the guest no longer draws. `filter` is how the triangles' textures are sampled. While the layer is on, everything else the game shows (its menus, text, logos, the 2D over its 3D) is drawn at the same scale, enlarged as `flat` says: `"scaler"` (the default) with xBRZ, an edge-directed pixel-art scaler, which also rounds off the edges of what is over the 3D; `"smooth"` blended between pixels; `"sharp"` a block for each pixel. A `scale` of 1 is the game's own size: nothing is enlarged (`flat` then changes nothing, a picture without 3D is not drawn again, and the screen texture is not read back into the guest's buffer after the layer drew into it), and the layer's use is that the guest no longer draws its 3D itself, which is faster. `replace` alone: whether hooks marked `skip` return from the guest function instead of letting it draw (off by default; for proving a profile). Returns the status above. |
 | `GET /v1/enhance/frame` | The last completed frame: `width`, `height`, `vertexLayout`, `vertices` (eight numbers each: x, y, z, w, u, v, colour as `0xAARRGGBB`, and the palette row), `draws[]` (`first`, `count`, `texture`, `blend`, `depth`, `hook`), `textures[]` (with `paletteRows` and `paletteRowStride`, zero for a texture without palette rows) and `target`. |
 | `POST /v1/enhance/test-frame` | Show a made-up frame, for testing the layer without a profile; the layer must be on (409 otherwise). The body is what `GET /v1/enhance/frame` returns (`width`, `height`, `vertices`, `draws`, `textures`), where a texture may carry its pixels inline as `data` (base64 of R, G, B, A bytes, `width` × `height` of them) instead of a guest address, or, for a texture with palette rows, `paletteRows` with `indices` (base64 of one byte a texel) and `table` (base64 of R, G, B, A bytes, 256 of them a row); `vertices` may have seven numbers each (no row) when `vertexLayout` lists seven; plus an optional `screen`: `{ "width", "height", "data" }`, a picture that stands in for the guest's screen while the frame is shown (pixels in the key colour `#FF00FF` are where the triangles show). It is drawn at once, also while the emulator is paused, and every time the guest presents after, until a captured frame with triangles replaces it, the layer is switched off, or `DELETE /v1/enhance/test-frame` removes it. `tools/re/layertest.py` in the arcade repository uses it. |
 | `GET /v1/enhance/texture?index=`, `GET /v1/enhance/target` | A texture of that frame, or the buffer the guest draws into, read from guest memory now: two little-endian words (width, height), then R, G, B, A bytes. A texture with palette rows comes through each of its palettes, one picture under another (height × rows; 422 past 16 million pixels). |
@@ -178,7 +279,8 @@ ends. Without `image` it is an absolute address.
 whatever draws it, on the thread that runs the guest. The GPU layer
 (`enhance/src/layer.cpp`) is that sink while it is on, and also the screens'
 `screen_compositor` (`services/window/screen.h`): every time the guest presents,
-also without 3D in the picture, it draws the screen texture again at its scale:
+also without 3D in the picture (except at a scale of one, where such a picture
+is left alone), it draws the screen texture again at its scale:
 the guest's picture enlarged as `flat` says, with the triangles where it has
 the key colour. How, and what it gets wrong, is in the
 arcade repository's `docs/enhancements.md`. `GET /v1/screenshot` stays at the

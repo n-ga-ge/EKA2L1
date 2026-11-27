@@ -198,7 +198,11 @@ void ARMul_State::RaiseException(const int type, const std::uint32_t data) {
 void ARMul_State::RaiseHook(const std::uint32_t addr) {
     if (core->hook_handler) {
 #if EKA2L1_PLATFORM(WEB)
-        const eka2l1::webdiag::speed_call_scope timed;
+        // Timed by sample, as system calls are: a hook on a function that
+        // draws a triangle is hit tens of thousands of times a second, and
+        // two readings of the clock cost more than most hooks do. The kinds
+        // are told apart by the hooked address, in a table of their own.
+        const eka2l1::webdiag::speed_system_call_scope timed(addr, eka2l1::webdiag::speed_hooks);
 #endif
         core->hook_handler(addr);
     }
@@ -206,7 +210,7 @@ void ARMul_State::RaiseHook(const std::uint32_t addr) {
 
 void ARMul_State::RaiseSystemCall(std::uint32_t val) {
 #if EKA2L1_PLATFORM(WEB)
-    const eka2l1::webdiag::speed_call_scope timed;
+    const eka2l1::webdiag::speed_system_call_scope timed(val);
 #endif
     core->system_call_handler(val);
 }

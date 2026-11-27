@@ -28,6 +28,8 @@
 #include <common/log.h>
 #include <kernel/kernel.h>
 
+#include <cstring>
+
 extern "C" {
 #include <uv.h>
 }
@@ -372,11 +374,34 @@ namespace eka2l1::epoc::bt {
             }
         } else if (level == SOL_BT_LINK_MANAGER) {
             switch (command) {
-            case LINK_MANAGER_DISCONNECT_ALL_ACL_CONNECTIONS:
-                // This works at a low level, disconnect all connections in a port so that the client can establish a non-interfered connection.
-                LOG_WARN(SERVICE_BLUETOOTH, "Disconnecting all ACL at specfic address not yet implemented! Stubbing it.");
-                complete_info.complete(epoc::error_none);
+            case LINK_MANAGER_DISCONNECT_ALL_ACL_CONNECTIONS: {
+                // KLMDisconnectACL. The option is a TLMDisconnectACLIoctl: the
+                // address of one device and the HCI reason. Symbian 6.1 pads
+                // the address to eight bytes and the option to twelve, and its
+                // stack takes no other length. An option of another length is
+                // read as the two packed, which is how a release with a
+                // six-byte address class would pass them. The link to that
+                // device goes, with everything on it.
+                static constexpr std::size_t ADDRESS_SIZE = 6;
+                static constexpr std::size_t PADDED_OPTION_SIZE = 12;
+                static constexpr std::size_t PADDED_REASON_OFFSET = 8;
+
+                if (!buffer || (available_size <= ADDRESS_SIZE)) {
+                    complete_info.complete(epoc::error_argument);
+                    return;
+                }
+
+                const std::size_t reason_offset = (available_size == PADDED_OPTION_SIZE) ? PADDED_REASON_OFFSET : ADDRESS_SIZE;
+
+                device_address addr;
+                std::memcpy(addr.addr_, buffer, ADDRESS_SIZE);
+                addr.padding_ = 0;
+
+                midman_inet *midman = reinterpret_cast<midman_inet*>(protocol_->get_midman());
+                complete_info.complete(midman->disconnect_acl(addr, buffer[reason_offset]));
+
                 return;
+            }
 
             default:
                 break;

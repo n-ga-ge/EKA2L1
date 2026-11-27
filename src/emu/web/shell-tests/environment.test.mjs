@@ -11,7 +11,7 @@ import test from 'node:test';
 import { CHECK, buildModule, checksum, clockGrain, jsEngine, measure, pickEngine, seed, verify, wasmEngine } from '../shell/diag/bench-worker.js';
 import { CODES } from '../shell/diag/codes.js';
 import { checkedFindings } from '../shell/diag/core.js';
-import environment, { BUSY_THREADS, GAME_NEEDS, REFERENCE_MIPS, SLOW, STALLS, hiddenTime, score, stallSummary } from '../shell/diag/environment.js';
+import environment, { BUSY_THREADS, GAME_NEEDS, REFERENCE_MIPS, SLOW, SLOW_INTERPRETED, STALLS, adaptedFinding, hiddenTime, score, stallSummary, warnBelow } from '../shell/diag/environment.js';
 
 // What collect() returns on a machine with nothing wrong, changed by `over`.
 const data = (over = {}) => ({
@@ -59,15 +59,28 @@ test('every finding is one of this section, and survives the report', () => {
 
 test('device-slow: by how far below the reference', () => {
   assert.deepEqual(environment.findings(data({ bench: bench(SLOW.warn) })), []);
-  const warn = environment.findings(data({ bench: bench(0.5) }));
+  const warn = environment.findings(data({ bench: bench(0.45) }));
   assert.deepEqual(warn.map((finding) => [finding.code, finding.level]), [['device-slow', 'warn']]);
-  assert.match(warn[0].detail, /reached 50% of the speed .* Below about 40% .* cannot keep their pace; between that and 70%/);
+  assert.match(warn[0].detail, /reached 45% of the speed .* Below about 40% .* cannot keep their pace; between that and 50%/);
   assert.deepEqual(environment.findings(data({ bench: bench(GAME_NEEDS) })).map((finding) => finding.level), ['warn']);
   assert.doesNotMatch(warn[0].detail, /uneven|was running/);
   assert.doesNotMatch(warn[0].advice, /battery/);
   const bad = environment.findings(data({ bench: bench(0.31) }));
   assert.deepEqual(bad.map((finding) => [finding.code, finding.level]), [['device-slow', 'bad']]);
   assert.match(bad[0].detail, /31%/);
+});
+
+test('device-slow: where the game\'s code is interpreted the warning starts higher', () => {
+  // The recompiler runs, or nothing is known yet: half the reference's speed.
+  assert.equal(warnBelow(data({ compiled: true })), SLOW.warn);
+  assert.equal(warnBelow(data()), SLOW.warn);
+  assert.deepEqual(environment.findings(data({ compiled: true, bench: bench(0.6) })), []);
+  // Switched off, or not available in this browser: 0.7, as the speed section warns.
+  assert.equal(warnBelow(data({ compiled: false })), SLOW_INTERPRETED);
+  const interpreted = environment.findings(data({ compiled: false, bench: bench(0.6) }));
+  assert.deepEqual(interpreted.map((finding) => [finding.code, finding.level]), [['device-slow', 'warn']]);
+  assert.match(interpreted[0].detail, /between that and 70%/);
+  assert.deepEqual(environment.findings(data({ compiled: false, bench: bench(SLOW_INTERPRETED) })), []);
 });
 
 test('device-slow: says what else was seen, and claims no more', () => {
@@ -121,6 +134,38 @@ test('tab-was-hidden: hidden now, or in the time the rates are measured over', (
   // Hidden a minute ago: what is measured now is normal play again.
   assert.deepEqual(environment.findings(hidden({ seconds: 40, times: 3, recentSeconds: 0 })), []);
   assert.deepEqual(environment.findings(hidden({ seconds: 0.4, times: 1, recentSeconds: 0.4 })), []);
+});
+
+test('adapted-to-device: what the player did by itself, and what is left to try', () => {
+  const fast = { device: { software: false, score: 1.1, slow: false }, steps: [] };
+  assert.deepEqual(environment.findings(data({ adapted: fast })), []);
+  assert.equal(adaptedFinding(null, null), null);
+  assert.equal(adaptedFinding({ device: null, steps: 'none' }, null), null);
+
+  const software = { device: { software: true, score: 0.9, slow: false }, steps: [{ id: 'canvas', why: 'software', width: 176, height: 208 }] };
+  const [lowered] = environment.findings(data({ adapted: software }));
+  assert.deepEqual([lowered.code, lowered.level], ['adapted-to-device', 'info']);
+  assert.match(lowered.detail, /draws without a graphics card.* So the picture is drawn at 176×208 and the browser enlarges it\.$/);
+  assert.match(lowered.advice, /close other tabs and programs, plug the device in and switch off its power saving, and switch on graphics acceleration/);
+  assert.match(lowered.advice, /choose "Match the display, always in full" as "Resolution" in Menu, Display\.$/);
+
+  const slow = { device: { software: false, score: 0.22, slow: true }, steps: [{ id: 'canvas', why: 'graphics', width: 528, height: 624 }, { id: 'speed', why: 'device-slow' }] };
+  const [both] = environment.findings(data({ adapted: slow, battery: { charging: false, level: 0.5 } }));
+  assert.match(both.detail, /^Drawing the picture held the game back, so the picture is now drawn at 528×624/);
+  assert.match(both.detail, /The speed test found this device slow, so the graphics card draws the game's 3D/);
+  assert.match(both.detail, /this device reached 22% of the speed of the computer the games are tested on\.$/);
+  assert.match(both.advice, /connect the charger and switch off its power saving\. A desktop or laptop computer/);
+  assert.doesNotMatch(both.advice, /graphics acceleration/);
+  assert.match(both.advice, /choose "Match the display, always in full" as "Resolution" and "Off" as "3D resolution" in Menu, Display\.$/);
+
+  const [paced] = environment.findings(data({ adapted: { device: { software: false, score: null, slow: false }, steps: [{ id: 'speed', why: 'pace' }] } }));
+  assert.match(paced.detail, /^This device set the game's pace, so the graphics card now draws the game's 3D, at the game's own size/);
+  assert.doesNotMatch(paced.detail, /short test/);
+  // It is this section's, survives the report, and stands beside what else was found.
+  const all = data({ adapted: slow, bench: bench(0.3) });
+  assert.deepEqual(codes(environment.findings(JSON.parse(JSON.stringify(all)))), ['device-slow', 'adapted-to-device']);
+  assert.equal(checkedFindings(environment, all).length, 2);
+  for (const part of ['title', 'detail', 'advice']) assert.doesNotMatch(both[part], /NaN|undefined|null/);
 });
 
 test('findings: a report with parts missing', () => {

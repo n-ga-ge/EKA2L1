@@ -18,6 +18,12 @@
  */
 
 #include <common/log.h>
+#include <common/platform.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/waits.h>
+#endif
+
 #include <config/config.h>
 #include <dispatch/dispatcher.h>
 #include <dispatch/screen.h>
@@ -219,10 +225,13 @@ namespace eka2l1::dispatch {
         while (scr != nullptr) {
             if (scr->number == static_cast<int>(screen_number)) {
                 std::uint64_t next_vsync_us = 0;
-                scr->vsync(sys->get_ntimer(), next_vsync_us);
+                scr->vsync(sys->get_ntimer(), next_vsync_us, true);
                 if (next_vsync_us) {
                     sys->get_kernel_system()->crr_thread()->sleep(static_cast<std::uint32_t>(next_vsync_us));
                 }
+#if EKA2L1_PLATFORM(WEB)
+                webdiag::waits.updated(webdiag::waits.screen_updates, webdiag::waits.screen_update, next_vsync_us);
+#endif
                 scr->update_direct_framebuffer(source);
                 scr->present_framebuffer(sys->get_graphics_driver(), sys->get_kernel_system(), rect_list, num_rects);
                 break;

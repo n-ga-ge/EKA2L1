@@ -10,9 +10,14 @@ namespace eka2l1::web {
     // page's side of that boundary; the exports are in net.cpp.
 
     /// Give the Bluetooth link its way out to the page. Call once at startup.
-    void net_setup();
+    /// `notify` is how the page is told of an event (main.cpp's notify_page):
+    /// "net-choice" says that a game's request to choose a device began to
+    /// wait for the player, or stopped waiting.
+    void net_setup(void (*notify)(const char *event));
 
     /// Answers GET /v1/net, the state of the link and of the guest's Bluetooth
-    /// stack. Returns false for every other request.
+    /// stack, GET /v1/net/trace, the guest's last socket calls, and GET,
+    /// PATCH and POST /v1/net/choice, the device a game asks the player to choose. Returns
+    /// false for every other request.
     bool net_route(const control::request &req, control::response &res);
 }

@@ -38,6 +38,13 @@ export class Input {
     this.padCount = 0;
     this.onGamepadChange = null;
     this.capturing = null; // { kind, resolve } while a binding is being recorded
+    // While set, a dialog of the page has the gamepads: each connected pad is
+    // handed to padSink(pad, index) at every poll and presses nothing in the
+    // game. What is still down when the dialog lets go was pressed for the
+    // dialog: it presses nothing in the game either, until it is released.
+    this.padSink = null;
+    this.padSunk = new Set(); // gamepad indices the sink had at the last poll
+    this.padSpent = new Map(); // gamepad index -> Set of inputs still down from the sink's time
     this.sent = 0;
   }
 
@@ -288,10 +295,25 @@ export class Input {
 
         const source = 'gamepad:' + index;
         const want = new Set();
-        if (live) {
-          for (const { input, key } of this.gamepad) {
-            if (padInputActive(pad, input)) want.add(key);
+        if (this.padSink) {
+          if (live) {
+            this.padSink(pad, index);
+            this.padSunk.add(index);
           }
+        } else if (live) {
+          if (this.padSunk.delete(index)) {
+            this.padSpent.set(index, new Set(this.gamepad.map(({ input }) => input).filter((input) => padInputActive(pad, input))));
+          }
+          const spent = this.padSpent.get(index);
+          for (const { input, key } of this.gamepad) {
+            const active = padInputActive(pad, input);
+            if (spent && spent.has(input)) {
+              if (!active) spent.delete(input);
+              continue;
+            }
+            if (active) want.add(key);
+          }
+          if (spent && !spent.size) this.padSpent.delete(index);
         }
 
         const held = this.padHeld.get(index) || new Set();

@@ -63,6 +63,11 @@ export const LIMITS = {
   // machine busy with other work it did 90 to 92, which holds a game back as
   // well. Pinned to one core it does 102, and nothing is said.
   fast: 100,
+  // The same with the recompiler on, which runs a game's code several times
+  // as fast as the interpreter: the reference laptop does 320 to 600 million
+  // a second in six games (docs/emulator-port.md, "Performance"), and under
+  // a quota of 30% of a core well under half of that.
+  fastCompiled: 250,
   // The refreshes a second the emulator's frame limit stands for when it is
   // not known, and when it is switched off (the emulator then uses 240).
   refresh: 60,
@@ -170,10 +175,27 @@ export function measure(samples) {
   data.frames = finite(frames);
   data.waitMsPerFrame = whole.idleS === null || data.frames === null ? null : finite((whole.idleS * 1000) / Math.max(1, frames));
 
+  // Host code that stands in for guest routines: whether it is switched on,
+  // the calls it did a second, and the share of the stretch's instructions
+  // those calls stood in for (they are counted as if the guest had run them).
+  const stoodIn = b.standins ? difference(a.standins, b.standins, 'instructions') : null;
+  if (b.standins) {
+    data.standins = {
+      on: b.standins.enabled !== false,
+      callsPerSecond: perSecond(difference(a.standins, b.standins, 'calls')),
+      declinedPerSecond: perSecond(difference(a.standins, b.standins, 'declined')),
+      share: stoodIn === null || !(whole.instructions > 0) ? null : clamp(stoodIn / whole.instructions),
+    };
+  }
+
   // Millions of ARM instructions a second: as the game ran, and per second
-  // of interpreting (how fast this device runs a game's code).
+  // of interpreting (how fast this device runs a game's code). The first
+  // counts what the stand-ins stood in for, since the game got that work
+  // done; the second leaves it out, since it took no interpreting, and so
+  // stays a measure of the device whatever the game calls.
+  const interpreted = whole.instructions === null ? null : Math.max(0, whole.instructions - (stoodIn || 0));
   data.mips = whole.instructions === null ? null : finite(whole.instructions / whole.seconds / 1e6);
-  data.mipsCode = whole.instructions === null || !(codeS >= 1) ? null : finite(whole.instructions / codeS / 1e6);
+  data.mipsCode = interpreted === null || !(codeS >= 1) ? null : finite(interpreted / codeS / 1e6);
 
   // How often, a second, it waited, the interpreter was started, and the
   // interpreter called out to the emulator.
@@ -206,6 +228,25 @@ export function measure(samples) {
     };
   }
 
+  // The recompiler turns the game's code into WebAssembly, which the browser
+  // compiles; what it does not cover is interpreted. `share` is the part of
+  // the instructions that ran compiled.
+  if (b.recompiler) {
+    const compiled = difference(a.recompiler, b.recompiler, 'instructions');
+    const compileUs = difference(a.recompiler, b.recompiler, 'compileUs');
+    data.recompiler = {
+      on: b.recompiler.on === true,
+      available: b.recompiler.available !== false,
+      share: compiled === null || !(whole.instructions > 0) ? null : clamp(compiled / whole.instructions),
+      live: finite(b.recompiler.live),
+      compiled: difference(a.recompiler, b.recompiler, 'regions'),
+      compileMs: compileUs === null ? null : compileUs / 1000,
+      longestMs: Number.isFinite(b.recompiler.compileMaxUs) ? b.recompiler.compileMaxUs / 1000 : null,
+      failed: finite(b.recompiler.failed),
+      flushes: difference(a.recompiler, b.recompiler, 'flushes'),
+    };
+  }
+
   // The interpreter keeps the guest's code translated; it starts over when
   // that store is full or the code changes.
   if (b.cache) {
@@ -224,6 +265,17 @@ export function measure(samples) {
   const screen = [...readings].reverse().find((reading) => Number.isFinite(reading.frameLimit)) || {};
   data.guestFps = finite(screen.guestFps);
   data.frameLimit = finite(screen.frameLimit);
+
+  // The slowdown switch (a test instrument, PATCH /v1/web/slow): above 1 the
+  // emulator was made to behave as on a processor that many times slower for
+  // some of the stretch, and every number here is that pretend device's. A
+  // build without the switch has no such field.
+  const slowed = readings.map((reading) => reading.slowFactor).filter(Number.isFinite);
+  if (slowed.length) data.slowFactor = Math.max(...slowed);
+
+  // Who set the pace ('device', 'game', or null when it is not clear), so
+  // that a reader of the report need not know the rule.
+  data.pace = pace(data);
   return data;
 }
 
@@ -253,6 +305,14 @@ export function pace(data) {
   if (data.busy >= LIMITS.busy && data.waitMsPerFrame < LIMITS.busyWait * refresh) return 'device';
   if (data.busy <= LIMITS.spare && data.waitMsPerFrame > LIMITS.spareWait * refresh) return 'game';
   return null;
+}
+
+// Below how many million instructions per second of running the game's code
+// a device that sets the pace is said to hold the game back, and what a fast
+// computer does: both depend on whether the code was compiled or interpreted.
+export function fastLimit(data) {
+  const compiled = data && data.recompiler && data.recompiler.on && data.recompiler.share >= 0.5;
+  return compiled ? { below: LIMITS.fastCompiled, reference: 400 } : { below: LIMITS.fast, reference: LIMITS.fast + 20 };
 }
 
 const fpsText = (data) => (data.fps && Number.isFinite(data.fps.average) ? `${number(data.fps.average, 1)} frames per second` : null);
@@ -302,13 +362,14 @@ export default {
 
     // The device sets the pace and is faster than the phone was, but well
     // behind a fast computer: the game runs, slower than it can.
-    if (who === 'device' && Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.fast) {
+    const fast = fastLimit(data);
+    if (who === 'device' && Number.isFinite(data.mipsCode) && data.mipsCode < fast.below) {
       return [{
         code: 'cpu-bound',
         level: 'warn',
         title: 'This device holds the game back.',
         detail: `The emulated phone's processor was busy ${percent(data.busy)} of the last ${Math.round(data.seconds)} seconds, so the game runs as fast as this device lets it.`
-          + ` The device ran the game's code at ${number(data.mipsCode, 0)} million instructions a second; a fast computer does more than ${LIMITS.fast + 20}.`
+          + ` The device ran the game's code at ${number(data.mipsCode, 0)} million instructions a second; a fast computer does more than ${fast.reference}.`
           + (shown ? ` The game showed ${shown}.` : '') + (lateText ? ` ${lateText[0].toUpperCase()}${lateText.slice(1)}.` : ''),
         advice: 'Close other programs and browser tabs, plug the device in and switch off its power saving, then try again. On a faster device this game runs faster.',
       }];
@@ -349,8 +410,11 @@ export default {
     const late = lateShare(data);
     const timers = data.timers;
     const cache = data.cache;
+    const recompiler = data.recompiler;
+    const standins = data.standins;
     const slow = Number.isFinite(data.mipsCode) && data.mipsCode < LIMITS.phone;
     return [rows([
+      data.slowFactor > 1 && { label: 'Test switch', value: `the emulator is slowed down ${number(data.slowFactor, 1)} times`, mark: 'warn' },
       Number.isFinite(data.busy) && {
         label: 'Emulated processor',
         value: `busy ${percent(data.busy)} of the time`,
@@ -377,6 +441,15 @@ export default {
         note: Number.isFinite(data.mipsCode) ? `${number(data.mipsCode, 0)} million per second of running the game's code, which is how fast this device runs it.`
           + (slow ? ' The real phone was faster.' : '') : null,
       },
+      recompiler && {
+        label: 'Recompiler',
+        value: recompiler.on ? `on, ${percent(recompiler.share)} of the instructions` : recompiler.available ? 'off' : 'not available in this browser',
+        note: recompiler.on
+          ? `${number(recompiler.live)} pieces of the game's code are compiled and run without the interpreter. ${number(recompiler.compiled)} were compiled in this stretch,`
+            + ` which took ${number(recompiler.compileMs, 0)} ms (the longest one ever, ${number(recompiler.longestMs, 1)} ms).`
+            + (recompiler.failed ? ` The browser refused ${number(recompiler.failed)}.` : '')
+          : 'The game\'s code is interpreted.',
+      },
       timers && Number.isFinite(timers.fired) && {
         label: 'Timers',
         value: !timers.fired ? 'none came due' : `${number(timers.lateMs, 1)} ms late on average`,
@@ -388,6 +461,14 @@ export default {
         value: `${number(cache.usedMB, 1)} of ${number(cache.sizeMB, 0)} MB`,
         note: `Started over ${number((cache.flushes || 0) + (cache.clears || 0))} times in this stretch`
           + ` (${number(cache.flushes)} because it was full); ${number(cache.blocksPerSecond, 0)} pieces of code translated a second.`,
+      },
+      standins && {
+        label: 'Stand-ins',
+        value: !standins.on ? 'switched off' : Number.isFinite(standins.share) ? `${percent(standins.share)} of the instructions` : 'on',
+        note: !standins.on ? 'Every routine of the game and the phone ran as its own code (?standins=0 in the address).'
+          : Number.isFinite(standins.callsPerSecond)
+            ? `The emulator's own code did the work of ${number(standins.callsPerSecond, 0)} calls a second of routines it knows (division, drawing a line of pixels), and counted the instructions they would have taken.`
+            : null,
       },
     ])];
   },

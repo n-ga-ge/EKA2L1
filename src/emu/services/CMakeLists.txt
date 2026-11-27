@@ -36,6 +36,7 @@ add_library(epocservs
         include/services/bluetooth/bt.h
         include/services/bluetooth/btman.h
         include/services/bluetooth/btmidman.h
+        include/services/bluetooth/btprops.h
         include/services/centralrepo/centralrepo.h
         include/services/centralrepo/common.h
         include/services/centralrepo/repo.h
@@ -105,6 +106,7 @@ add_library(epocservs
         include/services/msv/store.h
         include/services/notifier/notifier.h
         include/services/notifier/bluetooth.h
+        include/services/notifier/bluetooth_power.h
         include/services/notifier/queries.h
         include/services/posix/op.h
         include/services/posix/posix.h
@@ -200,6 +202,7 @@ add_library(epocservs
         src/bluetooth/bt.cpp
         src/bluetooth/btman.cpp
         src/bluetooth/btmidman.cpp
+        src/bluetooth/btprops.cpp
         src/centralrepo/centralrepo.cpp
         src/centralrepo/cre.cpp
         src/centralrepo/repo.cpp
@@ -268,6 +271,7 @@ add_library(epocservs
         src/msv/store.cpp
         src/notifier/notifier.cpp
         src/notifier/bluetooth.cpp
+        src/notifier/bluetooth_power.cpp
         src/notifier/queries.cpp
         src/notifier/message_query.cpp
         src/posix/posix.cpp
@@ -398,6 +402,7 @@ if (EKA2L1_WEB)
                 include/services/bluetooth/protocols/web/midman_web.h
                 include/services/bluetooth/protocols/web/overall_web.h
                 include/services/bluetooth/protocols/web/resolver_web.h
+                include/services/bluetooth/protocols/web/sdp_system.h
                 include/services/bluetooth/protocols/web/sdp_web.h
                 include/services/bluetooth/protocols/web/socket_web.h
                 include/services/bluetooth/protocols/web/stack.h
@@ -405,6 +410,7 @@ if (EKA2L1_WEB)
                 src/bluetooth/protocols/web/midman_web.cpp
                 src/bluetooth/protocols/web/overall_web.cpp
                 src/bluetooth/protocols/web/resolver_web.cpp
+                src/bluetooth/protocols/web/sdp_system.cpp
                 src/bluetooth/protocols/web/sdp_web.cpp
                 src/bluetooth/protocols/web/socket_web.cpp
                 src/bluetooth/protocols/web/stack.cpp)

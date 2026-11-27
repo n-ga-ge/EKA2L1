@@ -18,10 +18,16 @@
 //   - the speed of the processor, when the visitor asks for the test: a
 //     worker (bench-worker.js) runs an interpreter like the emulator's for two
 //     seconds, and the result is given as a share of what the project's
-//     reference machine does.
+//     reference machine does. The same test runs for half a second while the
+//     page loads (quickTest), for the page to know a slow device before a
+//     game runs (../adapt.js);
+//   - what the page did by itself because the device is slow (../adapt.js:
+//     the picture drawn smaller, a game's 3D handed to the graphics card),
+//     and what is left for the visitor to try.
 //
 // core.js describes what a section is.
 
+import { ADAPT } from '../adapt.js';
 import { el, number, percent, rows, seconds } from './dom.js';
 
 // What the speed test measures on the project's reference machine, the Intel
@@ -38,17 +44,29 @@ export const REFERENCE_MIPS = { wasm: 830, js: 460 };
 // the game, the one that draws, the sound mixer, and the page's own.
 export const BUSY_THREADS = 4;
 
-// The score below which the device runs a game's code slower than the phone
-// did. The speed section (speed.js) measures that directly while a game is
-// played: the reference machine interprets about 135 million instructions a
-// second, the phone ran about 50 (LIMITS.phone there), which is 0.37 of it.
+// The score below which the most demanding games cannot keep their pace. With
+// the recompiler (on unless switched off) the reference machine runs the most
+// demanding game measured, Shadowkey, with its processor busy about a third
+// of the time: 0.29 to 0.35, of which 0.11 is the emulator's own work for the
+// game. At 0.4 of the reference's speed that is 0.7 to 0.9 of the time, which
+// is where a game starts to fall behind.
 export const GAME_NEEDS = 0.4;
 
-// device-slow: below `bad` the device is slower than the phone and a
-// demanding game cannot keep its pace. Below `warn` such a game runs, clearly
-// slower than on a fast computer: the speed section warns below 100 million a
-// second (LIMITS.fast there), 0.7 of the reference.
-export const SLOW = { warn: 0.7, bad: GAME_NEEDS };
+// device-slow: below `bad` a demanding game cannot keep its pace. Below
+// `warn` it still does, with little to spare: at half the reference's speed
+// the processor is busy two thirds of the time in such a game. (Before the
+// recompiler the warning started at 0.7, the 100 million interpreted
+// instructions a second below which the speed section warned.)
+export const SLOW = { warn: 0.5, bad: GAME_NEEDS };
+
+// The warning's limit where the game's code is interpreted (the recompiler
+// switched off, or not available in this browser): 0.7, the 100 million
+// interpreted instructions a second below which the speed section warns.
+export const SLOW_INTERPRETED = 0.7;
+
+// The limit for a collected `data`: `compiled` is false when the emulator
+// said that the recompiler does not run, and null when it said nothing yet.
+export const warnBelow = (data) => (data && data.compiled === false ? SLOW_INTERPRETED : SLOW.warn);
 
 // main-thread-stalls: in the last two minutes of play that were watched, the
 // page's thread was held up at least `count` times and for at least `share`
@@ -74,6 +92,7 @@ const state = {
   beat: { last: 0, watching: false },
   battery: null, // the browser's BatteryManager
   bench: { state: 'idle' }, // 'idle', 'running', 'done' or 'failed', and the result
+  quick: null, // the short run of the test while the page loaded: { engine, mips, bestMips, score, ms }, once it is done
   ui: null, // the section's nodes: they stay, so that the button is not replaced under a click
 };
 
@@ -189,6 +208,62 @@ function runWorker(ms) {
   });
 }
 
+// The device test in short, while the page loads: half a second, for the
+// page to know before a game runs whether the device is a slow one. Resolves
+// to { score } (the fastest stretch of it as a share of the reference
+// computer's speed: the page is busy loading meanwhile, and what the device
+// can do is what counts), or to null where the test could not run. Never
+// throws, and is run once: a second call gets the first one's answer.
+let quick = null;
+export function quickTest() {
+  if (!quick) {
+    quick = runWorker(ADAPT.quickMs).then((result) => {
+      state.quick = { engine: result.engine, mips: result.mips, bestMips: result.bestMips, score: score(result.bestMips, result.engine), ms: result.ms };
+      return { score: state.quick.score };
+    }).catch((error) => {
+      console.warn('diagnostics: the short speed test did not run', error);
+      return null;
+    });
+  }
+  return quick;
+}
+
+// The finding that says what the page did by itself and what is left to try.
+// `adapt` is what app.js says it did (page.adapted()), `battery` the section's.
+export function adaptedFinding(adapt, battery) {
+  const steps = adapt && Array.isArray(adapt.steps) ? adapt.steps : [];
+  if (!steps.length) return null;
+  const device = adapt.device || {};
+  const said = [];
+  const undo = [];
+  for (const step of steps) {
+    if (step.id === 'canvas') {
+      const size = `${step.width}×${step.height}`;
+      said.push(step.why === 'software'
+        ? `This browser draws without a graphics card, and every pixel it draws is processor time the game does not get. So the picture is drawn at ${size} and the browser enlarges it.`
+        : `Drawing the picture held the game back, so the picture is now drawn at ${size} and the browser enlarges it.`);
+      undo.push('"Match the display, always in full" as "Resolution"');
+    } else if (step.id === 'speed') {
+      said.push(step.why === 'device-slow'
+        ? 'The speed test found this device slow, so the graphics card draws the game\'s 3D, at the game\'s own size: the picture stays the same and the game has less to do.'
+        : 'This device set the game\'s pace, so the graphics card now draws the game\'s 3D, at the game\'s own size: the picture stays the same and the game has less to do.');
+      undo.push('"Off" as "3D resolution"');
+    }
+  }
+  if (!said.length) return null;
+  const onBattery = battery && !battery.charging;
+  return {
+    code: 'adapted-to-device',
+    level: 'info',
+    title: 'The player made itself cheaper for this device',
+    detail: said.join(' ')
+      + (device.slow && Number.isFinite(device.score) ? ` In a short test while the page loaded, this device reached ${percent(device.score)} of the speed of the computer the games are tested on.` : ''),
+    advice: `What is left to try if the game is still slow: close other tabs and programs${onBattery ? ', connect the charger' : ', plug the device in'} and switch off its power saving`
+      + `${device.software ? ', and switch on graphics acceleration in the browser\'s settings' : ''}. A desktop or laptop computer runs these games faster than a phone or tablet.`
+      + ` To undo what the player did, choose ${undo.join(' and ')} in Menu, Display.`,
+  };
+}
+
 // Whether the test gets a processor thread of its own beside a running game.
 const spareThread = (cores, busyThreads) => Boolean(cores) && cores > busyThreads;
 
@@ -268,7 +343,7 @@ function redraw() {
 
 // --- the section ----------------------------------------------------------------
 
-function benchRow(bench, spare) {
+function benchRow(bench, spare, warn = SLOW.warn) {
   const label = 'Processor speed';
   if (bench.state === 'running') return { label, value: 'testing…', note: 'This takes about two seconds.' };
   if (bench.state === 'failed') return { label, value: 'the test could not run', note: bench.error, mark: 'warn' };
@@ -286,8 +361,31 @@ function benchRow(bench, spare) {
   return {
     label,
     value: `${percent(bench.score)} of the reference computer`,
-    note: `${how} Below about ${percent(SLOW.warn)} demanding games run slower than they can, below ${percent(GAME_NEEDS)} they cannot keep their pace.`,
-    mark: bench.score < SLOW.bad ? 'bad' : bench.score < SLOW.warn ? 'warn' : 'ok',
+    note: `${how} Below about ${percent(warn)} demanding games have little to spare, below ${percent(GAME_NEEDS)} they cannot keep their pace.`,
+    mark: bench.score < SLOW.bad ? 'bad' : bench.score < warn ? 'warn' : 'ok',
+  };
+}
+
+// The short test while the page loaded, once the visitor's own test has not replaced it.
+function quickRow(quick, bench) {
+  if (!quick || bench.state === 'done' || bench.state === 'running') return null;
+  if (quick.score === null) return null;
+  return {
+    label: 'When the page loaded',
+    value: `${percent(quick.score)} of the reference computer`,
+    note: `A short run of the same test (${number(quick.ms)} ms, its fastest stretch counted), while the page was busy loading. Below ${percent(ADAPT.slowScore)} the player takes the device for a slow one.`,
+    mark: quick.score < ADAPT.slowScore ? 'warn' : null,
+  };
+}
+
+// What the page did by itself for this device.
+function adaptedRow(adapt) {
+  const steps = adapt && Array.isArray(adapt.steps) ? adapt.steps : [];
+  if (!steps.length) return null;
+  return {
+    label: 'Adapted to this device',
+    value: steps.map((step) => (step.id === 'canvas' ? `picture drawn at ${step.width}×${step.height}` : 'the game\'s 3D drawn by the graphics card')).join('; '),
+    note: 'Done by the player itself; Menu, Display shows each and can undo it.',
   };
 }
 
@@ -376,6 +474,12 @@ const section = {
       cores: navigator.hardwareConcurrency || null,
       busyThreads: BUSY_THREADS,
       gameNeeds: GAME_NEEDS,
+      // Whether the game's code is compiled: what the emulator said last
+      // about its recompiler (speed.js has the rest of it).
+      compiled: (() => {
+        const said = [...ctx.samples].reverse().find((sample) => sample.diag && sample.diag.speed && sample.diag.speed.recompiler);
+        return said ? said.diag.speed.recompiler.on === true : null;
+      })(),
       hidden: {
         now: document.hidden,
         windowS: Math.round((now - from) / 1000),
@@ -393,6 +497,10 @@ const section = {
       },
       battery: battery ? { charging: Boolean(battery.charging), level: Number.isFinite(battery.level) ? Math.round(battery.level * 100) / 100 : null } : null,
       bench,
+      quick: state.quick ? { ...state.quick } : null,
+      // What the page did by itself for this device and is in effect now
+      // (app.js: page.adapted), or null on a page that does nothing of the kind.
+      adapted: typeof state.page.adapted === 'function' ? state.page.adapted() : null,
     };
   },
 
@@ -403,7 +511,7 @@ const section = {
     const hidden = data.hidden || null;
     const stalls = data.stalls || null;
 
-    if (bench.state === 'done' && Number.isFinite(bench.score) && bench.score < SLOW.warn) {
+    if (bench.state === 'done' && Number.isFinite(bench.score) && bench.score < warnBelow(data)) {
       const bad = bench.score < SLOW.bad;
       const needs = Number.isFinite(data.gameNeeds) ? data.gameNeeds : GAME_NEEDS;
       const onBattery = battery && !battery.charging;
@@ -411,7 +519,7 @@ const section = {
         code: 'device-slow',
         level: bad ? 'bad' : 'warn',
         title: bad ? 'This device is too slow for demanding games' : 'This device is on the slow side for demanding games',
-        detail: `In the speed test it reached ${percent(bench.score)} of the speed of the computer the games are tested on. Below about ${percent(needs)} the most demanding games cannot keep their pace; between that and ${percent(SLOW.warn)} they run, slower than on a fast computer.`
+        detail: `In the speed test it reached ${percent(bench.score)} of the speed of the computer the games are tested on. Below about ${percent(needs)} the most demanding games cannot keep their pace; between that and ${percent(warnBelow(data))} they keep it with little to spare.`
           + (Number.isFinite(bench.bestScore) && bench.bestScore >= bench.score * UNEVEN
             ? ` The speed was uneven, ${percent(bench.bestScore)} at its best, as it is when other programs use the processor or the device saves power.` : '')
           + (bench.withGame ? ' A game was running during the test, which can lower the result.' : ''),
@@ -442,6 +550,9 @@ const section = {
       });
     }
 
+    const made = adaptedFinding(data.adapted, battery);
+    if (made) found.push(made);
+
     if (hidden && (hidden.now || hidden.recentSeconds >= 1)) {
       const wentOn = hidden.recentPlayingSeconds > 0;
       found.push({
@@ -470,7 +581,9 @@ const section = {
     button.disabled = running;
     button.textContent = running ? 'Testing…' : data.bench.state === 'done' ? 'Test again' : 'Test this device';
     list.replaceChildren(rows([
-      benchRow(data.bench, spareThread(data.cores, data.busyThreads)),
+      benchRow(data.bench, spareThread(data.cores, data.busyThreads), warnBelow(data)),
+      quickRow(data.quick, data.bench),
+      adaptedRow(data.adapted),
       data.cores
         ? { label: 'Processor threads', value: String(data.cores), note: `The emulator keeps ${data.busyThreads} busy while a game is played.`, mark: data.cores < data.busyThreads ? 'warn' : 'ok' }
         : { label: 'Processor threads', value: 'not told by this browser' },

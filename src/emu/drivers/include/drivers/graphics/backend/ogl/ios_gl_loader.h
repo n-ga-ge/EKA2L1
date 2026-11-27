@@ -25,6 +25,9 @@
 // Emscripten maps these straight onto WebGL2.
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
+// Answers the driver's questions about the context's state from a record of
+// its own calls: in a browser each such question waits for another process.
+#include <drivers/graphics/backend/ogl/web_gl_state.h>
 #else
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>

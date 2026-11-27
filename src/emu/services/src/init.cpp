@@ -38,6 +38,9 @@
 #include <services/backup/backup.h>
 #include <services/bluetooth/bt.h>
 #include <services/bluetooth/btman.h>
+#if EKA2L1_PLATFORM(WEB)
+#include <services/bluetooth/protocols/web/overall_web.h>
+#endif
 #include <services/camera/camera.h>
 #include <services/centralrepo/centralrepo.h>
 #include <services/comm/comm.h>
@@ -309,6 +312,9 @@ namespace eka2l1 {
             CREATE_SERVER(sys, central_repo_server, [sys](central_repo &repo) {
                 provide_host_access_point(repo, sys->get_symbian_version_use());
                 epoc::initialize_input_language(repo, static_cast<std::uint32_t>(sys->get_system_language()));
+#if EKA2L1_PLATFORM(WEB)
+                epoc::bt::web::switch_bluetooth_on(repo);
+#endif
             });
             CREATE_SERVER(sys, featmgr_server);
 

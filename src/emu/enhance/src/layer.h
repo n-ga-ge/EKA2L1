@@ -49,7 +49,10 @@ namespace eka2l1::enhance {
      * It is the capture machine's sink, and the compositor of every screen
      * while it is switched on. Every time the guest presents its screen, also
      * when there is no 3D in it (a menu, a logo), the screen texture is drawn
-     * again at the layer's scale:
+     * again at the layer's scale. (At a scale of one, the game's own size,
+     * there is nothing to enlarge: a picture without 3D is left as the screen
+     * made it, and the scaler below is not used. That is the speed mode, where
+     * the layer draws the 3D only so that the guest need not.)
      *
      *  1. for each pixel of the guest's picture, at its own size, what it
      *     puts on the screen: its colour, and how much of the 3D under it
@@ -96,6 +99,9 @@ namespace eka2l1::enhance {
         float scale_in_use();
 
         std::uint64_t composed();
+        // Presents at the game's own size that had no 3D in them and were
+        // left as the screen made them.
+        std::uint64_t passed();
         std::uint64_t presents();
         std::size_t cached_textures();
         std::uint64_t uploads();
@@ -107,6 +113,25 @@ namespace eka2l1::enhance {
         void inject(const std::shared_ptr<const frame> &injected);
 
         void frame_complete(const std::shared_ptr<const frame> &completed) override;
+
+        /**
+         * The guest is about to read its own picture back: blend something
+         * over it, or copy it to keep (a pause menu over the last picture of
+         * play). Where that picture has the key colour, the 3D is only on the
+         * screen. Read the screen texture back, which holds the picture the
+         * guest presented last with the 3D in it, and write its pixels into
+         * `target` where the key colour is, at the guest's own size. It waits
+         * for the graphics thread. With the kernel lock and the capture
+         * machine's held.
+         *
+         * The screen texture holds what the guest presented last: a guest
+         * that reads its picture back before the present of the frame that
+         * keyed it was composed would get the 3D of the frame before.
+         *
+         * \returns Whether the screen was read back; `written` is the number
+         *          of pixels written.
+         */
+        bool restore_picture(kernel::process *pr, const target_ref &target, std::uint64_t &written);
 
         float screen_scale(epoc::screen *scr, float usual) override;
         bool compose(epoc::screen *scr, drivers::graphics_driver *driver, kernel_system *kern) override;
@@ -145,6 +170,7 @@ namespace eka2l1::enhance {
         std::shared_ptr<const frame> shown_;
         float scale_in_use_ = 0;
         std::uint64_t composed_ = 0;
+        std::uint64_t passed_ = 0;
         std::uint64_t presents_ = 0;
         std::uint64_t uploads_ = 0;
         std::size_t cache_size_ = 0;
@@ -179,6 +205,7 @@ namespace eka2l1::enhance {
         bool wanted();
         void attach(bool on);
         bool ensure_resources(drivers::graphics_driver *driver);
+        bool make_resources(drivers::graphics_driver *driver);
         void drop_textures(drivers::graphics_command_builder *builder);
         void prepare_textures(drivers::graphics_command_builder &builder, const frame &f, bool linear,
             std::vector<drivers::handle> &handles, std::vector<drivers::handle> &tables);
