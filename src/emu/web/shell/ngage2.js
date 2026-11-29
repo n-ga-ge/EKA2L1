@@ -13,6 +13,9 @@
 //
 // A game comes as a zip holding its one .n-gage file (the site's
 // tools/games/pack.py stores it uncompressed); ngageFile() takes that file out.
+// A game sold as an ordinary S60 3rd Edition installer (Asphalt 4) comes as a
+// zip of its .sisx file instead, which is installed as any SIS is
+// (POST /v1/apps { type: "sis" }): it registers its own app.
 
 // Any date before 2019 works; the tests use this one.
 export const PHONE_CLOCK_MS = Date.parse('2009-06-01T12:00:00Z');
@@ -22,13 +25,14 @@ export const PHONE_MEMORY_MB = 2048;
 const u16 = (bytes, at) => bytes[at] | (bytes[at + 1] << 8);
 const u32 = (bytes, at) => (u16(bytes, at) | (u16(bytes, at + 2) << 16)) >>> 0;
 
-// The .n-gage file inside a game's zip, as a source eka2l1-client.js
-// uploadFrom() takes ({ bytes, open, blob }). `source` is the zip's source.
-// A file that is not a zip is taken to be the .n-gage file itself.
+// The .n-gage (or .sisx) file inside a game's zip, as a source eka2l1-client.js
+// uploadFrom() takes ({ bytes, open, blob }), with `kind` 'n-gage' or 'sisx'.
+// `source` is the zip's source. A file that is not a zip is taken to be the
+// .n-gage file itself.
 export async function ngageFile(source) {
   const zip = await source.blob();
   const head = new Uint8Array(await zip.slice(0, 30).arrayBuffer());
-  if (head.length < 30 || u32(head, 0) !== 0x04034b50) return { bytes: zip.size, open: async () => zip.stream(), blob: async () => zip };
+  if (head.length < 30 || u32(head, 0) !== 0x04034b50) return { kind: 'n-gage', bytes: zip.size, open: async () => zip.stream(), blob: async () => zip };
 
   // The first entry's local header: method, sizes, name and extra lengths.
   const method = u16(head, 8);
@@ -39,7 +43,8 @@ export async function ngageFile(source) {
   let size = u32(head, 22);
   const start = 30 + nameLength + extraLength;
   const name = new TextDecoder().decode((await zip.slice(30, 30 + nameLength).arrayBuffer()));
-  if (!/\.n-gage$/i.test(name)) throw new Error(`The zip's first file is ${name}, not an N-Gage 2.0 game (.n-gage).`);
+  const kind = /\.n-gage$/i.test(name) ? 'n-gage' : /\.sisx?$/i.test(name) ? 'sisx' : null;
+  if (!kind) throw new Error(`The zip's first file is ${name}, not an N-Gage 2.0 game (.n-gage) or a phone game (.sisx).`);
   if (flags & 8) {
     // Sizes only in the central directory: a one-entry zip has it at the end.
     const tail = new Uint8Array(await zip.slice(Math.max(0, zip.size - 65558)).arrayBuffer());
@@ -52,10 +57,10 @@ export async function ngageFile(source) {
     }
   }
   const body = zip.slice(start, start + packed);
-  if (method === 0) return { bytes: size, open: async () => body.stream(), blob: async () => body };
+  if (method === 0) return { kind, bytes: size, open: async () => body.stream(), blob: async () => body };
   if (method === 8 && typeof DecompressionStream !== 'undefined') {
     const inflated = () => body.stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    return { bytes: size, open: async () => inflated(), blob: async () => new Response(inflated()).blob() };
+    return { kind, bytes: size, open: async () => inflated(), blob: async () => new Response(inflated()).blob() };
   }
   throw new Error('The game file is packed in a way this browser cannot unpack.');
 }
