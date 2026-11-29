@@ -58,7 +58,7 @@ import { Eka2l1 } from './eka2l1-client.js';
 import { NGAGE_KEYS, keyName, padName } from './games.js';
 import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
-import { PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile } from './ngage2.js';
+import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile } from './ngage2.js';
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
@@ -234,7 +234,8 @@ async function launch(app) {
   setStatus(`Starting ${app.name}…`);
   if (!(page.ended && page.ended.stopped)) page.ended = null;
   page.launched = Date.now();
-  await page.emu.call('POST', `/v1/apps/${app.uid}/launch`);
+  if (app.beside) await launchBeside(app);
+  else await page.emu.call('POST', `/v1/apps/${app.uid}/launch`);
   performance.mark('eka2l1:launched'); // read back by the diagnostics, as the mark in wireSetup
   page.app = app;
   launches += 1;
@@ -255,6 +256,21 @@ async function launch(app) {
   refreshControls();
   // After a restart in a multiplayer room: the link comes up again.
   if (page.net) page.net.release();
+}
+
+// An N-Gage 2.0 game is started as on a phone: the N-Gage application first,
+// once it says it is ready the game beside it (ngage2.js, NGAGE_APP_UID).
+// Without the application the game is started alone, as before.
+async function launchBeside(app) {
+  const started = await page.emu.request('POST', `/v1/apps/${app.beside}/launch`);
+  if (started.ok) {
+    const ready = await page.emu.request('POST', '/v1/wait', { until: 'ready', timeoutMs: 60000 });
+    if (ready.ok) {
+      await page.emu.call('POST', `/v1/apps/${app.uid}/launch`, { keep: true });
+      return;
+    }
+  }
+  await page.emu.call('POST', `/v1/apps/${app.uid}/launch`);
 }
 
 // An N-Gage 2.0 game turns the phone's screen to landscape some time after it
@@ -334,6 +350,7 @@ async function installPhoneGame(source, expected) {
   const uid = expected && expected.uid ? String(expected.uid).toLowerCase() : null;
   const app = (installed.added || []).find((item) => String(item.uid).toLowerCase() === uid) || (installed.added || [])[0];
   if (!app) throw new Error(`No game was found in the ${file.kind === 'sisx' ? 'installer' : 'N-Gage 2.0 file'}`);
+  if (file.kind === 'n-gage' && page.phone.app) app.beside = `0x${NGAGE_APP_UID.toString(16)}`;
   // A game from an installer may be for an older phone and link to a library
   // the 5320 does not have (compat.js).
   if (file.kind === 'sisx') {

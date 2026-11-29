@@ -245,13 +245,14 @@ namespace eka2l1::control {
                 }
                 if (offset.empty())
                     offset = storage({ "GET", { "v1", "log" }, { { "tail", "1" } }, {}, {} }).headers["X-Log-Offset"];
-            } else if (until != "running" && until != "exited" && until != "idle" && until != "frames" && until != "sleep")
+            } else if (until != "running" && until != "ready" && until != "exited" && until != "idle" && until != "frames" && until != "sleep")
                 throw api_error(400, "bad_request", "invalid wait condition");
             while (true) {
                 auto current = status();
                 auto state = current["session"]["state"].string();
                 auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start).count();
-                bool done = until == "running" ? state == "running" : until == "exited" ? state != "running" && state != "launching"
+                bool done = until == "running" ? state == "running" : until == "ready" ? current["session"]["ready"].boolean(false)
+                    : until == "exited"                                                 ? state != "running" && state != "launching"
                     : until == "frames"                                                 ? current["frames"].number() >= target
                     : until == "sleep"                                                  ? elapsed >= timeout
                                                                                         : false;
