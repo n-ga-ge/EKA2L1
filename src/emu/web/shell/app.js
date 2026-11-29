@@ -59,6 +59,7 @@ import { NGAGE_KEYS, keyName, padName } from './games.js';
 import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
 import { PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile } from './ngage2.js';
+import { FP1_LIBRARIES, stubLibrary } from './compat.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
@@ -319,20 +320,27 @@ async function preparePhone(load) {
   load.installed('app');
 }
 
-// Installs an N-Gage 2.0 game (a zip holding its .n-gage file, or that file)
-// on the phone and starts it.
+// Installs an N-Gage 2.0 game (a zip holding its .n-gage file, or that file,
+// or a zip holding a phone game's .sisx) on the phone and starts it.
 async function installPhoneGame(source, expected) {
   showStep(`Installing ${expected && expected.title ? expected.title : 'game'}…`);
   const file = await ngageFile(source);
   const base = expected && expected.slug ? expected.slug : 'game';
-  const installed = await installFile({ ...file, key: source.key }, `${base}.n-gage`, async (path) => {
-    const response = await page.emu.request('POST', '/v1/apps', { path, type: 'ngage2-direct' });
+  const installed = await installFile({ ...file, key: source.key }, `${base}.${file.kind}`, async (path) => {
+    const response = await page.emu.request('POST', '/v1/apps', { path, type: file.kind === 'sisx' ? 'sis' : 'ngage2-direct' });
     if (!response.ok) throw new Error(`The game could not be installed (${response.status}): ${response.text()}`);
     return response.json();
   });
   const uid = expected && expected.uid ? String(expected.uid).toLowerCase() : null;
   const app = (installed.added || []).find((item) => String(item.uid).toLowerCase() === uid) || (installed.added || [])[0];
-  if (!app) throw new Error('No game was found in the N-Gage 2.0 file');
+  if (!app) throw new Error(`No game was found in the ${file.kind === 'sisx' ? 'installer' : 'N-Gage 2.0 file'}`);
+  // A game from an installer may be for an older phone and link to a library
+  // the 5320 does not have (compat.js).
+  if (file.kind === 'sisx') {
+    for (const library of FP1_LIBRARIES) {
+      await page.emu.call('PUT', `/v1/files?path=${encodeURIComponent('E:/sys/bin/' + library.name)}`, stubLibrary(library.uid3, library.exports));
+    }
+  }
   performance.mark('eka2l1:game-installed', { detail: { frames: page.emu.frames() } }); // the count before the game draws, for diag/startup.js
   progress.load = null; // from here the status line belongs to the game
   await launch(app);

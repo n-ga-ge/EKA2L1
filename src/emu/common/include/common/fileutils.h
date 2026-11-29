@@ -131,6 +131,11 @@ namespace eka2l1::common {
      */
     void invalidate_folded_directory_indexes();
 
+    // Forget the cached listing of one directory. Its stamp is the directory's modification
+    // time in whole seconds, so a file created in the second the listing was taken would
+    // otherwise stay unfindable by a differently cased name.
+    void invalidate_folded_directory_index(const std::string &folder_path);
+
     /*! \brief Create a directory. */
     void create_directory(std::string path);
 
