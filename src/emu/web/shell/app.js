@@ -863,6 +863,25 @@ function chosenLayer() {
 // browser scale the picture a second time by a factor like 1.003 or place it
 // half a pixel off, which doubles a row of sharp pixels or blurs a filter's
 // work. With `exact` false the style sheet's way is put back.
+//
+// Chromium lays a page out in 64ths of a CSS pixel and drops what is finer,
+// so the place of the canvas is a screen pixel that is also a whole number of
+// 64ths: at a ratio of 1.25 every fourth CSS pixel, at 1.5 every second. A
+// place between them (168.4px at 1.25, 358.39 on the screen after the
+// rounding) had Chrome draw the right half of the picture one screen pixel
+// further than the left, a column twice over in the middle (a blur with a
+// smoothing filter). The size needs no such care: Chrome draws a canvas of
+// 563.2px at 1.25 on exactly 704 screen pixels. Firefox keeps 60ths and was
+// exact either way.
+const LAYOUT_UNITS = 64;
+function placeStep(ratio) {
+  for (let n = 1; n <= LAYOUT_UNITS; n++) {
+    const units = (n / ratio) * LAYOUT_UNITS;
+    if (Math.abs(units - Math.round(units)) < 1e-3) return Math.round(units) / LAYOUT_UNITS;
+  }
+  return 1 / ratio;
+}
+
 function placeCanvas(plan) {
   const style = canvas.style;
   canvas.classList.toggle('exact', plan.exact);
@@ -875,10 +894,11 @@ function placeCanvas(plan) {
   const shown = plan.shown || plan;
   const width = shown.width / ratio;
   const height = shown.height / ratio;
-  // Whole screen pixels are 1 / ratio apart. With a whole ratio the place is
-  // a whole CSS pixel too, which a browser that places elements by CSS pixels
-  // (Chromium emulating a phone's screen) needs.
-  const step = Number.isInteger(ratio) ? 1 : 1 / ratio;
+  // Whole screen pixels are 1 / ratio apart; the place is one of them that
+  // the layout can also hold (placeStep). With a whole ratio that is a whole
+  // CSS pixel, which a browser that places elements by CSS pixels (Chromium
+  // emulating a phone's screen) needs.
+  const step = placeStep(ratio);
   const snap = (edge, room, size) => Math.round((edge + (room - size) / 2) / step) * step - edge;
   style.width = `${width}px`;
   style.height = `${height}px`;
