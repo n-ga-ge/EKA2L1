@@ -17,6 +17,14 @@
 // zip of its .sisx file instead, which is installed as any SIS is
 // (POST /v1/apps { type: "sis" }): it registers its own app.
 
+// The N-Gage application, which a phone starts a game from and keeps open
+// behind it. A game connects to the application's PlayServer and starts it
+// when it is not running; its window then takes the focus from the game for a
+// moment, and some games (Tetris, Café Solitaire) handle that before they have
+// finished starting and crash. So the page starts the application first, as a
+// phone's owner does, and the game beside it (launchBeside() in app.js).
+export const NGAGE_APP_UID = 0x20003b78;
+
 // Any date before 2019 works; the tests use this one.
 export const PHONE_CLOCK_MS = Date.parse('2009-06-01T12:00:00Z');
 // An N-Gage 2.0 phone needs a memory this large (eka2l1-client.js start()).

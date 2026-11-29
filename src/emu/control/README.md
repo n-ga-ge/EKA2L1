@@ -113,6 +113,18 @@ in `added` even when it was installed before. The runtime libraries the games
 link to come from the N-Gage application's own `.sis`, which still has to be
 installed (as `sis`) first.
 
+A phone starts an N-Gage 2.0 game from the N-Gage application, which stays
+open behind it, so the game finds the application's PlayServer running. Started
+alone, the game starts PlayServer itself, whose window takes the focus from the
+game for a moment while the game is still starting (Tetris and Café Solitaire
+crash on that). The page therefore starts the application
+(`POST /v1/apps/0x20003B78/launch`), waits with `POST /v1/wait
+{"until": "ready"}` until the session's app has marked its window group ready
+(the app framework does so once the app's UI is constructed; `GET /v1/status`
+has it as `session.ready`), then starts the game with
+`POST /v1/apps/{uid}/launch {"keep": true}`, which starts an app beside the
+programs that run instead of ending the session first.
+
 `GET /v1/ngage2/games` opens Games if needed and reads its PlayServer GamesList
 catalogue. `POST /v1/ngage2/games/{uid}/launch` uses the same launch IPC as the
 Games GUI. Both endpoints keep the session attached to Games. The guest IPC

@@ -26,6 +26,7 @@
 #include <package/manager.h>
 #include <package/ngage2.h>
 #include <services/applist/applist.h>
+#include <services/ui/cap/oom_app.h>
 #include <services/window/screen.h>
 #include <services/window/window.h>
 #include <set>
@@ -200,9 +201,25 @@ namespace eka2l1::control {
             return { { "width", scr->current_mode().size.x }, { "height", scr->current_mode().size.y },
                 { "mode", int(scr->crr_mode) }, { "current", int(scr->crr_mode) }, { "modes", modes } };
         }
+        // Whether the session's app has said it is ready: the app framework
+        // marks its window group's name so once the app's UI is constructed
+        // (CEikonEnv::SetAppReady), which is how a phone's launcher knows.
+        bool app_ready(const json &session) {
+            auto *server = windows();
+            if (!server || (session["state"].string() != "running"))
+                return false;
+            const auto uid = parse_uid(session["uid"].string());
+            kernel_lock guard(sys().get_kernel_system());
+            for (const auto &info : get_akn_app_infos(server))
+                if ((info.app_uid_ == uid) && (info.flags_ & akn_running_app_info::FLAG_APP_READY))
+                    return true;
+            return false;
+        }
         json status() {
+            auto current = session_snapshot();
+            current["ready"] = app_ready(current);
             return { { "api", 1 }, { "started", true }, { "busy", false }, { "device", current_device() },
-                { "card", card() }, { "session", session_snapshot() }, { "frames", frontend.frames() },
+                { "card", card() }, { "session", current }, { "frames", frontend.frames() },
                 { "documents", frontend.documents }, { "log", frontend.log }, { "screen", screen() } };
         }
         fs::path host_path(std::string raw) {
@@ -483,7 +500,9 @@ namespace eka2l1::control {
                     require(server->get_registration(uid), "not_found", "app is not installed", 404);
                     release();
                     auto previous = session_snapshot()["state"].string();
-                    if (previous != "none" && previous != "closed")
+                    // "keep": start the app beside the programs that run, as a
+                    // phone's launcher starts a game and stays open behind it.
+                    if (previous != "none" && previous != "closed" && !body["keep"].boolean(false))
                         frontend.close();
                     {
                         std::lock_guard<std::mutex> guard(session_mutex);
