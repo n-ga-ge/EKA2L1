@@ -452,6 +452,23 @@ namespace eka2l1::common {
         folded_indexes.clear();
     }
 
+    void invalidate_folded_directory_index(const std::string &folder_path) {
+        if (folder_path.empty()) {
+            return;
+        }
+
+        // The resolver keys a directory with its trailing separator; take either spelling.
+        std::string bare = folder_path;
+        while ((bare.size() > 1) && ((bare.back() == '/') || (bare.back() == '\\'))) {
+            bare.pop_back();
+        }
+
+        const std::lock_guard<std::mutex> guard(folded_index_lock);
+        folded_indexes.erase(bare);
+        folded_indexes.erase(bare + '/');
+        folded_indexes.erase(bare + '\\');
+    }
+
     std::string find_case_sensitive_file_name(const std::string &folder_path, const std::string &insensitive_name, const file_type type) {
         const std::uint64_t stamp = directory_change_stamp(folder_path);
         const std::string folded_name = fold_file_name(insensitive_name);

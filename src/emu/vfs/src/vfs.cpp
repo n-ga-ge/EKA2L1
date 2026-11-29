@@ -359,6 +359,13 @@ namespace eka2l1 {
 
             file = common::open_c_file(common::ucs2_to_utf8(real_path).c_str(), translate_mode(mode));
 
+            if (file && (mode & WRITE_MODE)) {
+                // The open may have created the file: a cached listing of its directory
+                // taken in the same second would not have it (MLB Slam! copies its data
+                // files to C: in lower case and opens them as Players.dat).
+                common::invalidate_folded_directory_index(eka2l1::file_directory(common::ucs2_to_utf8(real_path)));
+            }
+
             // LOG_TRACE(VFS, "Open with mode: {}", cmode);
 
             if (!file) {
