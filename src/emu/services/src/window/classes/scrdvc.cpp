@@ -375,7 +375,7 @@ namespace eka2l1::epoc {
             break;
 
         case ws_sd_op_display_mode: {
-            ctx.complete(static_cast<int>(scr->disp_mode));
+            ctx.complete(static_cast<int>(scr->framebuffer_display_mode()));
             break;
         }
 

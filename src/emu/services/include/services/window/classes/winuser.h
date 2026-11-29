@@ -105,6 +105,7 @@ namespace eka2l1::epoc {
         std::uint64_t fps_count_;
 
         bool in_visibility_delay_report_;
+        bool requires_framebuffer_64k_ = false; ///< Holds the screen's frame buffer in 16-bit mode.
 
         // NOTE: If you ever want to access this and call a function that can directly affect this list elements, copy it first
         std::vector<dsa*> directs_;
