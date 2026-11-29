@@ -300,18 +300,31 @@ namespace eka2l1::epoc::adapter {
             return std::nullopt;
         }
 
-        std::int16_t min_delta = std::numeric_limits<std::int16_t>::max();
+        // CFontStore::GetNearestTypefaceFontBitmap: the tallest size that is
+        // not taller than asked for, or the smallest when every one is. (The
+        // smallest difference taken here before was a signed one, so a
+        // typeface of several sizes always answered with its smallest.)
         const loader::gdr::font_bitmap *target_bitmap = nullptr;
         std::size_t final_index = 0;
+        const loader::gdr::font_bitmap *smallest_bitmap = nullptr;
+        std::size_t smallest_index = 0;
 
-        loader::gdr::typeface face = store_.typefaces_[face_index];
+        const loader::gdr::typeface &face = store_.typefaces_[face_index];
         for (std::size_t i = 0; i < face.font_bitmaps_.size(); i++) {
-            const std::int16_t delta = (static_cast<std::int16_t>(face.font_bitmaps_[i]->header_.cell_height_in_pixels_) - static_cast<std::int16_t>(targeted_font_size));
-            if (delta < min_delta) {
+            const std::uint16_t height = face.font_bitmaps_[i]->header_.cell_height_in_pixels_;
+            if ((height <= targeted_font_size) && (!target_bitmap || (height > target_bitmap->header_.cell_height_in_pixels_))) {
                 target_bitmap = face.font_bitmaps_[i];
-                min_delta = delta;
                 final_index = i;
             }
+            if (!smallest_bitmap || (height < smallest_bitmap->header_.cell_height_in_pixels_)) {
+                smallest_bitmap = face.font_bitmaps_[i];
+                smallest_index = i;
+            }
+        }
+
+        if (!target_bitmap) {
+            target_bitmap = smallest_bitmap;
+            final_index = smallest_index;
         }
 
         if (target_bitmap == nullptr) {

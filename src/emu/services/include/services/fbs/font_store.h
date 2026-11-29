@@ -67,6 +67,7 @@ namespace eka2l1::epoc {
         // add_linked_font.
         std::size_t linked_font_count_ = 0;
 
+
     protected:
         void folder_change_callback(const std::u16string &path, int action);
 
@@ -110,6 +111,8 @@ namespace eka2l1::epoc {
         void attach_user_font_fallbacks();
 
         open_font_info *seek_the_open_font(epoc::font_spec_base &spec);
+        open_font_info *nearest_bitmap_typeface(epoc::font_spec_base &spec);
+        open_font_info *nearest_by_similarity(epoc::font_spec_base &spec);
         open_font_info *seek_the_font_by_uid(const epoc::uid the_uid, epoc::open_font_metrics &target_metric, std::uint32_t *metric_identifier = nullptr);
         epoc::typeface_support *get_typeface_support(const std::uint32_t index);
 

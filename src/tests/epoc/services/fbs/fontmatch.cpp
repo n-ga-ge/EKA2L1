@@ -19,6 +19,7 @@
 
 #include <catch2/catch.hpp>
 
+#include <services/fbs/adapter/gdr_font_adapter.h>
 #include <services/fbs/font_store.h>
 #include <algorithm>
 #include <fstream>
@@ -149,6 +150,91 @@ TEST_CASE("bitmap_font_fallback_preserves_symbol_and_monospace_flags", "fbs") {
     spec.tf.name.assign(nullptr, u"Calculator");
     spec.tf.flags = 0;
     REQUIRE(store.seek_the_open_font(spec) == symbol);
+}
+
+namespace {
+    struct sized_face {
+        std::string name;
+        std::vector<std::uint8_t> heights;
+    };
+
+    // A font store file (fnttran 40) whose typefaces have bitmaps of the
+    // given cell heights, every one proportional and without characters.
+    std::vector<std::uint8_t> sized_typeface_store(const std::vector<sized_face> &faces) {
+        std::vector<std::uint8_t> data;
+        auto word = [&](std::uint32_t value) {
+            for (int i = 0; i < 4; ++i) data.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
+        };
+        for (std::uint32_t value : {0x10000037U, 0x10000039U, 0U, 0x47393853U, 0U, 40U, 0U, 0U, 0U, 0U}) word(value);
+
+        std::uint32_t bitmaps = 0;
+        for (const auto &face : faces) bitmaps += static_cast<std::uint32_t>(face.heights.size());
+        word(bitmaps);
+        std::uint32_t uid = 0x10000100;
+        for (const auto &face : faces) {
+            for (const std::uint8_t height : face.heights) {
+                word(uid++);
+                // posture, stroke weight, proportional, cell height, ascent, widths
+                data.insert(data.end(), { 0, 0, 1, height, static_cast<std::uint8_t>(height - 2), 8, 8 });
+                word(0); // bitmap encoding
+                word(0); // code sections
+            }
+        }
+
+        word(static_cast<std::uint32_t>(faces.size()));
+        uid = 0x10000100;
+        for (const auto &face : faces) {
+            data.push_back(static_cast<std::uint8_t>(face.name.size() << 2));
+            data.insert(data.end(), face.name.begin(), face.name.end());
+            data.push_back(epoc::typeface_info::tf_propotional);
+            word(static_cast<std::uint32_t>(face.heights.size()));
+            for (std::size_t i = 0; i < face.heights.size(); i++) {
+                word(uid++);
+                data.push_back(1); // width factor
+                data.push_back(1); // height factor
+            }
+        }
+        return data;
+    }
+}
+
+TEST_CASE("bitmap_font_fallback_does_not_choose_the_typeface_by_height", "fbs") {
+    // Shadowkey asks for "Swiss", which an N-Gage does not have, at 213
+    // pixels. The phone's font store takes the first typeface whose flags
+    // will do and only then a size; ranked by height, the request went to the
+    // tallest face there was, and the game's lines clipped its glyphs away.
+    auto data = sized_typeface_store({ { "LatinBold12", { 12 } }, { "Digits30", { 30 } } });
+    epoc::font_store store(nullptr);
+    REQUIRE(store.add_fonts(data, epoc::adapter::font_file_adapter_kind::gdr));
+
+    auto spec = make_spec(u"Swiss", 213, epoc::font_style_base::bold, 0);
+    auto *found = store.seek_the_open_font(spec);
+    REQUIRE(found != nullptr);
+    REQUIRE(found->family == u"LatinBold12");
+
+    // A name the store has still wins, whatever its style.
+    spec.tf.name.assign(nullptr, u"Digits30");
+    found = store.seek_the_open_font(spec);
+    REQUIRE(found != nullptr);
+    REQUIRE(found->family == u"Digits30");
+}
+
+TEST_CASE("bitmap_font_size_is_the_tallest_that_fits", "fbs") {
+    auto data = sized_typeface_store({ { "Swiss", { 17, 12, 30 } } });
+    epoc::adapter::gdr_font_file_adapter adapter(data);
+    REQUIRE(adapter.is_valid());
+
+    std::uint32_t identifier = 0;
+    auto metrics = adapter.get_nearest_supported_metric(0, 20, &identifier, true);
+    REQUIRE(metrics.has_value());
+    REQUIRE(metrics->max_height == 17);
+
+    metrics = adapter.get_nearest_supported_metric(0, 30, &identifier, true);
+    REQUIRE(metrics->max_height == 30);
+
+    // Smaller than every size: the smallest.
+    metrics = adapter.get_nearest_supported_metric(0, 8, &identifier, true);
+    REQUIRE(metrics->max_height == 12);
 }
 
 TEST_CASE("freetype_rejects_compacted_truetype_glyph_tables", "fbs") {
