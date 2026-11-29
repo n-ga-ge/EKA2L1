@@ -136,6 +136,10 @@ namespace eka2l1::epoc {
 
         set_visible(false);
 
+        if (requires_framebuffer_64k_ && scr) {
+            scr->deref_framebuffer_64k();
+        }
+
         remove_from_sibling_list();
 
         if (scr) {
@@ -962,6 +966,19 @@ namespace eka2l1::epoc {
                 dmode = *reinterpret_cast<epoc::display_mode *>(cmd.data_ptr);
                 if (epoc::get_num_colors_from_display_mode(dmode) > epoc::get_num_colors_from_display_mode(scr->disp_mode)) {
                     dmode = scr->disp_mode;
+                }
+
+                // A window that requires EColor64K gets it, and the screen's frame buffer
+                // follows (N-Gage 2.0's back buffer copies 16-bit rows into it when told so).
+                const bool requires_64k = (dmode == epoc::display_mode::color64k)
+                    && scr->can_switch_framebuffer_to_64k(client->get_ws().get_kernel_system());
+                if (requires_64k != requires_framebuffer_64k_) {
+                    requires_framebuffer_64k_ = requires_64k;
+                    if (requires_64k) {
+                        scr->ref_framebuffer_64k();
+                    } else {
+                        scr->deref_framebuffer_64k();
+                    }
                 }
             }
             ctx.complete(static_cast<int>(dmode));

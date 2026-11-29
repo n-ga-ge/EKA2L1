@@ -180,7 +180,7 @@ namespace eka2l1::epoc {
         }
 
         void get_video_info_from_scr_object(epoc::screen *scr, const epoc::display_mode &mode, epoc::video_info_v1 &info) {
-            if (mode != scr->disp_mode) {
+            if ((mode != scr->disp_mode) && (mode != scr->framebuffer_display_mode())) {
                 LOG_WARN(SYSTEM, "Trying to get video info with a different display mode {}", static_cast<int>(mode));
             }
 
@@ -236,7 +236,7 @@ namespace eka2l1::epoc {
                 return epoc::error_not_found;
             }
 
-            get_video_info_from_scr_object(scr, scr->disp_mode, *info_ptr);
+            get_video_info_from_scr_object(scr, scr->framebuffer_display_mode(), *info_ptr);
             return 0;
         }
 
@@ -266,7 +266,7 @@ namespace eka2l1::epoc {
                 return epoc::error_not_found;
             }
 
-            *a1 = get_num_colors_from_display_mode(scr->disp_mode);
+            *a1 = get_num_colors_from_display_mode(scr->framebuffer_display_mode());
             return 0;
         }
 
@@ -279,7 +279,7 @@ namespace eka2l1::epoc {
                 return epoc::error_not_found;
             }
 
-            *a1 = static_cast<int>(scr->disp_mode);
+            *a1 = static_cast<int>(scr->framebuffer_display_mode());
             return 0;
         }
 

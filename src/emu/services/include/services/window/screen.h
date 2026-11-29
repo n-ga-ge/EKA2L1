@@ -172,6 +172,7 @@ namespace eka2l1::epoc {
         std::uint32_t flags_ = 0;
         std::uint32_t min_row_pixels_ = 0;
         std::int32_t active_dsa_count_ = 0;
+        std::int32_t framebuffer_64k_requests_ = 0;
 
         bool sync_screen_buffer = false;
 
@@ -413,6 +414,15 @@ namespace eka2l1::epoc {
         }
 
         void need_update_visible_regions(const bool value);
+
+        // An S60 3rd Edition phone (EKA2, before 5th Edition and NGA) puts its 32-bit panel in
+        // 16-bit mode while a window requires EColor64K. The panel keeps its line length.
+        bool can_switch_framebuffer_to_64k(const kernel_system *kern) const;
+        void ref_framebuffer_64k();
+        void deref_framebuffer_64k();
+
+        // What the frame buffer holds: the mode the HAL and the screen device report.
+        epoc::display_mode framebuffer_display_mode() const;
 
         void ref_dsa_usage();
         void deref_dsa_usage();

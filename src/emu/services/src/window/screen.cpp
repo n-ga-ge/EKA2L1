@@ -207,7 +207,7 @@ namespace eka2l1::epoc {
     }
 
     void screen::reset_framebuffer_tracking() {
-        dsa_disp_mode = dsa_disp_mode_initial;
+        dsa_disp_mode = framebuffer_64k_requests_ ? display_mode::color64k : dsa_disp_mode_initial;
         if (!screen_buffer_chunk) {
             return;
         }
@@ -276,9 +276,13 @@ namespace eka2l1::epoc {
         const std::size_t framebuffer_pitch = screen_buffer_byte_width(framebuffer_mode);
         const std::size_t screen_pitch = common::max(framebuffer_pitch, tight_screen_pitch);
         const std::size_t buffer_size = screen_pitch * mode_info.size.y;
-        const std::size_t pixels_per_line = (screen_pitch != tight_screen_pitch)
+        std::size_t pixels_per_line = (screen_pitch != tight_screen_pitch)
             ? screen_pitch / sizeof(std::uint32_t)
             : 0;
+        if ((bits_per_pixel == 16) && (framebuffer_pitch > epoc::get_byte_width(screen_size.x, 16))) {
+            // 16-bit pixels in a panel that keeps its 32-bit line length.
+            pixels_per_line = framebuffer_pitch / sizeof(std::uint16_t);
+        }
 
         std::unique_lock<std::mutex> guard(screen_mutex);
 
@@ -1002,7 +1006,11 @@ namespace eka2l1::epoc {
         // The buffer is laid out for the mode currently displayed, not for the panel's
         // native orientation, so a rotated mode gets its own row length.
         const std::uint32_t row_pixels = common::max<std::uint32_t>(current_mode().size.x, min_row_pixels_);
-        const std::uint32_t tight_pitch = epoc::get_byte_width(row_pixels, bits_per_pixel);
+        std::uint32_t tight_pitch = epoc::get_byte_width(row_pixels, bits_per_pixel);
+        if (framebuffer_64k_requests_) {
+            // The panel in 16-bit mode keeps the line length of its own mode.
+            tight_pitch = common::max<std::uint32_t>(tight_pitch, epoc::get_byte_width(row_pixels, epoc::get_bpp_from_display_mode(disp_mode)));
+        }
 
         // ScreenPlay phones expose their 32-bit display framebuffer with a
         // 64-byte-aligned pitch. Keep older bitmap-screen architectures on
@@ -1093,6 +1101,37 @@ namespace eka2l1::epoc {
 
     void screen::deref_dsa_usage() {
         active_dsa_count_--;
+    }
+
+    bool screen::can_switch_framebuffer_to_64k(const kernel_system *kern) const {
+        // Older phones are handled by the narrow-write detection, 5th Edition ignores a
+        // window's required mode, and an NGA phone composes surfaces instead.
+        return kern && !kern->is_eka1() && (kern->get_epoc_version() < epocver::epoc94)
+            && !is_screenplay_architecture() && (epoc::get_bpp_from_display_mode(disp_mode) == 32);
+    }
+
+    void screen::ref_framebuffer_64k() {
+        if (framebuffer_64k_requests_++ == 0) {
+            LOG_INFO(SERVICE_WINDOW, "Screen {} frame buffer now in 16-bit mode (a window requires EColor64K)", number);
+            reset_framebuffer_tracking();
+            if (direct_framebuffer_mapped) {
+                direct_framebuffer.invalidate();
+            }
+        }
+    }
+
+    void screen::deref_framebuffer_64k() {
+        if (framebuffer_64k_requests_ && (--framebuffer_64k_requests_ == 0)) {
+            LOG_INFO(SERVICE_WINDOW, "Screen {} frame buffer back in its own mode", number);
+            reset_framebuffer_tracking();
+            if (direct_framebuffer_mapped) {
+                direct_framebuffer.invalidate();
+            }
+        }
+    }
+
+    epoc::display_mode screen::framebuffer_display_mode() const {
+        return framebuffer_64k_requests_ ? display_mode::color64k : disp_mode;
     }
 
     void screen::need_update_visible_regions(const bool value) {
