@@ -24,6 +24,7 @@
 #include <services/fbs/fbs.h>
 #include <services/fbs/linked_font_config.h>
 
+#include <common/algorithm.h>
 #include <common/buffer.h>
 #include <common/cvt.h>
 #include <common/fileutils.h>
@@ -31,10 +32,15 @@
 #include <common/path.h>
 #include <common/vecx.h>
 
+#include <kernel/kernel.h>
+#include <loader/rom.h>
 #include <system/epoc.h>
 #include <vfs/vfs.h>
 
 #include <utils/err.h>
+
+#include <algorithm>
+#include <limits>
 
 namespace eka2l1::epoc {
     void open_font_glyph_offset_array::init(fbscli *cli, const std::int32_t count) {
@@ -663,6 +669,23 @@ namespace eka2l1 {
             font->guest_font_offset = serv->host_ptr_to_guest_shared_offset(bmpfont);
         }
 
+#ifdef EKA2L1_FONT_AUDIT
+        {
+            // What the ranking by similarity alone would have answered (the
+            // font server before bitmap stores followed GetNearestTypeface).
+            const std::u16string wanted = spec.tf.name.to_std_string(nullptr);
+            const bool exact = (common::compare_ignore_case(ofi_suit->face_attrib.name.to_std_string(nullptr), wanted) == 0)
+                && (static_cast<bool>(ofi_suit->face_attrib.style & epoc::open_font_face_attrib::bold) == static_cast<bool>(spec.style.flags & epoc::font_style_base::bold))
+                && (static_cast<bool>(ofi_suit->face_attrib.style & epoc::open_font_face_attrib::italic) == static_cast<bool>(spec.style.flags & epoc::font_style_base::italic));
+            epoc::open_font_info *legacy = exact ? ofi_suit : serv->persistent_font_store.nearest_by_similarity(spec);
+            const std::string now_name = common::ucs2_to_utf8(ofi_suit->face_attrib.name.to_std_string(nullptr));
+            const std::string old_name = legacy ? common::ucs2_to_utf8(legacy->face_attrib.name.to_std_string(nullptr)) : std::string("-");
+            LOG_WARN(SERVICE_FBS, "FONTAUDIT op={} want='{}' h={} style={:x} tf={:x} -> '{}' {}px (old '{}') {}", ctx->msg->function,
+                common::ucs2_to_utf8(wanted), spec.height, spec.style.flags, spec.tf.flags, now_name,
+                font->of_info.metrics.max_height, old_name, (now_name == old_name) ? "same" : "CHANGED");
+        }
+#endif
+
         write_font_handle(ctx, font, 1);
     }
 
@@ -1129,8 +1152,38 @@ namespace eka2l1 {
     }
 
     void fbs_server::load_fonts_from_directory(eka2l1::io_system *io, eka2l1::directory *folder) {
+        std::vector<entry_info> entries;
         while (auto entry = folder->get_next_entry()) {
-            add_single_font(io, common::utf8_to_ucs2(entry->full_path));
+            entries.push_back(std::move(entry.value()));
+        }
+
+        // The order matters to a bitmap font store: a request for a typeface
+        // the phone does not have gets the first one loaded
+        // (font_store::nearest_bitmap_typeface). The font server on an EKA1
+        // phone loads its fonts in the order its ROM lists them, and the ROM
+        // lays the files out in that same order, while the host lists a folder
+        // in an order of its own. So files the ROM has come first, by their
+        // place in it, and the others by name.
+        loader::rom *rom = kern->is_eka1() ? kern->get_rom_info() : nullptr;
+        const auto rom_address = [rom](const entry_info &entry) -> std::uint32_t {
+            if (!rom || (common::lowercase_string(entry.full_path.substr(0, 1)) != "z")) {
+                return std::numeric_limits<std::uint32_t>::max();
+            }
+            const std::optional<loader::rom_entry> in_rom = rom->burn_tree_find_entry(entry.full_path);
+            return in_rom ? in_rom->address_lin : std::numeric_limits<std::uint32_t>::max();
+        };
+
+        std::stable_sort(entries.begin(), entries.end(), [&](const entry_info &lhs, const entry_info &rhs) {
+            const std::uint32_t lhs_address = rom_address(lhs);
+            const std::uint32_t rhs_address = rom_address(rhs);
+            if (lhs_address != rhs_address) {
+                return lhs_address < rhs_address;
+            }
+            return common::compare_ignore_case(common::utf8_to_ucs2(lhs.name), common::utf8_to_ucs2(rhs.name)) < 0;
+        });
+
+        for (const auto &entry : entries) {
+            add_single_font(io, common::utf8_to_ucs2(entry.full_path));
         }
     }
 

@@ -20,6 +20,10 @@
 #include <services/fbs/adapter/linked_font_adapter.h>
 #include <services/fbs/font_store.h>
 
+#include <common/algorithm.h>
+
+#include <algorithm>
+
 namespace eka2l1::epoc {
     static void fill_typeface_flags(const open_font_face_attrib &attrib, epoc::typeface_info &info) {
         if (attrib.style & epoc::open_font_face_attrib::serif) {
@@ -351,6 +355,71 @@ namespace eka2l1::epoc {
         return score;
     }
 
+    // CFontStore::GetNearestTypeface (fntstore/src/FNTSTORE.CPP): the typeface
+    // of that name, whatever its style (bold and italic are drawn
+    // algorithmically); else the first that is not a symbol face and has the
+    // proportional and serif flags asked for; else the first with the
+    // proportional flag; else the first that is not a symbol face. A request
+    // for a symbol face takes the first symbol face. Failing all, the first.
+    // "First" is the order the font files were loaded in (load_fonts).
+    open_font_info *font_store::nearest_bitmap_typeface(epoc::font_spec_base &spec) {
+        const std::u16string wanted_name = spec.tf.name.to_std_string(nullptr);
+        const std::uint32_t flags = spec.tf.flags;
+        const bool want_symbol = (flags & typeface_info::tf_symbol);
+        const bool want_proportional = (flags & typeface_info::tf_propotional);
+        const bool want_serif = (flags & typeface_info::tf_serif);
+
+        const auto symbol = [](const open_font_info &info) {
+            return static_cast<bool>(info.face_attrib.style & open_font_face_attrib::symbol);
+        };
+        const auto proportional = [](const open_font_info &info) {
+            return !(info.face_attrib.style & open_font_face_attrib::mono_width);
+        };
+        const auto serif = [](const open_font_info &info) {
+            return static_cast<bool>(info.face_attrib.style & open_font_face_attrib::serif);
+        };
+        const auto first = [this](auto &&matches) -> open_font_info * {
+            for (auto &info : open_font_store) {
+                if (matches(info)) {
+                    return &info;
+                }
+            }
+            return nullptr;
+        };
+
+        open_font_info *found = nullptr;
+
+        if (!wanted_name.empty()) {
+            found = first([&](open_font_info &info) {
+                return common::compare_ignore_case(info.face_attrib.name.to_std_string(nullptr), wanted_name) == 0;
+            });
+        }
+
+        if (!found && want_symbol) {
+            found = first(symbol);
+        }
+
+        if (!found && !want_symbol) {
+            found = first([&](const open_font_info &info) {
+                return !symbol(info) && (proportional(info) == want_proportional) && (serif(info) == want_serif);
+            });
+        }
+
+        if (!found && !want_symbol) {
+            found = first([&](const open_font_info &info) {
+                return !symbol(info) && (proportional(info) == want_proportional);
+            });
+        }
+
+        if (!found && !want_symbol) {
+            found = first([&](const open_font_info &info) {
+                return !symbol(info);
+            });
+        }
+
+        return found ? found : &open_font_store.front();
+    }
+
     // CFontStore::GetNearestFontToDesignHeightInPixels tries the requested name
     // first (GetNearestOpenFontInPixelsByFontName) and only ranks candidates
     // when that finds nothing (GetNearestOpenFontInPixelsBySimilarity).
@@ -380,6 +449,29 @@ namespace eka2l1::epoc {
             }
         }
 
+        // A store of bitmap typefaces only (an N-Gage, and the other phones
+        // without a font rasterizer) answers the way CFontStore does for
+        // bitmap fonts: GetNearestTypeface chooses the typeface, and only then
+        // GetNearestTypefaceFontBitmap the size within it. The height never
+        // chooses the typeface: ranking by it answered Shadowkey's request for
+        // "Swiss" at 213 pixels (a height in twips, given as pixels) with the
+        // 30-pixel digits face, whose glyphs the game's 13-pixel lines clipped
+        // away. The phone gives it its first Latin face.
+        const bool bitmap_only = !open_font_store.empty()
+            && std::none_of(open_font_store.begin(), open_font_store.end(), [](const open_font_info &info) {
+                   return info.adapter->vectorizable();
+               });
+
+        if (bitmap_only) {
+            return nearest_bitmap_typeface(spec);
+        }
+
+        return nearest_by_similarity(spec);
+    }
+
+    // CFontStore::GetNearestOpenFontInPixelsBySimilarity: every face ranked
+    // by match_font_spec, the height included.
+    open_font_info *font_store::nearest_by_similarity(epoc::font_spec_base &spec) {
         open_font_info *best = nullptr;
         int best_score = 0;
         std::uint32_t best_extent = 0;
@@ -418,7 +510,6 @@ namespace eka2l1::epoc {
                 best_symbol_match = symbol_match;
             }
         }
-
 
         return best;
     }
