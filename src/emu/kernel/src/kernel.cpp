@@ -1685,4 +1685,22 @@ namespace eka2l1 {
     void kernel_system::reset_inactivity_time() {
         inactivity_starts_ = timing_->microseconds();
     }
+
+    bool kernel_system::guest_idle() {
+        for (const auto &obj : threads_) {
+            switch (reinterpret_cast<kernel::thread *>(obj.get())->current_state()) {
+            case kernel::thread_state::run:
+            case kernel::thread_state::ready:
+            case kernel::thread_state::hold_mutex_pending:
+            case kernel::thread_state::wait_dfc:
+            case kernel::thread_state::wait_hle:
+                return false;
+
+            default:
+                break;
+            }
+        }
+
+        return true;
+    }
 }

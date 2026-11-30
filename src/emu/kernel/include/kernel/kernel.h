@@ -337,6 +337,7 @@ namespace eka2l1 {
         int realtime_ipc_signal_evt_;
 
         mutable std::atomic<kernel::uid> uid_counter_;
+        std::atomic<std::uint64_t> executed_ticks_{ 0 }; ///< Guest instructions run by every thread.
         void *rom_map_;
         std::size_t rom_map_size_;
 
@@ -401,6 +402,20 @@ namespace eka2l1 {
         void cpu_exception_thread_handle(arm::core *core);
 
     public:
+        /// Guest instructions executed by all threads since the kernel was made: how much
+        /// work the emulated processor has done, whatever the host's speed.
+        std::uint64_t executed_ticks() const {
+            return executed_ticks_.load(std::memory_order_relaxed);
+        }
+
+        void add_executed_ticks(const std::uint64_t count) {
+            executed_ticks_.fetch_add(count, std::memory_order_relaxed);
+        }
+
+        /// No guest thread can run or waits for the host: the emulated phone has nothing to do
+        /// until a timer or an event wakes it. Call with the kernel locked.
+        bool guest_idle();
+
         explicit kernel_system(system *esys, ntimer *timing, io_system *io_sys, config::state *conf,
             config::app_settings *settings, loader::rom *rom_info, arm::core *cpu, disasm *diassembler);
 

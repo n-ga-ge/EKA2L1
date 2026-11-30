@@ -2579,6 +2579,12 @@ namespace eka2l1 {
                     const std::lock_guard<kernel_system> kern_guard(*kern);
                     const std::lock_guard<std::mutex> guard(cv->scr->screen_mutex);
 
+                    if (!cv->visibility_report_due()) {
+                        kern->get_ntimer()->schedule_event(epoc::WS_DELIVER_REPORT_VISIBILITY_RECHECK_DELAY,
+                            deliver_report_visibility_evt_, userdata);
+                        return;
+                    }
+
                     if (cv->scr->need_update_visible_regions()) {
                         cv->scr->recalculate_visible_regions();
                     }

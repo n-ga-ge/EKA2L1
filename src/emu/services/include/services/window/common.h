@@ -681,6 +681,19 @@ namespace eka2l1::epoc {
     static constexpr std::uint64_t WS_DEFAULT_KEYBOARD_REPEAT_NEXT_DELAY = 100000;
     static constexpr std::uint64_t WS_DELIVER_REPORT_VISIBILITY_INIT_DELAY = 400000;
 
+    // The delay above was found on a computer that runs the guest about as fast as a phone. One
+    // that runs it more slowly gets less of the guest's work done in that time, and the report then
+    // reaches a Digital Chocolate N-Gage 2.0 game in the middle of its display setup, before the
+    // object its handler uses exists (Cafe Solitaire 12-Pack read address 0 on a slow computer).
+    // So the delay counts the phone's time, not the host's: the report goes once the emulated
+    // processor has run INIT_TICKS instructions since the events were enabled (that game's setup
+    // is about 6 million in all threads, done in the 400 ms at full speed), or once the phone has
+    // been idle for the initial delay in all, nothing having run between two looks and no thread
+    // being able to run or waiting for the host. Time the host spends without running the guest
+    // does not count. Looked at every RECHECK_DELAY after the initial delay.
+    static constexpr std::uint64_t WS_DELIVER_REPORT_VISIBILITY_INIT_TICKS = 20000000;
+    static constexpr std::uint64_t WS_DELIVER_REPORT_VISIBILITY_RECHECK_DELAY = 100000;
+
     key_code map_scancode_to_keycode(std_scan_code scan_code);
     std_scan_code post_processing_scancode(std_scan_code input_code, int ui_rotation);
 
