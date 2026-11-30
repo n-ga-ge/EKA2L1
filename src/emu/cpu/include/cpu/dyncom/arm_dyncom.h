@@ -8,6 +8,8 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <cpu/12l1r/tlb.h>
@@ -37,6 +39,22 @@ namespace eka2l1::arm {
         std::atomic<bool> hooks_pending_{ false };
 
         void apply_pending_hooks();
+
+#if EKA2L1_DYNCOM_WASMJIT
+        // Code changes told from another thread than the one that runs the
+        // core (a game patch's breakpoint written while the control thread
+        // starts the game) wait for that thread's next run(): the translation
+        // buffer and the recompiler's function table are that thread's, and
+        // throwing either away under it broke the code it was running.
+        std::mutex imb_lock_;
+        std::vector<std::pair<address, std::size_t>> imb_wanted_;
+        bool imb_all_wanted_ = false;
+        std::atomic<bool> imb_pending_{ false };
+        std::atomic<std::thread::id> run_thread_{};
+
+        bool defer_code_change(address addr, std::size_t size, bool all);
+        void apply_pending_code_changes();
+#endif
 
         // True once the scheduler starts feeding us asids (primary core). While
         // false (e.g. the dyncom interpreter embedded in another backend as a

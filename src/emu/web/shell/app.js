@@ -58,7 +58,7 @@ import { Eka2l1 } from './eka2l1-client.js';
 import { NGAGE_KEYS, keyName, padName } from './games.js';
 import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
-import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile } from './ngage2.js';
+import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside } from './ngage2.js';
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
@@ -350,7 +350,7 @@ async function installPhoneGame(source, expected) {
   const uid = expected && expected.uid ? String(expected.uid).toLowerCase() : null;
   const app = (installed.added || []).find((item) => String(item.uid).toLowerCase() === uid) || (installed.added || [])[0];
   if (!app) throw new Error(`No game was found in the ${file.kind === 'sisx' ? 'installer' : 'N-Gage 2.0 file'}`);
-  if (file.kind === 'n-gage' && page.phone.app) app.beside = `0x${NGAGE_APP_UID.toString(16)}`;
+  if (file.kind === 'n-gage' && page.phone.app && startsBeside(app.uid)) app.beside = `0x${NGAGE_APP_UID.toString(16)}`;
   // A game from an installer may be for an older phone and link to a library
   // the 5320 does not have (compat.js).
   if (file.kind === 'sisx') {
