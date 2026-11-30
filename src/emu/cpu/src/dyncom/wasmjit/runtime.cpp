@@ -671,19 +671,20 @@ namespace eka2l1::arm::wasmjit {
         }
     }
 
-    void forget_code(ARMul_State *cpu, const std::uint32_t address, const std::uint32_t size) {
+    bool forget_code(ARMul_State *cpu, const std::uint32_t address, const std::uint32_t size) {
         const std::uint32_t first_page = address >> 12;
         const std::uint32_t last_page = (address + (size ? size : 1) - 1) >> 12;
         const std::uint64_t end = static_cast<std::uint64_t>(address) + size;
         state *j = cpu->jit_state;
         if (!j) {
-            return;
+            return true;
         }
         // The function table is the owning thread's, and the functions of an
         // earlier generation are all thrown away anyway (sync): either way
-        // the generation change that follows does it all.
+        // the generation change that follows does it all, and the blocks
+        // must all go with them.
         if (!pthread_equal(j->owner, pthread_self()) || j->gen != cpu->trans_gen) {
-            return;
+            return false;
         }
 
         std::vector<std::uint32_t> slots;
@@ -743,6 +744,7 @@ namespace eka2l1::arm::wasmjit {
 
         // The interpreter moves its generation on next: that is this, seen.
         j->gen = cpu->trans_gen + 1;
+        return true;
     }
 
     namespace {

@@ -168,8 +168,12 @@ namespace eka2l1::arm::wasmjit {
     // function made from an instruction there goes, the rest stays, and the
     // generation the interpreter is about to move on by one is taken as
     // seen. Called before the interpreter forgets its blocks in those pages
-    // and moves its generation on.
-    void forget_code(ARMul_State *cpu, std::uint32_t address, std::uint32_t size);
+    // and moves its generation on. False when it could not (called from
+    // another thread than the one that compiled, or with every function about
+    // to be thrown away already): the next generation then throws all of them
+    // away, and the caller must forget every block as well, or the blocks it
+    // keeps go on pointing at functions that are gone.
+    bool forget_code(ARMul_State *cpu, std::uint32_t address, std::uint32_t size);
 
     // The interpreter's data TLB changed: a page was put in, one was taken
     // out, or all were. The recompiler keeps a table of its own of the pages
