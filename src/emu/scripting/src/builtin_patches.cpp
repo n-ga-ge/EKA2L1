@@ -165,6 +165,18 @@ namespace eka2l1::manager {
         scripting::write_byte(scripting::cpu::get_register(0) + 0xB4, 0);
     }
 
+    // --- Pro Series Golf (N-Gage 2.0) heap fix ---
+    // Each time a golfer comes up the game prints ctime()'s text and then
+    // free()s it. Open C's ctime() returns one buffer per thread, made on the
+    // heap once and reused, so the freed cell is written again by the next
+    // ctime(), whatever owns it by then (the course's sky list came back empty
+    // and the first hole crashed in wcsncpy), and the second golfer frees it a
+    // second time (panic USER 44). Leave the buffer to libc: the free() is
+    // given a null pointer, which it ignores.
+    static void psgolf_keep_ctime_text() {
+        scripting::cpu::set_register(0, 0);
+    }
+
     static void worms_mask_clock() {
         scripting::get_current_instance()->get_kernel_system()->crr_process()->set_tick_count_mask(~1U);
     }
@@ -247,6 +259,8 @@ namespace eka2l1::manager {
         register_breakpoint("cboxapp_0x20041fae.exe", 0x1D44F, 0, 0x20041FAE, 0xCB7985E9, wave_skip_zero_fire_period);
 
         register_breakpoint("pottery.exe", 0x187410, 0, 0x20042DDE, 0x58A29E91, pottery_clear_device_close_flag);
+
+        register_breakpoint("psgolf.exe", 0x69084, 0, 0x2000AFBA, 0x44324243, psgolf_keep_ctime_text);
 
         register_breakpoint("mophun.dll", 0x10011B74, 0x101FD3F3, 0, 0x086E4D44, worms_mask_clock);
 
