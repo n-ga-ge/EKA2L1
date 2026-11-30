@@ -105,6 +105,10 @@ namespace eka2l1::epoc {
         std::uint64_t fps_count_;
 
         bool in_visibility_delay_report_;
+        std::uint64_t visibility_report_from_ticks_; ///< Guest instructions executed when the events were enabled.
+        std::uint64_t visibility_report_seen_ticks_; ///< The same, at the last look.
+        std::uint64_t visibility_report_idle_; ///< Microseconds the phone was idle between looks since then.
+        bool visibility_report_looked_; ///< Whether it has been looked at once.
         bool requires_framebuffer_64k_ = false; ///< Holds the screen's frame buffer in 16-bit mode.
 
         // NOTE: If you ever want to access this and call a function that can directly affect this list elements, copy it first
@@ -165,6 +169,13 @@ namespace eka2l1::epoc {
         void set_extent(const eka2l1::vec2 &top, const eka2l1::vec2 &size);
         void recalculate_absolute_position(const eka2l1::vec2 &diff);
         void report_visiblity_change(const bool forced = false);
+
+        /**
+         * @brief Whether the first visibility report, delayed since the events were enabled,
+         *        may go now: the guest has done enough work since (WS_DELIVER_REPORT_VISIBILITY_INIT_TICKS),
+         *        or has been idle long enough. Called once per look, with the kernel locked.
+         */
+        bool visibility_report_due();
 
         bool is_visible() const;
         bool is_translucent() const;

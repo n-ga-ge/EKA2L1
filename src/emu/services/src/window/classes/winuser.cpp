@@ -86,7 +86,11 @@ namespace eka2l1::epoc {
         , last_draw_(0)
         , last_fps_sync_(0)
         , fps_count_(0)
-        , in_visibility_delay_report_(false) {
+        , in_visibility_delay_report_(false)
+        , visibility_report_from_ticks_(0)
+        , visibility_report_seen_ticks_(0)
+        , visibility_report_idle_(0)
+        , visibility_report_looked_(false) {
         set_initial_state();
 
         abs_rect.top = reinterpret_cast<canvas_interface *>(parent)->absolute_position();
@@ -396,6 +400,24 @@ namespace eka2l1::epoc {
         }
 
         return abs_rect.size;
+    }
+
+    bool canvas_base::visibility_report_due() {
+        kernel_system *kern = client->get_ws().get_kernel_system();
+        const std::uint64_t ticks = kern->executed_ticks();
+
+        // Nothing ran since the last look (the first one comes after the initial delay, every
+        // later one after the recheck delay), and nothing can: the phone was idle all that time.
+        if ((ticks == visibility_report_seen_ticks_) && kern->guest_idle()) {
+            visibility_report_idle_ += visibility_report_looked_ ? epoc::WS_DELIVER_REPORT_VISIBILITY_RECHECK_DELAY
+                                                                 : epoc::WS_DELIVER_REPORT_VISIBILITY_INIT_DELAY;
+        }
+
+        visibility_report_looked_ = true;
+        visibility_report_seen_ticks_ = ticks;
+
+        return (ticks - visibility_report_from_ticks_ >= epoc::WS_DELIVER_REPORT_VISIBILITY_INIT_TICKS)
+            || (visibility_report_idle_ >= epoc::WS_DELIVER_REPORT_VISIBILITY_INIT_DELAY);
     }
 
     void canvas_base::report_visiblity_change(const bool forced) {
@@ -898,6 +920,11 @@ namespace eka2l1::epoc {
         // Games needed: Digitial Chocolate N-Gage 2.0 games, display ready is called when display object instance is not yet created
         if (!in_visibility_delay_report_) {
             in_visibility_delay_report_ = true;
+
+            visibility_report_from_ticks_ = client->get_ws().get_kernel_system()->executed_ticks();
+            visibility_report_seen_ticks_ = visibility_report_from_ticks_;
+            visibility_report_idle_ = 0;
+            visibility_report_looked_ = false;
 
             window_server &ws = client->get_ws();
             ntimer *timer = ws.get_ntimer();

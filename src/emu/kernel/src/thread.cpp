@@ -884,6 +884,7 @@ namespace eka2l1 {
 
         void thread::add_ticks(const int num) {
             time = common::max(0, time - num);
+            kern->add_executed_ticks(static_cast<std::uint64_t>(common::max(0, num)));
         }
 
         address thread::push_trap_frame(const address new_trap) {
