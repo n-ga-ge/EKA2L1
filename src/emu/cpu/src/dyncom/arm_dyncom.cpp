@@ -57,6 +57,10 @@ namespace eka2l1::arm {
 
     void dyncom_core::run(const std::uint32_t instruction_count) {
         apply_pending_hooks();
+#if EKA2L1_DYNCOM_WASMJIT
+        run_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        apply_pending_code_changes();
+#endif
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = instruction_count;
 
@@ -82,6 +86,10 @@ namespace eka2l1::arm {
 
     void dyncom_core::step() {
         apply_pending_hooks();
+#if EKA2L1_DYNCOM_WASMJIT
+        run_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        apply_pending_code_changes();
+#endif
         ticks_executed_ = 0;
         state_->NumInstrsToExecute = 1;
 
@@ -217,7 +225,52 @@ namespace eka2l1::arm {
 #endif
     }
 
+#if EKA2L1_DYNCOM_WASMJIT
+    bool dyncom_core::defer_code_change(const address addr, const std::size_t size, const bool all) {
+        const std::thread::id runner = run_thread_.load(std::memory_order_relaxed);
+        if (runner == std::thread::id() || runner == std::this_thread::get_id()) {
+            return false;
+        }
+        const std::lock_guard<std::mutex> guard(imb_lock_);
+        if (all) {
+            imb_all_wanted_ = true;
+            imb_wanted_.clear();
+        } else if (!imb_all_wanted_) {
+            imb_wanted_.emplace_back(addr, size);
+        }
+        imb_pending_ = true;
+        return true;
+    }
+
+    void dyncom_core::apply_pending_code_changes() {
+        if (!imb_pending_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        std::vector<std::pair<address, std::size_t>> ranges;
+        bool all = false;
+        {
+            const std::lock_guard<std::mutex> guard(imb_lock_);
+            ranges.swap(imb_wanted_);
+            all = imb_all_wanted_;
+            imb_all_wanted_ = false;
+            imb_pending_ = false;
+        }
+        if (all) {
+            clear_instruction_cache();
+            return;
+        }
+        for (const auto &[addr, size] : ranges) {
+            imb_range(addr, size);
+        }
+    }
+#endif
+
     void dyncom_core::clear_instruction_cache() {
+#if EKA2L1_DYNCOM_WASMJIT
+        if (defer_code_change(0, 0, true)) {
+            return;
+        }
+#endif
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.cache_clears.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -226,6 +279,9 @@ namespace eka2l1::arm {
 
     void dyncom_core::imb_range(address addr, std::size_t size) {
 #if EKA2L1_DYNCOM_WASMJIT
+        if (defer_code_change(addr, size, false)) {
+            return;
+        }
         // A small range forgets the blocks that start in its pages and in
         // the page before (a block may run one instruction into the next
         // page), and the compiled code made from those pages; the rest stays.
