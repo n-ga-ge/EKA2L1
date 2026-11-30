@@ -385,6 +385,13 @@ namespace eka2l1::epoc::socket {
                 ctx->complete(epoc::error_argument);
                 return;
             }
+
+            // The sender's address is written into the descriptor's data; its
+            // length must say so, or a TInetAddr made from it copies nothing
+            // and its Address() is 0. The N-Gage 2.0 SNAP client drops every
+            // datagram whose sender is not its server, so it took none.
+            ctx->set_descriptor_argument_length(1, static_cast<std::uint32_t>(
+                common::min<std::size_t>(sizeof(saddress), ctx->get_argument_max_data_size(1))));
         }
 
         if (one_or_more) {
@@ -425,6 +432,10 @@ namespace eka2l1::epoc::socket {
             return;
         }
         saddress *optional_addr = addr_des ? reinterpret_cast<saddress *>(addr_des->get_pointer_raw(requester)) : nullptr;
+        if (addr_des) {
+            // As in recv(): the length must cover the address written into it.
+            addr_des->set_length(requester, sizeof(saddress));
+        }
         if (has_addr && !optional_addr) {
             ctx->complete(epoc::error_argument);
             return;

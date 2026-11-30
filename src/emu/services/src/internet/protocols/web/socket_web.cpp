@@ -938,9 +938,9 @@ namespace eka2l1::epoc::internet::web {
         receive_.one_or_more = (flags & epoc::socket::SOCKET_FLAG_DONT_WAIT_FULL) || non_blocking_;
         receive_.done = done_callback;
 
-        if (addr) {
-            addr->family_ = epoc::socket::INVALID_FAMILY_ID;
-        }
+        // The address is written when a datagram is taken, not before: a
+        // client that asks again at once with the same address buffer (the
+        // N-Gage 2.0 SNAP library does) reads the last sender's address after.
 
         if (tcp_ && (state_ == TCP_IDLE)) {
             h.trace("recv", proto(), id_, where(), data_size, flags, epoc::error_not_ready);
