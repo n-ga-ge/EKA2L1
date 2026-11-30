@@ -871,7 +871,30 @@ namespace eka2l1::manager {
         write_breakpoint_blocks(new_friend);
     }
 
+    void scripts::register_code_patch(const std::string &lib_name, const std::uint32_t addr, const std::uint32_t uid3,
+        const std::uint32_t seghash, const std::uint32_t value) {
+        const std::lock_guard<std::mutex> guard(smutex);
+        code_patches.push_back({ common::lowercase_string(lib_name), addr, uid3, seghash, value });
+    }
+
     void scripts::handle_codeseg_loaded(const std::string &name, kernel::process *attacher, codeseg_ptr target) {
+        if (attacher && !target->is_rom()) {
+            const std::string lib_name_lower = common::lowercase_string(target->name());
+            for (const code_patch &patch : code_patches) {
+                if ((patch.lib_name_ != lib_name_lower) || ((patch.uid3_ != 0) && (std::get<2>(target->get_uids()) != patch.uid3_))
+                    || ((patch.seghash_ != 0) && (target->get_hash() != patch.seghash_))) {
+                    continue;
+                }
+                const address run_addr = target->get_code_run_addr(attacher) + (patch.addr_ - target->get_code_base());
+                std::uint32_t *word = reinterpret_cast<std::uint32_t *>(attacher->get_ptr_on_addr_space(run_addr & ~3u));
+                if (word) {
+                    *word = patch.value_;
+                    sys->get_kernel_system()->get_cpu()->imb_range(run_addr & ~3u, 4);
+                    LOG_INFO(SCRIPTING, "Code of {} patched at 0x{:X}", target->name(), run_addr);
+                }
+            }
+        }
+
         patch_library_hook(target);
         patch_unrelocated_hook(attacher ? (attacher->get_uid()) : 0, target, target->is_rom() ? 0 : (target->get_code_run_addr(attacher) - target->get_code_base()));
 
