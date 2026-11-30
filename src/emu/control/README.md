@@ -333,6 +333,11 @@ as for `/v1/net/trace`.
 | `shutdown` | the reason | 0 | 0 |
 | `page-accept`, `page-data`, `page-end`, `page-datagram`, `page-lost` | what the page handed in: accepted (1) or refused, bytes, the end of its side, a datagram, an answer for a socket that is gone |
 
+The guest's TLS (the SSL patch, `dispatch/src/tls.cpp`) is a passthrough on
+the web build (`drivers/src/network/tls_web.cpp`): a session is ready at once
+and the bytes cross unencrypted, so a service on the page for port 443 reads
+and answers plain HTTP.
+
 ## Looking into the guest, and enhancement profiles
 
 These routes are served by `src/emu/enhance` on every frontend that links

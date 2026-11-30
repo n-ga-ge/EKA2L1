@@ -288,6 +288,10 @@ elseif (ANDROID)
 elseif (EKA2L1_WEB)
     # No host trust store is reachable from a page; guest TLS has no roots.
     target_sources(drivers PRIVATE src/network/tls_trust_web.cpp)
+    # And no server to encrypt for: the page answers the guest's sockets, so
+    # its TLS sessions pass the bytes through (tls_web.cpp in place of tls.cpp).
+    set_source_files_properties(src/network/tls.cpp PROPERTIES HEADER_FILE_ONLY ON)
+    target_sources(drivers PRIVATE src/network/tls_web.cpp)
 else()
     find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Network)
     find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Network)
