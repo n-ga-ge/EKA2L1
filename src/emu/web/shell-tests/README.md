@@ -10,5 +10,6 @@ page's own decisions: `adapt.test.mjs` (the steps the page takes on a slow
 device, `shell/adapt.js`), `speedmode.test.mjs` (when the speed mode comes on
 by itself, `shell/speedmode.js`), `chooser.test.mjs` (the device chooser,
 `shell/chooser.js`, with the parts of `net.js` and `input.js` it works with)
-and `canvas.test.mjs` (how the canvas is handed to the graphics thread,
-`shell/canvas.js`).
+`canvas.test.mjs` (how the canvas is handed to the graphics thread,
+`shell/canvas.js`) and `inet.test.mjs` (which service on the page answers the
+guest's TCP and UDP, `shell/inet.js`).

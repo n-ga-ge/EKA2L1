@@ -291,6 +291,48 @@ after so many, so a long trace can be taken in pieces and a later call can
 continue where the last one ended. An `after` beyond the newest line (the
 guest was started again) gives the whole trace.
 
+`GET /v1/inet` exists on the web frontend only and reports the guest's TCP and
+UDP sockets, which in a browser end in the page (`src/emu/web/src/inet.cpp`,
+`services/internet/protocols/web`, the page's `shell/inet.js`). The guest's
+resolver gives every name an address of its own in 10.0.0.0/8, the same for a
+name every time, and the page is told the name when the guest connects to or
+sends to that address; nothing reaches the network unless a service on the
+page sends it there. It is answered without the control lock.
+
+| Field | Content |
+|---|---|
+| `attached` | Whether a guest runs with the page's sockets (its socket server made the protocols). |
+| `thread` | Whether the thread that hands the page's answers to the guest was started (with the page's first answer). |
+| `sockets[]` | The guest's open sockets: `id` (the number the page knows it by), `proto` (`tcp`, `udp`), `state` (TCP: `idle`, `connecting`, `open`, `peer-ended`, `half-closed`, `ended`, `refused`, `closed`; UDP: `open`, `bound`), `host`, `address` and `port` of its connection (UDP: where it sends when connected), `localPort`, `txBytes`, `rxBytes`, `txDatagrams`, `rxDatagrams`, `queued` (bytes waiting for the guest to read), `error` (the last error, as a Symbian code), `reuse` (`KSoReuseAddr`). |
+| `names[]` | Every name the guest looked up: `name`, `address`, `lookups`. |
+| `totals` | `lookups`, `opens` (TCP connects), `accepted`, `refused` (nobody on the page took it: the guest got -34), `txBytes`, `rxBytes`, `txDatagrams`, `rxDatagrams`, `dropped` (answers of the page for a socket that was gone, or past the 8 MB the queue holds). |
+
+`GET /v1/inet/trace` is the guest's last 512 calls on those sockets and the
+page's answers among them, oldest first, as text, one line each:
+
+```text
+<n> <host us> <op> <proto> <socket> <where> <asked> <arg> <result> <first bytes in hex>
+```
+
+`where` is `host:port` (the name the guest used, or an address as text), or
+`:port` for a socket bound without a peer, or `-`. `?after` and `?max` work
+as for `/v1/net/trace`.
+
+| `op` | `asked` | `arg` | `result` |
+|---|---|---|---|
+| `resolve` | 0 | 0 | the address the name got (a number); `where` is the name |
+| `open`, `close` | the address family / 0 | 0 | `close`: 1 when the page was told |
+| `connect` | the address | 1 when non-blocking | 0, or the error |
+| `send` | bytes | the flags | bytes sent, or the error; the first 16 bytes follow |
+| `sendto` | bytes | the local port | the same |
+| `recv` | the buffer's size | the flags | bytes waiting at that moment |
+| `recv-done` | the buffer's size | the code the read completed with | bytes read; they follow |
+| `select`, `select-done` | the events asked for | 0 | those ready |
+| `getopt`, `setopt`, `ioctl` | the option or command | its level | the value (-1: not supported), or the code |
+| `bind` | the port | 1 with `KSoReuseAddr` | 0, or the error (-14 for a port another socket holds) |
+| `shutdown` | the reason | 0 | 0 |
+| `page-accept`, `page-data`, `page-end`, `page-datagram`, `page-lost` | what the page handed in: accepted (1) or refused, bytes, the end of its side, a datagram, an answer for a socket that is gone |
+
 ## Looking into the guest, and enhancement profiles
 
 These routes are served by `src/emu/enhance` on every frontend that links

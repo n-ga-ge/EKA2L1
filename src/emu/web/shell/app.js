@@ -60,6 +60,7 @@ import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
 import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside } from './ngage2.js';
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
+import { InetHub, hasInet } from './inet.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
@@ -80,6 +81,9 @@ const page = {
   emu: null,
   input: null,
   net: null, // the multiplayer Session (net.js), once the emulator is up
+  // The guest's TCP and UDP (inet.js): an InetHub, made before any game is
+  // launched; services for the names a game connects to register with it.
+  inet: null,
   support: null,
   // What the page does by itself on a slow device (adapt.js): the session's
   // state ({ device, canvas, rest }) and `lowered`, the canvas the picture is
@@ -2190,6 +2194,13 @@ async function main() {
   }
 
   emu.onEvent((name) => { onEmulatorEvent(name).catch(reportError); });
+  if (hasInet(emu.module)) {
+    page.inet = new InetHub(emu.module);
+    // Every place a game tries, once each, for whoever reads the console.
+    page.inet.onattempt = ({ proto, host, port, served }) => {
+      console.info(`inet: the game tries ${proto} ${host}:${port}${served ? '' : ' (nothing answers there)'}`);
+    };
+  }
   page.input = new Input((scancode, down) => { if (!page.paused) emu.key(scancode, down); });
   page.input.attachKeyboard();
   page.input.attachButtons(document.body);
