@@ -12,3 +12,10 @@ by itself, `shell/speedmode.js`), `chooser.test.mjs` (the device chooser,
 `shell/chooser.js`, with the parts of `net.js` and `input.js` it works with)
 and `canvas.test.mjs` (how the canvas is handed to the graphics thread,
 `shell/canvas.js`).
+
+The `arena-*.test.mjs` files test the N-Gage 2.0 service the page answers
+(`shell/arena/`, its README says what each part answers) with made-up clients:
+`arena-http` the HTTP server, `arena-community` the web services,
+`arena-xmpp` the Jabber server, `arena-snap` the SNAP lobby and room server
+(logins, two players in a room, resends, the page's transports) and
+`arena-crypto` its Blowfish and SHA-1 against published vectors.
