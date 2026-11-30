@@ -6,7 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ngageFile } from '../shell/ngage2.js';
+import { ngageFile, startsBeside } from '../shell/ngage2.js';
 
 // A zip of one stored file, as tools/games/pack.py writes it.
 function storedZip(name, content) {
@@ -49,4 +49,10 @@ test('a file that is not a zip is taken as the .n-gage file itself', async () =>
 
 test('a zip of anything else is refused', async () => {
   await assert.rejects(ngageFile(source(storedZip('readme.txt', new Uint8Array(40)))), /not an N-Gage 2\.0 game/);
+});
+
+test('games start beside the N-Gage application, except those listed to start alone', () => {
+  assert.equal(startsBeside('0x2000AFBA'), true); // Pro Series Golf
+  assert.equal(startsBeside(0x2000afe5), false); // Block Breaker Deluxe
+  assert.equal(startsBeside('0x2000AFE5'), false); // as the emulator writes it
 });

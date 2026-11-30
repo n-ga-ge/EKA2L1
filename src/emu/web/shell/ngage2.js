@@ -25,6 +25,15 @@
 // phone's owner does, and the game beside it (launchBeside() in app.js).
 export const NGAGE_APP_UID = 0x20003b78;
 
+// Games started alone all the same: Block Breaker Deluxe, started beside the
+// application, ended by itself in about one start in three (the error -1000007,
+// from opening its level file through the N-Gage file layer it is wrapped in),
+// and in none of six started alone, as before the application came first.
+const STARTED_ALONE = new Set([0x2000afe5]);
+
+// Whether the game with this app UID is started beside the N-Gage application.
+export const startsBeside = (uid) => !STARTED_ALONE.has(Number(uid) >>> 0);
+
 // Any date before 2019 works; the tests use this one.
 export const PHONE_CLOCK_MS = Date.parse('2009-06-01T12:00:00Z');
 // An N-Gage 2.0 phone needs a memory this large (eka2l1-client.js start()).
