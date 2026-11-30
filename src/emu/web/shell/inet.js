@@ -344,3 +344,24 @@ export class InetHub {
     this.safely('datagram', () => service.datagram(peer, bytes || new Uint8Array(0)));
   }
 }
+
+// The address the emulator gives a name (services/.../web/hub.cpp,
+// hub::address_of): FNV-1a of the name in lower case, in 10.0.0.0/8, never
+// 10.0.x.x nor a .0 or .255. This is its first choice; the emulator takes
+// another only when two names of one session collide, which a page cannot
+// know of. A service that tells the guest an address to send to (the SNAP
+// server's login answer) gives it this one, so the guest comes back to the
+// same name.
+export function nameAddress(host) {
+  let hash = 2166136261;
+  for (const byte of new TextEncoder().encode(String(host).trim().toLowerCase())) {
+    hash = Math.imul(hash ^ byte, 16777619) >>> 0;
+  }
+  for (;;) {
+    const address = (0x0a000000 | (hash & 0x00ffffff)) >>> 0;
+    const second = (address >>> 16) & 0xff;
+    const last = address & 0xff;
+    if (second !== 0 && last !== 0 && last !== 255) return address;
+    hash = (Math.imul(hash, 31) + 7) >>> 0;
+  }
+}

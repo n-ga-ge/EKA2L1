@@ -1,0 +1,122 @@
+// Copyright (c) 2026 EKA2L1 Team.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The N-Gage 2.0 service of a page, and how the pages of one multiplayer room
+// share its game server.
+//
+//   const arena = installRoomArena(hub, session, { log });
+//
+// Every page answers the web services and Jabber itself (community.js,
+// xmpp.js): any name and password logs in, and nothing is kept. The SNAP game
+// server, where the players meet in lobbies and rooms and their games' data
+// passes, must be one for all of them: it runs on the page of the room's first
+// member (id 1, who made the room), and the other members' guests reach it
+// through the room relay. Alone, or out of a room, a page plays against its own
+// server, which then only has its own player.
+//
+// On the relay a frame of this service starts with ARENA_MAGIC (net.js); after
+// it, one byte of kind and the kind's body:
+//
+//   KIND_SNAP  1  host length (1 byte), host name (ASCII), one SNAP datagram.
+//                 From a member to the room's first: what its guest sent to that
+//                 host. Back: the server's answer to that member's guest. The
+//                 host name lets the server tell the guest, in its login answer,
+//                 the address the emulator gave that name (inet.js nameAddress),
+//                 so its guest comes back to the same name.
+//
+// A member that leaves the room, or the room's first becoming someone else,
+// detaches that member from the server like a player that went silent.
+
+import { installArena, SnapServer, udpService } from './index.js';
+import { nameAddress } from '../inet.js';
+
+export const KIND_SNAP = 1;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function snapFrame(host, datagram) {
+    const name = encoder.encode(String(host || '').slice(0, 255));
+    const frame = new Uint8Array(2 + name.length + datagram.length);
+    frame[0] = KIND_SNAP;
+    frame[1] = name.length;
+    frame.set(name, 2);
+    frame.set(datagram, 2 + name.length);
+    return frame;
+}
+
+function parseSnapFrame(bytes) {
+    if (bytes.length < 2 || bytes[0] !== KIND_SNAP || bytes.length < 2 + bytes[1]) return null;
+    const host = decoder.decode(bytes.subarray(2, 2 + bytes[1]));
+    return { host, datagram: bytes.slice(2 + bytes[1]) };
+}
+
+export function installRoomArena(hub, session, { log = () => {}, snapOptions = {} } = {}) {
+    let arena = null;
+    const server = new SnapServer({ log, keyFor: (name) => (arena ? arena.keyFor(name) : null), login: 'challenge', debug: !!globalThis.ARENA_DEBUG || /[?&]arenadebug=1/.test(globalThis.location?.search || ''), ...snapOptions });
+    server.start();
+    const local = udpService(server, 'local');
+
+    // The page's guest: to the page's own server, or to the room's first.
+    let lastPeer = null;
+    const proxy = {
+        datagram(peer, bytes) {
+            if (joined()) {
+                lastPeer = peer;
+                session.sendArena(1, snapFrame(peer.host, bytes));
+                counters.up++;
+                return;
+            }
+            local.datagram(peer, bytes);
+        },
+    };
+    const counters = { up: 0, down: 0, served: 0 };
+    const joined = () => session && session.state === 'open' && session.id && session.id !== 1;
+    const hosting = () => session && session.state === 'open' && session.id === 1;
+
+    // The other members, on the room's first page: one player of the server each.
+    const members = new Map(); // member id -> deliver(bytes)
+
+    if (session) {
+        session.onArena = (src, bytes) => {
+            const frame = parseSnapFrame(bytes);
+            if (!frame) return;
+            if (hosting()) {
+                let deliver = members.get(src);
+                if (!deliver) {
+                    deliver = server.attach(`member-${src}`, (answer) => session.sendArena(src, snapFrame(frame.host, answer)),
+                        { address: nameAddress(frame.host) });
+                    members.set(src, deliver);
+                }
+                counters.served++;
+                deliver(frame.datagram);
+            } else if (joined() && src === 1 && lastPeer) {
+                counters.down++;
+                lastPeer.reply(frame.datagram);
+            }
+        };
+    }
+
+    // Who is in the room changed: members that left, or all of them when this
+    // page no longer hosts, leave the server.
+    const follow = () => {
+        for (const id of [...members.keys()]) {
+            if (!hosting() || !session.peers.has(id)) {
+                server.detach(`member-${id}`);
+                members.delete(id);
+            }
+        }
+    };
+
+    arena = installArena(hub, { log, remote: proxy });
+    return {
+        ...arena,
+        snap: server,
+        follow,
+        stats: () => ({ ...arena.stats(), snap: server.stats(), relay: { ...counters, members: members.size } }),
+        stop() {
+            server.stop();
+            arena.stop();
+        },
+    };
+}

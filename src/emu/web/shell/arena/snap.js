@@ -49,6 +49,7 @@
 // idleMs is logged out (it stays attached and may log in again).
 
 import { Blowfish, sha1 } from './crypto.js';
+import { nameAddress } from '../inet.js';
 import {
     be16, be32, words, concat, nameField, readName, fourcc, fourccText, randomBytes, hex, utf8,
 } from './bytes.js';
@@ -70,6 +71,7 @@ export const HEADER = 16;
 export const TRAILER = Uint8Array.from([0xba, 0x47, 0x66, 0x11]);
 export const MAX_DATAGRAM = 896;
 export const SWAN_KEY = 'SNAP-SWAN';
+const hexOf = (bytes) => Array.from(bytes.subarray(0, 96), (b) => b.toString(16).padStart(2, '0')).join('');
 
 export const OP = {
     ACK: 0, CONNECT: 1, LOGOUT: 2, LOBBY_INFO: 3, CREATE_ROOM: 4, JOIN: 6, LEAVE: 7, ATTR: 8, ATTR_GET: 9,
@@ -220,10 +222,10 @@ export class SnapServer {
     constructor({
         log = () => {}, now = () => Date.now(), login = 'direct', keyFor = () => null,
         address = '127.0.0.1', port = SNAP_PORT, defaultLobby = 'Lobby', lobbies = {},
-        resendMs = 1000, resendMaxMs = 8000, idleMs = 30 * 60 * 1000, window = 16,
+        resendMs = 1000, resendMaxMs = 8000, idleMs = 30 * 60 * 1000, window = 16, debug = false,
     } = {}) {
         Object.assign(this, { log, now, login, keyFor, address, port, defaultLobby, lobbyNames: lobbies,
-            resendMs, resendMaxMs, idleMs, window });
+            resendMs, resendMaxMs, idleMs, window, debug });
         this.sessions = new Map();   // playerId -> session
         this.lobbies = new Map();    // id -> { id, name, gameClass, max }
         this.rooms = new Map();      // id -> { id, name, lobby, gameClass, max, status, owner, attrs, members: [uid] }
@@ -299,6 +301,7 @@ export class SnapServer {
             return;
         }
         this.counters.datagramsOut++;
+        if (this.debug && bytes.length > 20) this.log(`snap: > ${session.name || session.player} ${hexOf(bytes)}`);
         try {
             session.send(bytes);
         } catch (error) {
@@ -503,6 +506,7 @@ export class SnapServer {
     // --- operations ---
 
     dispatch(session, m) {
+        if (this.debug && m.op !== OP.ACK) this.log(`snap: < ${session.name || session.player} op ${m.op} flags ${m.flags.toString(16)} ${hexOf(m.body)}`);
         switch (m.op) {
             case OP.LOGIN: return this.onLogin(session, m);
             case OP.PROOF: return this.onProof(session, m);
@@ -981,11 +985,25 @@ export class SnapServer {
                 targets.push(be32(m.body, 4 + 4 * i));
             }
         }
+        // Private data reaches each receiver with the sender in place of the
+        // list of receivers: { 1, sender, data }. Forwarded as it came, the
+        // receiver took its own id for the sender and dropped it (Mile High
+        // Pinball's Duel showed the other player's score as 0); with the
+        // sender, the room's maker sees the other's score.
+        let body = m.body;
+        if (targets) {
+            const data = m.body.subarray(4 + 4 * targets.length);
+            body = new Uint8Array(8 + data.length);
+            const view = new DataView(body.buffer);
+            view.setUint32(0, 1);
+            view.setUint32(4, session.uid);
+            body.set(data, 8);
+        }
         for (const other of this.members(room)) {
             if (other === session || (targets && !targets.includes(other.uid))) {
                 continue;
             }
-            this.message(other, m.op, m.body, { flags: m.flags & (F_REL | F_SET), user: session.uid });
+            this.message(other, m.op, body, { flags: m.flags & (F_REL | F_SET), user: session.uid });
         }
     }
 }
@@ -1002,7 +1020,10 @@ export function udpService(server, playerId, options = {}) {
         datagram(peer, bytes) {
             last = peer;
             if (!deliver || server.sessions.get(playerId)?.send !== send) {
-                deliver = server.attach(playerId, send, options);
+                // Operation 45 sends the client back to where it sent this:
+                // the address the emulator gave the server's name (inet.js).
+                const address = options.address ?? (peer.host ? nameAddress(peer.host) : undefined);
+                deliver = server.attach(playerId, send, { ...options, address });
             }
             deliver(bytes);
         },
