@@ -61,6 +61,7 @@ import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from '.
 import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside } from './ngage2.js';
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
 import { InetHub, hasInet } from './inet.js';
+import { installArena } from './arena/index.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
@@ -2200,6 +2201,9 @@ async function main() {
     page.inet.onattempt = ({ proto, host, port, served }) => {
       console.info(`inet: the game tries ${proto} ${host}:${port}${served ? '' : ' (nothing answers there)'}`);
     };
+    // The N-Gage 2.0 service (N-Gage Arena), answered by the page itself:
+    // any name and password logs in, and nothing is kept (arena/README.md).
+    page.arena = installArena(page.inet, { log: (line) => console.info(`arena: ${line}`) });
   }
   page.input = new Input((scancode, down) => { if (!page.paused) emu.key(scancode, down); });
   page.input.attachKeyboard();
