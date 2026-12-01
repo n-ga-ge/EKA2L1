@@ -22,7 +22,7 @@ arena.stats();   // what each part counts, the last requests and messages
 | `community.js` | the web services: SOAP accounts, profiles and ratings, the ranking, achievement, upload and update servlets, the default profile picture, the Store's front page and the Rankings page | TCP `new.arena.n-gage.com:80`, `showroom.n-gage.com:80`, `playapps.ngage.mobi:80` |
 | `xmpp.js` | the Jabber (SegaChat) server: stream, `jabber:iq:auth`, roster, offline messages, browse, presence, the older SDK's score reports | TCP `imps.arena.n-gage.com:5222` |
 | `snap.js` | the SNAP lobby and room server: framing, reliable delivery, login (direct or with the challenge), lobbies, rooms, attributes, searches, game data | UDP port 9090 of every game's SNAP host |
-| `resgen.js`, `resgen-data.js` | Reset Generation's own game server behind its SNAP rooms: CasinoSystem (log in, statistics, Quick Match) and the battles, started from the start of a battle the room's first player played alone (kept by the emulator, `web/src/resgen.cpp`) | the rooms `CasinoSystem` and `table_N` of the lobby `resgen` |
+| `resgen.js`, `resgen-data.js` | Reset Generation's own game server behind its SNAP rooms: CasinoSystem (log in, statistics, Quick Match) and the battles, started from battle starts the game's engine made (kept or made by the emulator, `web/src/resgen.cpp`) | the rooms `CasinoSystem` and `table_N` of the lobby `resgen` |
 | `crypto.js` | Blowfish (ECB) and SHA-1 for the SNAP challenge | |
 | `xml.js`, `bytes.js` | a small XML reader (SOAP and the Jabber stream) and byte helpers | |
 
