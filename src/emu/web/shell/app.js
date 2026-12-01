@@ -959,6 +959,35 @@ function placeCanvas(plan) {
   style.top = `${snap(stage.top, stage.height, height)}px`;
 }
 
+// Places the canvas for `plan` once its picture has the plan's size. The page
+// asks for a new size with eka2l1_web_set_surface_size(), and the graphics
+// thread gives the canvas that size with the next frame the game presents, a
+// frame or more later; the element's width and height then follow. Placed at
+// once, the canvas got its new size on the screen while still holding the old
+// picture, and the browser had nothing left to lay out when the new picture
+// came. On an iPhone (the player installed on the home screen) that left the
+// picture soft from the start with "Largest whole multiple", until a change in
+// the Display dialog laid the page out again. A browser that does not show the
+// new size on the element is waited for SIZE_PATIENCE_MS at most, and so is a
+// paused game, which presents nothing.
+const SIZE_PATIENCE_MS = 2000;
+let placing = 0; // the placement asked for last: an older one still waiting gives way
+function showCanvas(plan) {
+  const ticket = ++placing;
+  const sized = () => canvas.width === plan.width && canvas.height === plan.height;
+  if (!plan.exact || sized()) {
+    placeCanvas(plan);
+    return;
+  }
+  const until = performance.now() + SIZE_PATIENCE_MS;
+  const wait = () => {
+    if (ticket !== placing) return;
+    if (sized() || performance.now() > until) placeCanvas(plan);
+    else requestAnimationFrame(wait);
+  };
+  requestAnimationFrame(wait);
+}
+
 // Only the canvas's size and place, for a stage that changed its size: the
 // shader and the texture filter stay as they are.
 function applySize() {
@@ -969,7 +998,7 @@ function applySize() {
   if (!page.emu || !page.surface) return;
   const plan = surfacePlan();
   page.emu.module._eka2l1_web_set_surface_size(plan.width, plan.height);
-  placeCanvas(plan);
+  showCanvas(plan);
   page.surface = { ...page.surface, width: plan.width, height: plan.height };
   if (page.adapt) page.adapt.lowered = plan.lowered || null;
 }
@@ -998,7 +1027,7 @@ function applyDisplay() {
 
   // Where the browser scales the canvas the rest of the way, match the look.
   canvas.style.imageRendering = filter.id === 'nearest' ? 'pixelated' : 'auto';
-  placeCanvas(plan);
+  showCanvas(plan);
   $('stage').style.setProperty('--aspect', `${page.screen.width} / ${page.screen.height}`);
   page.surface = { width, height, filter: filter.id, fill: fill.id };
   if (page.adapt) page.adapt.lowered = plan.lowered || null;
@@ -1462,7 +1491,7 @@ function wireDisplayDialog() {
     const now = `${stage.width} ${stage.height} ${stage.left} ${stage.top} ${window.devicePixelRatio}`;
     if (now === last) return;
     last = now;
-    placeCanvas({ exact: false });
+    showCanvas({ exact: false });
     clearTimeout(pending);
     pending = setTimeout(() => {
       if (!follows()) return;
