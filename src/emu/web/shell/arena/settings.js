@@ -65,6 +65,24 @@ export function parseGameSettings(bytes) {
     };
 }
 
+// Lobbies a game needs by name that its settings do not give, by game class.
+// Pro Series Golf plays the course its lobby is named after: an online round
+// opens E:\private\2000AFBA\<lobby>_drm.xml, so a lobby called anything else
+// gives it no course and the first hole crashes. The names are its courses
+// (its Courses.xml, without Trial).
+export const KNOWN_LOBBIES = new Map([
+    [20309, ['Isola', 'Veridian', 'Bighorn', 'Pinehurst', 'Liverpool', 'Doonbeg']],
+]);
+
+// The lobbies to open for a game: the one its settings name, else the known
+// ones of its class.
+export function lobbiesFor(found) {
+    if (!found || !found.gameClass) {
+        return [];
+    }
+    return found.lobby ? [found.lobby] : (KNOWN_LOBBIES.get(found.gameClass) || []);
+}
+
 // The path of the file for a game's UID (a number or "0x..." text).
 export function gameSettingsPath(uid) {
     return 'C:/private/' + (Number(uid) >>> 0).toString(16).toUpperCase().padStart(8, '0') + '/Arena/game.rsc';

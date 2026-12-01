@@ -62,7 +62,7 @@ import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
 import { InetHub, hasInet } from './inet.js';
 import { installRoomArena } from './arena/room.js';
-import { gameSettingsPath, parseGameSettings } from './arena/settings.js';
+import { gameSettingsPath, lobbiesFor, parseGameSettings } from './arena/settings.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
@@ -237,16 +237,18 @@ async function removeCard() {
 }
 
 // An N-Gage 2.0 game's own online settings name the lobby its Play Now looks
-// for (arena/settings.js): the page's game server opens it.
+// for, or the game is known to need lobbies of certain names
+// (arena/settings.js): the page's game server opens them.
 async function nameArenaLobby(app) {
   if (!page.arena || !page.arena.snap) return;
   try {
     const res = await page.emu.request('GET', `/v1/files?path=${encodeURIComponent(gameSettingsPath(app.uid))}`);
     if (!res.ok) return;
     const found = parseGameSettings(res.body);
-    if (found.gameClass && found.lobby) {
-      page.arena.snap.nameLobbies(found.gameClass, [found.lobby]);
-      console.info(`arena: the game's lobby is "${found.lobby}" (game class ${found.gameClass})`);
+    const lobbies = lobbiesFor(found);
+    if (lobbies.length) {
+      page.arena.snap.nameLobbies(found.gameClass, lobbies);
+      console.info(`arena: the game's lobbies are ${lobbies.map((name) => `"${name}"`).join(', ')} (game class ${found.gameClass})`);
     }
   } catch (error) {
     console.info(`arena: no lobby from the game's settings: ${error.message}`);
