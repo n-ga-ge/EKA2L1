@@ -21,6 +21,7 @@ add_executable(eka2l1_web
         src/main.cpp
         src/net.cpp
         src/persist.cpp
+        src/psgolf.cpp
         src/recompiler.cpp
         src/resgen.cpp
         src/slow.cpp
