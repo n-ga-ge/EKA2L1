@@ -26,10 +26,12 @@
 // GameMessage each): the server stands in for the engine's ServerBattleLogic,
 // which ran on RedLynx's server as player 0. It hands out the Game and the
 // snapshot, acknowledges and passes on the players' orders, and ends the
-// phases the way the engine did. The Game and the snapshot come from a battle
-// the room's first player played alone (`captures`, read from the file the
-// emulator keeps: web/src/resgen.cpp, data layouts in resgen-data.js); a
-// table needs one with as many castles as it has players.
+// phases the way the engine did. The Game and the snapshot are the engine's
+// own: the emulator keeps the start of every battle the game plays, and
+// makes some (for 2, 3 and 4 players, from random maps) the first time the
+// game's main menu runs without any (web/src/resgen.cpp; data layouts in
+// resgen-data.js). Those of every page of the room are used; a table needs
+// one with at least as many castles as it has players.
 
 import { battleStart, describeCapture, readCaptures } from './resgen-data.js';
 
