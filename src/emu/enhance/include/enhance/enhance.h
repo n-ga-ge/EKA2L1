@@ -225,4 +225,10 @@ namespace eka2l1::enhance {
      */
     using native_hook = std::function<void(kernel::process *pr, arm::core *cpu)>;
     void add_native_hook(system *sys, const std::string &image, std::uint32_t hash, std::uint32_t offset, native_hook func);
+
+    /**
+     * The same at an exported function of a library in the ROM, by its
+     * ordinal (1 for the first), in every process that runs it.
+     */
+    void add_native_export_hook(system *sys, const std::string &image, std::uint32_t ordinal, native_hook func);
 }

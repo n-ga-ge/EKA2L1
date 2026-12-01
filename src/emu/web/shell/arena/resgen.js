@@ -62,6 +62,7 @@ export const HERO_TYPES = ['HEDGEHOG', 'PLUMBER', 'CYBORG', 'LEVEL_50_ELF', 'BAB
 
 const MAX_SEATS = 4;
 const GATHER_MS = 15000;        // a smaller table waits this long for more players
+const NO_START_MS = 30000;      // players are told no match can start after this
 const START_DEADLINE_MS = 40000; // the battle begins without the missing players after this
 const OVERTIME_MS = 30000;      // a phase is ended this long after its time limit
 const SILENT_TURN = 10;         // a player silent for a whole turn is not waited for
@@ -208,9 +209,14 @@ function parseJoinInfo(body) {
 
 // --- the service ------------------------------------------------------------------------
 
-export function resetGeneration({ log = () => {}, captures = async () => null, random = Math.random, now = () => Date.now() } = {}) {
+// `captures` reads this page's kept battle starts; `askOthers` asks the other
+// pages of the room for theirs, which arrive through addCaptures(bytes).
+export function resetGeneration({ log = () => {}, captures = async () => null, askOthers = () => {}, random = Math.random,
+    now = () => Date.now() } = {}) {
     let api = null;
-    let known = [];          // usable captures: { seats, capture }
+    let own = [];            // usable captures of this page: { seats, capture, key }
+    let others = [];         // and of the other pages
+    let known = [];          // both
     let nextTable = 1;
     const lines = new Map(); // `${room.id}:${uid}` -> { room, uid, read, chain }
     const players = new Map(); // uid -> { uid, match, achievements, queuedAt, table }
@@ -220,22 +226,43 @@ export function resetGeneration({ log = () => {}, captures = async () => null, r
     const randomInt = (n) => Math.floor(random() * n);
     const say = (text) => log('resgen: ' + text);
 
-    async function refresh() {
-        try {
-            const bytes = await captures();
-            const list = [];
-            for (const capture of readCaptures(bytes)) {
-                try {
-                    list.push({ seats: describeCapture(capture).seats, capture });
-                } catch (error) {
-                    say('a kept battle start not used: ' + error.message);
-                }
+    function usable(bytes) {
+        const list = [];
+        for (const capture of readCaptures(bytes)) {
+            try {
+                const key = capture.snapshot.length + ':' + Array.from(capture.snapshot.subarray(0, 96)).join(',');
+                list.push({ seats: describeCapture(capture).seats, capture, key });
+            } catch (error) {
+                say('a kept battle start not used: ' + error.message);
             }
-            known = list;
-            say('battle starts kept for ' + [...new Set(list.map((c) => c.seats))].sort().join(', ') + ' castles');
+        }
+        return list;
+    }
+
+    function merge() {
+        const seen = new Set();
+        known = [...own, ...others].filter((c) => !seen.has(c.key) && seen.add(c.key));
+    }
+
+    async function refresh() {
+        askOthers();
+        try {
+            own = usable(await captures());
+            merge();
+            const counts = [...new Set(known.map((c) => c.seats))].sort();
+            say(counts.length ? 'battle starts kept for ' + counts.join(', ') + ' castles' : 'no battle start kept yet');
         } catch (error) {
             say('no battle starts read: ' + error.message);
         }
+    }
+
+    // A record from another page of the room.
+    function addCaptures(bytes) {
+        const list = usable(bytes);
+        if (!list.length) return;
+        others = [...others, ...list].slice(-12);
+        merge();
+        say('battle starts from another page: ' + list.map((c) => c.seats + ' castles').join(', '));
     }
 
     function player(uid) {
@@ -395,6 +422,16 @@ export function resetGeneration({ log = () => {}, captures = async () => null, r
     function matchmake() {
         for (let size; (size = tableSize());) {
             startTable(queue.splice(0, size));
+        }
+        // Nobody in the room has played a battle alone yet: no table can
+        // start. The players get the game's own "matchmaking failed" (the
+        // lock and its release) instead of waiting for ever.
+        if (queue.length >= 2 && !known.some((c) => c.seats >= 2) && now() - player(queue[0]).queuedAt >= NO_START_MS) {
+            say('no battle start kept in this room: ' + queue.map(nameOf).join(', ') + ' cannot be matched');
+            for (const uid of queue.splice(0)) {
+                send(uid, T.CASINO, concat(header(REQUEST, A.LOCK_PLAYER), u32(0)));
+                send(uid, T.CASINO, concat(header(REQUEST, A.UNLOCK_PLAYER), u32(0)));
+            }
         }
     }
 
@@ -684,6 +721,7 @@ export function resetGeneration({ log = () => {}, captures = async () => null, r
             api = handle;
         },
         refresh,
+        addCaptures,
         joined(room, uid) {
             lines.delete(room.id + ':' + uid);
             // The server speaks first: until then the game's line is not up.

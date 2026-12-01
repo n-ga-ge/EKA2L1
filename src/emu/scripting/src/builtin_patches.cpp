@@ -28,6 +28,7 @@
 #ifndef ENABLE_SCRIPTING_LUA
 
 #include <common/log.h>
+#include <common/platform.h>
 #include <common/types.h>
 
 #include <scripting/cpu.h>
@@ -175,6 +176,7 @@ namespace eka2l1::manager {
     // changed there (or a breakpoint in it) made its protected files, the
     // courses among them, unreadable in most starts, so the first hole came
     // without its data and the game crashed.
+#if !EKA2L1_PLATFORM(WEB)
     static constexpr std::uint32_t PSGOLF_UID = 0x2000AFBA;
     static constexpr address PSGOLF_FREE_CTIME_RETURN = 0x69088; // linked address after the call to free()
 
@@ -192,6 +194,8 @@ namespace eka2l1::manager {
             scripting::cpu::set_register(0, 0);
         }
     }
+
+#endif
 
     static void worms_mask_clock() {
         scripting::get_current_instance()->get_kernel_system()->crr_process()->set_tick_count_mask(~1U);
@@ -276,8 +280,11 @@ namespace eka2l1::manager {
 
         register_breakpoint("pottery.exe", 0x187410, 0, 0x20042DDE, 0x58A29E91, pottery_clear_device_close_flag);
 
-        // Open C's free() (libc.dll export 98) in the 5320's ROM, only in Pro Series Golf's process
+#if !EKA2L1_PLATFORM(WEB)
+        // Open C's free() (libc.dll export 98) in the 5320's ROM, only in Pro Series Golf's process.
+        // The web build has the same fix as a hook that writes nothing into libc (web/src/psgolf.cpp).
         register_rom_export_breakpoint("libc.dll", 98, 0x59C86A07, 0, PSGOLF_UID, 0x10207369, psgolf_skip_ctime_free);
+#endif
 
         register_breakpoint("mophun.dll", 0x10011B74, 0x101FD3F3, 0, 0x086E4D44, worms_mask_clock);
 

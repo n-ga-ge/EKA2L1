@@ -209,6 +209,23 @@ namespace eka2l1::enhance {
         }
     }
 
+    void engine::exports_of(const std::string &image, const std::uint32_t ordinal, std::vector<std::uint32_t> &addresses,
+        std::vector<kernel::process *> &processes) {
+        addresses.clear();
+        processes.clear();
+        for (auto &object : kern()->get_codeseg_list()) {
+            auto *seg = reinterpret_cast<kernel::codeseg *>(object.get());
+            if (!seg || !seg->is_rom() || base_name(seg->name()) != image) {
+                continue;
+            }
+            const std::vector<std::uint32_t> &table = seg->get_export_table_raw();
+            if (ordinal >= 1 && ordinal <= table.size() && table[ordinal - 1]) {
+                addresses.push_back(table[ordinal - 1]);
+                processes.push_back(nullptr);
+            }
+        }
+    }
+
     void engine::resolve() {
         targets_.clear();
         std::vector<kernel::process *> processes;
@@ -231,7 +248,11 @@ namespace eka2l1::enhance {
 
         for (std::size_t n = 0; n < native_hooks_.size(); n++) {
             native_entry &hook = native_hooks_[n];
-            addresses_of(hook.image, hook.hash, hook.offset, hook.addresses, processes);
+            if (hook.ordinal) {
+                exports_of(hook.image, hook.ordinal, hook.addresses, processes);
+            } else {
+                addresses_of(hook.image, hook.hash, hook.offset, hook.addresses, processes);
+            }
             for (std::size_t a = 0; a < hook.addresses.size(); a++) {
                 targets_[hook.addresses[a] & ~1U].push_back({ TARGET_NATIVE, static_cast<std::uint32_t>(n), processes[a] });
             }
@@ -1551,12 +1572,13 @@ namespace eka2l1::enhance {
         return made;
     }
 
-    void engine::add_native(const std::string &image, const std::uint32_t hash, const std::uint32_t offset, native_hook func) {
+    void engine::add_native(const std::string &image, const std::uint32_t hash, const std::uint32_t offset, native_hook func,
+        const std::uint32_t ordinal) {
         kernel_system *k = kern();
         k->lock();
         {
             const std::lock_guard<std::mutex> guard(lock_);
-            native_hooks_.push_back({ common::lowercase_string(image), hash, offset, std::move(func), {} });
+            native_hooks_.push_back({ common::lowercase_string(image), hash, offset, ordinal, std::move(func), {} });
             resolve();
         }
         k->unlock();
@@ -1564,6 +1586,10 @@ namespace eka2l1::enhance {
 
     void add_native_hook(system *sys, const std::string &image, const std::uint32_t hash, const std::uint32_t offset, native_hook func) {
         engine::of(sys).add_native(image, hash, offset, std::move(func));
+    }
+
+    void add_native_export_hook(system *sys, const std::string &image, const std::uint32_t ordinal, native_hook func) {
+        engine::of(sys).add_native(image, 0, 0, std::move(func), ordinal);
     }
 
     void set_sink(system *sys, sink *target) {

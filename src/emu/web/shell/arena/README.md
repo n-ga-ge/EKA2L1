@@ -158,7 +158,12 @@ What each module takes from where:
   every player placed its tile (phase 2) or fired its cannons (phase 5), and
   at a player's own end-turn request in phase 4. A battle starts from a kept
   battle start with as many castles as players, else the smallest bigger one
-  (its other castles stay empty), with a new seed and environment.
+  (its other castles stay empty), with a new seed and environment. The
+  battle starts are those of every page in the room: at each log in the room's
+  first page asks the others (`room.js` KIND_GAME_DATA), which send their
+  newest one for each number of castles. With none in the room, the players
+  are told so by the game's own "matchmaking failed" (LOCK_PLAYER_IN_GAME,
+  then UNLOCK_PLAYER) after 30 s.
 
 ## Guessed, or chosen where the documents differ
 

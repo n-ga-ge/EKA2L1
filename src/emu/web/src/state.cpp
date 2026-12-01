@@ -1,6 +1,7 @@
 // Copyright (c) 2026 EKA2L1 Team.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <web/diag_exits.h>
+#include <web/psgolf.h>
 #include <web/resgen.h>
 #include <web/state.h>
 
@@ -326,6 +327,8 @@ namespace eka2l1::web {
 
         // Reset Generation keeps the start of its own battles for its online ones (resgen.cpp).
         install_resgen_capture(symsys.get());
+        // Pro Series Golf's heap fix (psgolf.cpp).
+        install_psgolf_fix(symsys.get());
 
         stage_two_inited = true;
         return true;

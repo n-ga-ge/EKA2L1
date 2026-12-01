@@ -24,6 +24,12 @@
 //                 the address the emulator gave that name (inet.js nameAddress),
 //                 so its guest comes back to the same name.
 //
+//   KIND_GAME_DATA  2  a game service's data between pages: one byte of what
+//                 it is, then its bytes. From the room's first to every
+//                 member: a question (empty); from a member to the room's
+//                 first: the answer. Reset Generation's kept battle starts
+//                 (resgen.js) travel so, one per frame (DATA_CAPTURES).
+//
 // A member that leaves the room, or the room's first becoming someone else,
 // detaches that member from the server like a player that went silent.
 
@@ -31,6 +37,8 @@ import { installArena, SnapServer, udpService } from './index.js';
 import { nameAddress } from '../inet.js';
 
 export const KIND_SNAP = 1;
+export const KIND_GAME_DATA = 2;
+export const DATA_CAPTURES = 1;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -42,6 +50,14 @@ function snapFrame(host, datagram) {
     frame[1] = name.length;
     frame.set(name, 2);
     frame.set(datagram, 2 + name.length);
+    return frame;
+}
+
+function gameDataFrame(what, bytes) {
+    const frame = new Uint8Array(2 + bytes.length);
+    frame[0] = KIND_GAME_DATA;
+    frame[1] = what;
+    frame.set(bytes, 2);
     return frame;
 }
 
@@ -77,8 +93,25 @@ export function installRoomArena(hub, session, { log = () => {}, snapOptions = {
     // The other members, on the room's first page: one player of the server each.
     const members = new Map(); // member id -> deliver(bytes)
 
+    // Game data between pages (KIND_GAME_DATA): what this page answers when
+    // the room's first asks, and what the room's first does with the answers.
+    const answers = new Map(); // what -> async () => [bytes, ...]
+    const receivers = new Map(); // what -> (bytes, from) => void
+
     if (session) {
         session.onArena = (src, bytes) => {
+            if (bytes.length >= 2 && bytes[0] === KIND_GAME_DATA) {
+                const what = bytes[1];
+                const body = bytes.slice(2);
+                if (!body.length && src === 1 && joined() && answers.has(what)) {
+                    Promise.resolve(answers.get(what)()).then((list) => {
+                        for (const item of list || []) session.sendArena(1, gameDataFrame(what, item));
+                    }).catch((error) => log('game data ' + what + ' not answered: ' + error.message));
+                } else if (body.length && hosting() && receivers.has(what)) {
+                    receivers.get(what)(body, src);
+                }
+                return;
+            }
             const frame = parseSnapFrame(bytes);
             if (!frame) return;
             if (hosting()) {
@@ -113,6 +146,18 @@ export function installRoomArena(hub, session, { log = () => {}, snapOptions = {
         ...arena,
         snap: server,
         follow,
+        // Game data between pages: answer(what, async () => [bytes]) on every
+        // page; receive(what, (bytes, member) => ...) and ask(what) on the
+        // room's first (ask returns false when this page is not it).
+        answer(what, fn) { answers.set(what, fn); },
+        receive(what, fn) { receivers.set(what, fn); },
+        ask(what) {
+            if (!hosting()) return false;
+            for (const id of session.peers.keys()) {
+                if (id !== 1) session.sendArena(id, gameDataFrame(what, new Uint8Array(0)));
+            }
+            return true;
+        },
         stats: () => ({ ...arena.stats(), snap: server.stats(), relay: { ...counters, members: members.size } }),
         stop() {
             server.stop();

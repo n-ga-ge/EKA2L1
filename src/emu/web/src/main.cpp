@@ -22,6 +22,7 @@
 #include <web/inet.h>
 #include <web/input.h>
 #include <web/net.h>
+#include <web/psgolf.h>
 #include <web/persist.h>
 #include <web/recompiler.h>
 #include <web/slow.h>
@@ -427,6 +428,7 @@ int main(int argc, char **argv) {
     web::inet_setup();
     web::diag_setup(state);
     web::exits_setup(notify_page);
+    web::psgolf_setup(notify_page);
 
     if (state.symsys->get_device_manager()->total() > 0) {
         if (state.stage_two()) {

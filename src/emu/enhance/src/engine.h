@@ -173,7 +173,11 @@ namespace eka2l1::enhance {
          */
         void complete_at_present();
 
-        void add_native(const std::string &image, std::uint32_t hash, std::uint32_t offset, native_hook func);
+        void exports_of(const std::string &image, std::uint32_t ordinal, std::vector<std::uint32_t> &addresses,
+            std::vector<kernel::process *> &processes);
+
+        void add_native(const std::string &image, std::uint32_t hash, std::uint32_t offset, native_hook func,
+            std::uint32_t ordinal = 0);
 
     private:
         // Where a hooked address leads: a debug hook, a profile hook or a native one, for
@@ -194,6 +198,7 @@ namespace eka2l1::enhance {
             std::string image;
             std::uint32_t hash = 0;
             std::uint32_t offset = 0;
+            std::uint32_t ordinal = 0; // an export of a ROM image instead of an offset
             native_hook func;
             std::vector<std::uint32_t> addresses;
         };
