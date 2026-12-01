@@ -405,6 +405,7 @@ export class SnapServer {
         const now = this.now();
         // the client was quiet: what is unacknowledged goes again at once
         const kick = session.loggedIn && now - session.heard >= 2 * this.resendMs;
+        const waiting = kick ? new Set(session.inflight) : null;
         session.heard = now;
         for (let i = 0; i < messages.length; i++) {
             const m = messages[i];
@@ -429,7 +430,8 @@ export class SnapServer {
             this.reliable(session, unit, now);
         }
         if (kick) {
-            for (const entry of session.inflight) {
+            // what was sent before this datagram; answers to it went out just now
+            for (const entry of session.inflight.filter((e) => waiting.has(e))) {
                 entry.sentAt = now;
                 this.counters.resends++;
                 this.transmit(session, entry.wire);
@@ -985,20 +987,11 @@ export class SnapServer {
                 targets.push(be32(m.body, 4 + 4 * i));
             }
         }
-        // Private data reaches each receiver with the sender in place of the
-        // list of receivers: { 1, sender, data }. Forwarded as it came, the
-        // receiver took its own id for the sender and dropped it (Mile High
-        // Pinball's Duel showed the other player's score as 0); with the
-        // sender, the room's maker sees the other's score.
-        let body = m.body;
-        if (targets) {
-            const data = m.body.subarray(4 + 4 * targets.length);
-            body = new Uint8Array(8 + data.length);
-            const view = new DataView(body.buffer);
-            view.setUint32(0, 1);
-            view.setUint32(4, session.uid);
-            body.set(data, 8);
-        }
+        // Private data goes out as it came, with its list of receivers: each
+        // receiver's ArenaGlue (NAFSNAPUtil) takes it only when its own user
+        // id is in that list ("Private data is addressed to me") and hands
+        // the game the data after it. The header names the sender.
+        const body = m.body;
         for (const other of this.members(room)) {
             if (other === session || (targets && !targets.includes(other.uid))) {
                 continue;

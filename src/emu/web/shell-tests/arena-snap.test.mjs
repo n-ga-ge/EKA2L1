@@ -381,6 +381,9 @@ test('two players: a room is created, found, joined, and game data passes betwee
     bo.send(OP.PRIVATE_DATA, concat(words(1, ann.uid), ascii('psst')));
     const secret = ann.take(OP.PRIVATE_DATA);
     assert.equal(new TextDecoder().decode(secret.body.subarray(8)), 'psst');
+    // as it was sent: the receiver finds itself in the list, the header names the sender
+    assert.deepEqual([be32(secret.body, 0), be32(secret.body, 4)], [1, ann.uid]);
+    assert.equal(secret.user, bo.uid);
     bo.send(OP.TO_SERVER, ascii('to nobody'));
     assert.equal(ann.inbox.length, 0);
 
