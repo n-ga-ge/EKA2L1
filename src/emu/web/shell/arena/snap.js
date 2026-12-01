@@ -815,19 +815,21 @@ export class SnapServer {
         this.enterRoom(session, room);
     }
 
-    // The answers of a room entry, in the order ngage-arena's High Seize server
-    // sent them to two clients: the others' entries to the newcomer and the
-    // newcomer's to them, the newcomer's own entry, then who is the host.
+    // A room entry: the members already there hear of the newcomer (op 6);
+    // the newcomer is told who is host (op 8 HOST) and asks for the list of
+    // users itself (op 10), as the N-Gage 2.0 Play Now does after every entry.
+    // An entry of its own or of the others besides (as ngage-arena's High
+    // Seize server sends them to kkClient 2.1) counts them twice there: Worms
+    // World Party then waits for a team from a player who is not there, and
+    // Snakes Subsonic gives that player up as disconnected ("host quit").
     enterRoom(session, room) {
         this.leaveRoom(session);
         const others = this.members(room);
         room.members.push(session.uid);
         session.room = room.id;
         for (const other of others) {
-            this.message(session, OP.JOIN, this.userEntry(other), { flags: F_REL });
             this.message(other, OP.JOIN, this.userEntry(session), { flags: F_REL });
         }
-        this.message(session, OP.JOIN, this.userEntry(session), { flags: F_REL });
         this.message(session, OP.ATTR, concat(words(room.id, A_HOST), words(room.owner)), { flags: F_REL });
     }
 

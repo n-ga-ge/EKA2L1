@@ -298,16 +298,15 @@ test('two players: a room is created, found, joined, and game data passes betwee
         assert.deepEqual([be32(c.take(OP.OK).body, 0)], [OP.PLAYER_STATE]);
     }
 
-    // Ann creates a room: op 4 entry, op 40, her own entry (op 6), HOST (op 8)
+    // Ann creates a room: op 4 entry, op 40, HOST (op 8); no entry of her own
     const create = ann.send(OP.CREATE_ROOM, concat(field('Duel of Ann', 16), words(2), new Uint8Array(16), words(0, 0)));
-    assert.deepEqual(ann.ops(), [OP.CREATE_ROOM, OP.OK, OP.JOIN, OP.ATTR]);
+    assert.deepEqual(ann.ops(), [OP.CREATE_ROOM, OP.OK, OP.ATTR]);
     const entry = ann.take(OP.CREATE_ROOM);
     const roomId = be32(entry.body, 32);
     assert.equal(name(entry.body, 0, 16), 'Duel of Ann');
     assert.equal(be32(entry.body, 28), 2);
     const created = ann.take(OP.OK);
     assert.deepEqual([be32(created.body, 0), be32(created.body, 4), created.cmd], [OP.CREATE_ROOM, roomId, create.cmd]);
-    assert.equal(be32(ann.take(OP.JOIN).body, 16), ann.uid);
     const host = ann.take(OP.ATTR);
     assert.deepEqual([be32(host.body, 0), name(host.body, 4, 4), be32(host.body, 8)], [roomId, 'HOST', ann.uid]);
 
@@ -339,14 +338,16 @@ test('two players: a room is created, found, joined, and game data passes betwee
     assert.equal(be32(room40, 16), server.stats().sessions[1].lobby);
     assert.deepEqual([be32(room40, 20), be32(room40, 28), be32(room40, 32), be32(room40, 36)], [1, 0x90000000, 2, roomId]);
 
-    // Bo joins: the room entry, op 40, Ann's entry, his own, HOST; Ann hears of him
+    // Bo joins: the room entry, op 40, HOST; Ann hears of him; Bo asks for
+    // the users (op 10) and finds each of them once
     bo.send(OP.JOIN, concat(words(roomId), new Uint8Array(16), words(0)));
-    assert.deepEqual(bo.ops(), [OP.CREATE_ROOM, OP.OK, OP.JOIN, OP.JOIN, OP.ATTR]);
+    assert.deepEqual(bo.ops(), [OP.CREATE_ROOM, OP.OK, OP.ATTR]);
     assert.equal(be32(bo.take(OP.CREATE_ROOM).body, 16), 2);
     assert.equal(be32(bo.take(OP.OK).body, 4), roomId);
-    assert.equal(name(bo.take(OP.JOIN).body, 0, 16), 'Ann');
-    assert.equal(name(bo.take(OP.JOIN).body, 0, 16), 'Bo');
     assert.equal(be32(bo.take(OP.ATTR).body, 8), ann.uid);
+    bo.send(OP.USERS, words(roomId));
+    const inRoom = bo.take(OP.USERS);
+    assert.deepEqual([be32(inRoom.body, 4), name(inRoom.body, 12, 16), name(inRoom.body, 36, 16)], [2, 'Ann', 'Bo']);
     const arrived = ann.take(OP.JOIN);
     assert.deepEqual([name(arrived.body, 0, 16), be32(arrived.body, 16)], ['Bo', bo.uid]);
 
