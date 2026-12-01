@@ -61,8 +61,9 @@ import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from '.
 import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside } from './ngage2.js';
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
 import { InetHub, hasInet } from './inet.js';
-import { installRoomArena } from './arena/room.js';
+import { installRoomArena, DATA_CAPTURES } from './arena/room.js';
 import { resetGeneration, CAPTURES_PATH } from './arena/resgen.js';
+import { newestCaptures } from './arena/resgen-data.js';
 import { gameSettingsPath, lobbiesFor, parseGameSettings } from './arena/settings.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
@@ -1955,6 +1956,20 @@ async function onEmulatorEvent(name) {
     showEnded();
     return;
   }
+  // The game's copy protection refused its own files in this start (Pro
+  // Series Golf, web/src/psgolf.cpp): it would crash reading one. Start it
+  // again, as the visitor would, but not over and over.
+  if (name === 'app-refused') {
+    const now = Date.now();
+    page.refusals = (page.refusals || []).filter((at) => now - at < 5 * 60 * 1000);
+    if (page.app && page.refusals.length < 3) {
+      page.refusals.push(now);
+      console.info(`${page.app.name}: its copy protection refused its files; starting it again`);
+      setStatus(`${page.app.name}'s copy protection refused its files this time: starting it again…`);
+      restart().catch(reportError);
+    }
+    return;
+  }
   if (name !== 'app-exited') return;
   // A game that ended with its question open has nobody to answer.
   if (page.net) page.net.refreshChoice().catch(reportError);
@@ -2240,15 +2255,21 @@ async function main() {
   // meet on the game server of its first member's page (arena/room.js).
   if (page.inet) page.arena = installRoomArena(page.inet, page.net, { log: (line) => console.info(`arena: ${line}`) });
   // Reset Generation's own game server (CasinoSystem and its battles), which
-  // starts battles from those the room's first player played alone.
+  // starts battles from those the players of the room played alone.
+  // Every page of the room offers its own (the room's first asks for them).
   if (page.arena) {
-    page.arena.snap.addService(resetGeneration({
+    const readCaptures = async () => {
+      const res = await page.emu.request('GET', `/v1/files?path=${encodeURIComponent(CAPTURES_PATH)}`);
+      return res.ok ? res.body : null;
+    };
+    const resgen = resetGeneration({
       log: (line) => console.info(`arena: ${line}`),
-      captures: async () => {
-        const res = await page.emu.request('GET', `/v1/files?path=${encodeURIComponent(CAPTURES_PATH)}`);
-        return res.ok ? res.body : null;
-      },
-    }));
+      captures: readCaptures,
+      askOthers: () => page.arena.ask(DATA_CAPTURES),
+    });
+    page.arena.snap.addService(resgen);
+    page.arena.answer(DATA_CAPTURES, async () => newestCaptures(await readCaptures()));
+    page.arena.receive(DATA_CAPTURES, (bytes) => resgen.addCaptures(bytes));
   }
   wireMultiplayerDialog();
   wireAudio();

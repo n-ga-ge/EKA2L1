@@ -8,6 +8,9 @@
 //
 //   readCaptures(bytes)      the records of C:\private\2000AFC4\online\captures.bin
 //                            (the emulator's web/src/resgen.cpp): [{ game, snapshot }]
+//   newestCaptures(bytes)    the newest usable one for each number of castles, each
+//                            as a record of its own with the Game cut to its length
+//                            (what a page sends the room's first)
 //   parseGame(bytes)         the offsets an online table changes, the castles,
 //                            and the Game's length (bytes may run on past it)
 //   battleStart(capture, seed, environment)
@@ -93,6 +96,19 @@ export function readCaptures(bytes) {
         at = snapAt + 4 + snapLength;
     }
     return out;
+}
+
+export function newestCaptures(bytes) {
+    const newest = new Map();
+    for (const capture of readCaptures(bytes)) {
+        try {
+            const { game, sections, seats } = describeCapture(capture);
+            newest.set(seats, { game: capture.game.slice(0, game.length), snapshot: capture.snapshot.slice(0, sections.length) });
+        } catch {
+            // not one this page can use
+        }
+    }
+    return [...newest.values()].map(({ game, snapshot }) => concat(word(MAGIC), word(game.length), game, word(snapshot.length), snapshot));
 }
 
 // The Game (Game::write): where the fields an online table changes are, and its castles.

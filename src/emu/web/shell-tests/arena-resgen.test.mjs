@@ -13,7 +13,8 @@ import { SnapServer, decodeDatagram, encodeMessage, datagram, OP, F_REL, F_ACK, 
 import {
     frames, frameReader, zlibStore, inflate, parseMessage, writeMessage, resetGeneration, RESGEN_CLASS,
 } from '../shell/arena/resgen.js';
-import { readCaptures, parseGame, battleStart, seedRng, rngNext, rngBytes, describeCapture } from '../shell/arena/resgen-data.js';
+import { readCaptures, parseGame, battleStart, seedRng, rngNext, rngBytes, describeCapture, newestCaptures } from '../shell/arena/resgen-data.js';
+import { installRoomArena, DATA_CAPTURES } from '../shell/arena/room.js';
 
 const ascii = (s) => new TextEncoder().encode(s);
 const be32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
@@ -345,4 +346,87 @@ test('three players and a battle start of two castles: two play, the third waits
     // two of the three play; the third waits for another player
     assert.equal(service.stats().queue.length, 1);
     assert.equal(service.stats().tables.length, 1);
+});
+
+test('the newest battle start for each number of castles, cut to its length', () => {
+    const records = newestCaptures(madeUpCaptures(2, 4, 2));
+    assert.equal(records.length, 2);
+    const back = records.flatMap((r) => readCaptures(r));
+    assert.deepEqual(back.map((c) => describeCapture(c).seats).sort(), [2, 4]);
+    // the Game without the rest of the engine's buffer
+    assert.equal(back[0].game.length, parseGame(back[0].game).length);
+});
+
+test('battle starts from another page of the room, asked for at each log in', async () => {
+    let now = 1_000_000;
+    let asked = 0;
+    const server = new SnapServer({ now: () => now });
+    const service = resetGeneration({ now: () => now, captures: async () => null, askOthers: () => { asked++; } });
+    server.addService(service);
+    const phones = [new Phone(server, 'Ann'), new Phone(server, 'Bo')];
+    for (const phone of phones) {
+        phone.login();
+        phone.enter('CasinoSystem');
+        phone.say(0x11, concat(Uint8Array.of(0, 0), le(1), str('Reset Generation v. 0')));
+    }
+    await settle();
+    assert.equal(asked, 2);
+    for (const record of newestCaptures(madeUpCaptures(2))) service.addCaptures(record);
+    for (const phone of phones) phone.say(0x12, concat(Uint8Array.of(0, 9), str('PLUMBER'), str('FALSE')));
+    now += 16000;
+    server.tick(now);
+    for (const phone of phones) phone.take(0x12, 2, 0x1f);
+});
+
+test('nobody in the room has a battle start: the game\'s own "matchmaking failed"', async () => {
+    let now = 1_000_000;
+    const server = new SnapServer({ now: () => now });
+    const service = resetGeneration({ now: () => now, captures: async () => null });
+    server.addService(service);
+    const phones = [new Phone(server, 'Ann'), new Phone(server, 'Bo')];
+    for (const phone of phones) {
+        phone.login();
+        phone.enter('CasinoSystem');
+        phone.say(0x12, concat(Uint8Array.of(0, 9), str('PLUMBER'), str('FALSE')));
+    }
+    now += 31000;
+    server.tick(now);
+    for (const phone of phones) {
+        phone.take(0x11, 0, 0x1d);
+        phone.take(0x11, 0, 0x1e);
+    }
+    assert.equal(service.stats().queue.length, 0);
+});
+
+// Two pages of one room: the room's first asks, the other answers.
+function roomOf(id, peers, wire) {
+    const session = {
+        state: 'open', id, peers,
+        sendArena: (dst, bytes) => { wire.push({ from: id, dst, bytes }); return true; },
+    };
+    const hub = { register() {} };
+    return { session, arena: installRoomArena(hub, session) };
+}
+
+test('game data between the pages of a room: a question and its answers', async () => {
+    const wire = [];
+    const peers = new Map([[1, 'Ann'], [2, 'Bo']]);
+    const first = roomOf(1, peers, wire);
+    const second = roomOf(2, peers, wire);
+    const got = [];
+    first.arena.receive(DATA_CAPTURES, (bytes, from) => got.push([from, bytes.length]));
+    second.arena.answer(DATA_CAPTURES, async () => [Uint8Array.of(1, 2, 3), Uint8Array.of(4)]);
+    assert.equal(second.arena.ask(DATA_CAPTURES), false); // only the room's first asks
+    assert.equal(first.arena.ask(DATA_CAPTURES), true);
+    const deliver = async () => {
+        while (wire.length) {
+            const { from, dst, bytes } = wire.shift();
+            (dst === 1 ? first : second).session.onArena(from, bytes);
+            await settle();
+        }
+    };
+    await deliver();
+    assert.deepEqual(got, [[2, 3], [2, 1]]);
+    first.arena.stop();
+    second.arena.stop();
 });
