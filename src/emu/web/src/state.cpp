@@ -1,6 +1,7 @@
 // Copyright (c) 2026 EKA2L1 Team.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <web/diag_exits.h>
+#include <web/resgen.h>
 #include <web/state.h>
 
 #include <common/algorithm.h>
@@ -322,6 +323,9 @@ namespace eka2l1::web {
         pkgmngr->migrate_legacy_registries();
 
         register_draw_callback();
+
+        // Reset Generation keeps the start of its own battles for its online ones (resgen.cpp).
+        install_resgen_capture(symsys.get());
 
         stage_two_inited = true;
         return true;

@@ -217,7 +217,7 @@ namespace eka2l1::enhance {
             debug_hook &hook = debug_hooks_[n];
             addresses_of(hook.image, hook.hash, hook.offset, hook.addresses, processes);
             for (std::size_t a = 0; a < hook.addresses.size(); a++) {
-                targets_[hook.addresses[a] & ~1U].push_back({ true, static_cast<std::uint32_t>(n), processes[a] });
+                targets_[hook.addresses[a] & ~1U].push_back({ TARGET_DEBUG, static_cast<std::uint32_t>(n), processes[a] });
             }
         }
 
@@ -225,7 +225,15 @@ namespace eka2l1::enhance {
             profile_hook &hook = profile_hooks_[n];
             addresses_of(hook.image, hook.hash, hook.offset, hook.addresses, processes);
             for (std::size_t a = 0; a < hook.addresses.size(); a++) {
-                targets_[hook.addresses[a] & ~1U].push_back({ false, static_cast<std::uint32_t>(n), processes[a] });
+                targets_[hook.addresses[a] & ~1U].push_back({ TARGET_PROFILE, static_cast<std::uint32_t>(n), processes[a] });
+            }
+        }
+
+        for (std::size_t n = 0; n < native_hooks_.size(); n++) {
+            native_entry &hook = native_hooks_[n];
+            addresses_of(hook.image, hook.hash, hook.offset, hook.addresses, processes);
+            for (std::size_t a = 0; a < hook.addresses.size(); a++) {
+                targets_[hook.addresses[a] & ~1U].push_back({ TARGET_NATIVE, static_cast<std::uint32_t>(n), processes[a] });
             }
         }
 
@@ -242,14 +250,14 @@ namespace eka2l1::enhance {
             // away with its process: look the addresses up again both times.
             k->register_codeseg_loaded_callback([this](const std::string &, kernel::process *, codeseg_ptr) {
                 const std::lock_guard<std::mutex> guard(lock_);
-                if (!debug_hooks_.empty() || !profile_hooks_.empty()) {
+                if (!debug_hooks_.empty() || !profile_hooks_.empty() || !native_hooks_.empty()) {
                     resolve();
                 }
             });
 
             k->register_process_exit_callback([this](kernel::process *ended) {
                 const std::lock_guard<std::mutex> guard(lock_);
-                if (!debug_hooks_.empty() || !profile_hooks_.empty()) {
+                if (!debug_hooks_.empty() || !profile_hooks_.empty() || !native_hooks_.empty()) {
                     resolve();
                 }
 
@@ -341,7 +349,11 @@ namespace eka2l1::enhance {
             ctx.i = 0;
             ctx.p = 0;
 
-            if (to.debug) {
+            if (to.kind == TARGET_NATIVE) {
+                if (to.index < native_hooks_.size() && native_hooks_[to.index].func) {
+                    native_hooks_[to.index].func(pr, cpu);
+                }
+            } else if (to.kind == TARGET_DEBUG) {
                 if (to.index < debug_hooks_.size()) {
                     run_debug(debug_hooks_[to.index], ctx, skip, ret, has_ret);
                 }
@@ -1537,6 +1549,21 @@ namespace eka2l1::enhance {
         }
 
         return made;
+    }
+
+    void engine::add_native(const std::string &image, const std::uint32_t hash, const std::uint32_t offset, native_hook func) {
+        kernel_system *k = kern();
+        k->lock();
+        {
+            const std::lock_guard<std::mutex> guard(lock_);
+            native_hooks_.push_back({ common::lowercase_string(image), hash, offset, std::move(func), {} });
+            resolve();
+        }
+        k->unlock();
+    }
+
+    void add_native_hook(system *sys, const std::string &image, const std::uint32_t hash, const std::uint32_t offset, native_hook func) {
+        engine::of(sys).add_native(image, hash, offset, std::move(func));
     }
 
     void set_sink(system *sys, sink *target) {

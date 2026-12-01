@@ -173,13 +173,29 @@ namespace eka2l1::enhance {
          */
         void complete_at_present();
 
+        void add_native(const std::string &image, std::uint32_t hash, std::uint32_t offset, native_hook func);
+
     private:
-        // Where a hooked address leads: a debug hook or a profile hook, for
+        // Where a hooked address leads: a debug hook, a profile hook or a native one, for
         // the process the code is loaded in.
+        enum target_kind : std::uint8_t {
+            TARGET_PROFILE,
+            TARGET_DEBUG,
+            TARGET_NATIVE
+        };
+
         struct target {
-            bool debug;
+            target_kind kind;
             std::uint32_t index;
             kernel::process *process;
+        };
+
+        struct native_entry {
+            std::string image;
+            std::uint32_t hash = 0;
+            std::uint32_t offset = 0;
+            native_hook func;
+            std::vector<std::uint32_t> addresses;
         };
 
         system *sys_;
@@ -190,6 +206,7 @@ namespace eka2l1::enhance {
 
         std::vector<debug_hook> debug_hooks_;
         std::uint32_t next_debug_id_ = 1;
+        std::vector<native_entry> native_hooks_;
 
         std::string profile_name_;
         std::vector<profile_hook> profile_hooks_;

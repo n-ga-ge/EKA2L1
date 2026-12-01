@@ -62,6 +62,7 @@ import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
 import { InetHub, hasInet } from './inet.js';
 import { installRoomArena } from './arena/room.js';
+import { resetGeneration, CAPTURES_PATH } from './arena/resgen.js';
 import { gameSettingsPath, lobbiesFor, parseGameSettings } from './arena/settings.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
@@ -2238,6 +2239,17 @@ async function main() {
   // name and password logs in, nothing is kept, and the players of one room
   // meet on the game server of its first member's page (arena/room.js).
   if (page.inet) page.arena = installRoomArena(page.inet, page.net, { log: (line) => console.info(`arena: ${line}`) });
+  // Reset Generation's own game server (CasinoSystem and its battles), which
+  // starts battles from those the room's first player played alone.
+  if (page.arena) {
+    page.arena.snap.addService(resetGeneration({
+      log: (line) => console.info(`arena: ${line}`),
+      captures: async () => {
+        const res = await page.emu.request('GET', `/v1/files?path=${encodeURIComponent(CAPTURES_PATH)}`);
+        return res.ok ? res.body : null;
+      },
+    }));
+  }
   wireMultiplayerDialog();
   wireAudio();
   startFpsReadout();
