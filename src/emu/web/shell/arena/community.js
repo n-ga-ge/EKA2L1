@@ -495,6 +495,13 @@ export function rankingAnswer(root) {
             header.pop();
         }
     }
+    // The player's own skills: one row name|rank|points|wins|losses|draws
+    // (PhantomLink's playerskills rows). Without it the N-Gage 2.0 Play Now
+    // (Snakes Subsonic's Filtered Mode) waits for the profile until its
+    // countdown runs out, logs out and starts again.
+    if (operation === 'getplayer' && board === 'playerskills' && params.name) {
+        return '0\nOK\n' + header.join('|') + '\n' + [params.name.replace(/[|\n]/g, ''), 0, 0, 0, 0, 0].join('|') + '\n';
+    }
     return '0\nOK\n' + header.join('|') + '\n';
 }
 

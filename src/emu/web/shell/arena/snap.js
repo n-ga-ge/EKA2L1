@@ -659,6 +659,20 @@ export class SnapServer {
         return list;
     }
 
+    // The lobbies a game's class has, by name (a game's own settings name the
+    // one its Play Now looks for: settings.js). Kept for the class's first
+    // lobby list, and opened now when the class has lobbies already.
+    nameLobbies(gameClass, names) {
+        const wanted = names.map((name) => String(name).trim()).filter(Boolean);
+        if (!gameClass || !wanted.length) {
+            return;
+        }
+        this.lobbyNames = { ...this.lobbyNames, [gameClass]: wanted };
+        if ([...this.lobbies.values()].some((l) => l.gameClass === gameClass)) {
+            wanted.forEach((name) => this.lobbyByName(name, gameClass, true));
+        }
+    }
+
     createLobby(name, gameClass) {
         const lobby = { id: this.nextLobby++, name: name.slice(0, 15), gameClass, max: 200 };
         this.lobbies.set(lobby.id, lobby);
@@ -786,9 +800,13 @@ export class SnapServer {
         if (!max || max > 64) {
             max = 4;
         }
+        // {name[16], max, password[16], word, status}: the room's first status
+        // (STAT). The N-Gage 2.0 Play Now creates rooms with 0x10000000 and
+        // finds them (op 73) by that bit.
+        const status = m.body.length >= 44 ? be32(m.body, 40) : 0;
         const room = {
             id: this.nextRoom++, name: readName(m.body, 0, 16) || 'Room', lobby: session.lobby,
-            gameClass: session.gameClass, max, status: 0, owner: session.uid, attrs: new Map(), members: [],
+            gameClass: session.gameClass, max, status, owner: session.uid, attrs: new Map(), members: [],
         };
         this.rooms.set(room.id, room);
         this.log('snap: ' + session.name + ' created room ' + room.id + ' "' + room.name + '" (max ' + max + ')');
