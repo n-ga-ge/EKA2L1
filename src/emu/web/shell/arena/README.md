@@ -22,6 +22,7 @@ arena.stats();   // what each part counts, the last requests and messages
 | `community.js` | the web services: SOAP accounts, profiles and ratings, the ranking, achievement, upload and update servlets, the default profile picture, the Store's front page and the Rankings page | TCP `new.arena.n-gage.com:80`, `showroom.n-gage.com:80`, `playapps.ngage.mobi:80` |
 | `xmpp.js` | the Jabber (SegaChat) server: stream, `jabber:iq:auth`, roster, offline messages, browse, presence, the older SDK's score reports | TCP `imps.arena.n-gage.com:5222` |
 | `snap.js` | the SNAP lobby and room server: framing, reliable delivery, login (direct or with the challenge), lobbies, rooms, attributes, searches, game data | UDP port 9090 of every game's SNAP host |
+| `resgen.js`, `resgen-data.js` | Reset Generation's own game server behind its SNAP rooms: CasinoSystem (log in, statistics, Quick Match) and the battles, started from the start of a battle the room's first player played alone (kept by the emulator, `web/src/resgen.cpp`) | the rooms `CasinoSystem` and `table_N` of the lobby `resgen` |
 | `crypto.js` | Blowfish (ECB) and SHA-1 for the SNAP challenge | |
 | `xml.js`, `bytes.js` | a small XML reader (SOAP and the Jabber stream) and byte helpers | |
 
@@ -40,9 +41,15 @@ original servers back for real clients:
 - **PhantomLink** (MIT): `docs/ARENA.md` (sections "SNAP", "Friends and chat",
   "Worms World Party") and `server/src/gcs_snap.c`. Arena games of the
   original N-Gage (Rifts, Pocket Kingdom, Pathway to Glory) on real hardware.
-- **restart-generation**: `docs/protocol.md`, Reset Generation's PC build,
-  which speaks SNAP Mobile 1.4.4 over TCP: a different protocol, not used
-  here (the phone build's config names `snap.rg.arena.n-gage.com` UDP 9090).
+- **restart-generation** (GPL-3.0): `docs/protocol.md` and `docs/re/`,
+  Reset Generation's PC build. Its SNAP Mobile 1.4.4 gateway over TCP is a
+  different protocol and not used here (the phone build's config names
+  `snap.rg.arena.n-gage.com` UDP 9090), but the game's own layer inside the
+  SNAP rooms is the same on the phone: the engine's message layer (MT),
+  CasinoSystem's messages, the battle's GameMessages and join handshake, the
+  Game and snapshot layouts, the random generator, and how the battle server
+  ends phases. `resgen.js` and `resgen-data.js` are written from those
+  descriptions; that the phone speaks them was seen with two pages.
 
 What each module takes from where:
 
@@ -132,8 +139,26 @@ What each module takes from where:
   high_seize/server.py: what two kkClient 2.1 clients needed).
 - **Game data** (`snap.js`): 15 to the room and 16 `{count, user ids, data}` to
   some members, passed on with their reliability and the 0x0400 flag, 16
-  with its list; 17 is for a game server, which is not here: dropped
-  (PhantomLink gcs_snap.c).
+  with its list; 17 is for a game server: dropped, unless the room is a
+  service's (PhantomLink gcs_snap.c).
+- **Services** (`snap.js` `addService`): a game's server behind its rooms, as
+  PhantomLink's `gcs_snap_game`. Its fixed rooms exist before anybody enters
+  (made when a player of the class looks with 11, 72 or 73); in its rooms
+  every member's game data (15, 16 or 17) goes to the service only, members
+  are not told of each other, and the service answers one member with 16
+  `{1, that member's id}` from user 0 (`gcs_snap_send_user_data`). Reset
+  Generation's phone sends 17 and takes 16 so.
+- **Reset Generation** (`resgen.js`, restart-generation's docs/protocol.md):
+  the server speaks first in each of its rooms (PING with a word); the game
+  sends its messages to the server with 17. CasinoSystem answers log in,
+  statistics, rankings, achievements, the friendly list (empty) and the ranked
+  casino's Quick Match; a table is a room `table_N`, its address in
+  MATCHED_UP `naf://snap.rg.arena.n-gage.com:9090/table_N`. The battle:
+  the join handshake, every order acknowledged and passed on, EndTurn when
+  every player placed its tile (phase 2) or fired its cannons (phase 5), and
+  at a player's own end-turn request in phase 4. A battle starts from a kept
+  battle start with as many castles as players, else the smallest bigger one
+  (its other castles stay empty), with a new seed and environment.
 
 ## Guessed, or chosen where the documents differ
 

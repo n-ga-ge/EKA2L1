@@ -22,6 +22,7 @@ add_executable(eka2l1_web
         src/net.cpp
         src/persist.cpp
         src/recompiler.cpp
+        src/resgen.cpp
         src/slow.cpp
         src/waits.cpp
         src/state.cpp
@@ -36,6 +37,7 @@ target_link_libraries(eka2l1_web PRIVATE
         config
         cpu
         drivers
+        enhance
         lunasvg
         epoc
         epockern

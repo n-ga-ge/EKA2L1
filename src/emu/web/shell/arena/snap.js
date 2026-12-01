@@ -6,7 +6,10 @@
 // nafSettings (snap.mhp.arena.n-gage.com, snap.worms..., UDP port 9090); the
 // NAF libraries in the games speak the SNAP of the original N-Gage Arena. The
 // server keeps lobbies and game rooms and passes game data between the members
-// of a room; there is no game server behind a room (operation 17 is dropped).
+// of a room. A game whose rooms have a game server behind them gets one as a
+// service (addService): rooms that always exist, whose members' game data
+// (operations 15, 16 and 17) goes to the service and not to the others, and
+// which answers each member alone (operation 16 addressed to that member).
 //
 // Several pages. A room is shared by the players of one site room, so the
 // server's whole state lives in one SnapServer, and each player reaches it
@@ -236,6 +239,69 @@ export class SnapServer {
         this.counters = { datagramsIn: 0, datagramsOut: 0, resends: 0, bad: 0, dropped: 0 };
         this.trace = [];
         this.timer = null;
+        this.services = [];
+    }
+
+    // A game server behind rooms of a game class (PhantomLink's gcs_snap_game):
+    //   service.gameClass, service.rooms: [{ name, lobby }]  rooms that always exist
+    //   service.data(room, uid, bytes)    game data a member sent into one of its rooms
+    //   service.joined(room, uid), service.left(room, uid), service.tick(now)
+    // and it is handed `api` (attach): send(uid, bytes) to a member,
+    // openRoom(name, lobbyName, max) and closeRoom(room) for rooms of its own,
+    // nameOf(uid), log(text).
+    addService(service) {
+        this.services.push(service);
+        service.attach?.({
+            send: (uid, bytes) => this.sendToMember(uid, bytes),
+            openRoom: (name, lobbyName, max = 64) => this.openServiceRoom(service, name, lobbyName, max),
+            closeRoom: (room) => this.closeServiceRoom(room),
+            nameOf: (uid) => this.sessionOf(uid)?.name || '',
+            log: (text) => this.log(text),
+        });
+    }
+
+    openServiceRoom(service, name, lobbyName, max) {
+        const lobby = this.lobbyByName(lobbyName, service.gameClass, true) || this.lobbiesOf(service.gameClass)[0];
+        const room = {
+            id: this.nextRoom++, name, lobby: lobby.id, gameClass: service.gameClass, max, status: 1, owner: 0,
+            attrs: new Map(), members: [], service,
+        };
+        this.rooms.set(room.id, room);
+        this.log('snap: ' + name + ' (room ' + room.id + ') answered by the page');
+        return room;
+    }
+
+    closeServiceRoom(room) {
+        for (const member of this.members(room)) {
+            this.leaveRoom(member);
+        }
+        this.rooms.delete(room.id);
+    }
+
+    // The fixed rooms of the services of a game class, made when its players look.
+    serviceRooms(gameClass) {
+        for (const service of this.services) {
+            if (service.gameClass !== gameClass) {
+                continue;
+            }
+            for (const spec of service.rooms || []) {
+                const there = [...this.rooms.values()].some((r) => r.service === service && r.name === spec.name);
+                if (!there) {
+                    this.openServiceRoom(service, spec.name, spec.lobby, 64).fixed = true;
+                }
+            }
+        }
+    }
+
+    // Game data from a service to one member: operation 16 with the member as
+    // its only receiver, from user 0 (gcs_snap_send_user_data).
+    sendToMember(uid, bytes) {
+        const session = this.sessionOf(uid);
+        if (!session) {
+            return false;
+        }
+        this.message(session, OP.PRIVATE_DATA, concat(words(1, uid), bytes), { flags: F_REL, user: 0 });
+        return true;
     }
 
     attach(playerId, send, { address } = {}) {
@@ -365,6 +431,9 @@ export class SnapServer {
     }
 
     tick(now = this.now()) {
+        for (const service of this.services) {
+            service.tick?.(now);
+        }
         for (const session of [...this.sessions.values()]) {
             if (session.loggedIn && now - session.heard >= this.idleMs) {
                 // logged out, but still attached: a new login on the same
@@ -542,9 +611,15 @@ export class SnapServer {
             case OP.DATA:
             case OP.PRIVATE_DATA:
                 return this.onData(session, m);
-            case OP.TO_SERVER:
-                this.log('snap: ' + m.body.length + ' bytes for a game server dropped (none here)');
+            case OP.TO_SERVER: {
+                const room = this.rooms.get(session.room);
+                if (room && room.service) {
+                    room.service.data(room, session.uid, m.body);
+                } else {
+                    this.log('snap: ' + m.body.length + ' bytes for a game server dropped (none here)');
+                }
                 return undefined;
+            }
             case OP.ECHO:
                 // the client's echo packet (ArenaGlue's ResultEchoPacketCallback):
                 // its data back to it, as it came; NAFSNAPComm hands an
@@ -832,6 +907,11 @@ export class SnapServer {
         const others = this.members(room);
         room.members.push(session.uid);
         session.room = room.id;
+        if (room.service) {
+            // each member's line to the server is its own: the others are not told
+            room.service.joined?.(room, session.uid);
+            return;
+        }
         for (const other of others) {
             this.message(other, OP.JOIN, this.userEntry(session), { flags: F_REL });
         }
@@ -846,6 +926,10 @@ export class SnapServer {
         }
         room.members = room.members.filter((uid) => uid !== session.uid);
         const others = this.members(room);
+        if (room.service) {
+            room.service.left?.(room, session.uid);
+            return;
+        }
         for (const other of others) {
             this.message(other, OP.LEAVE, words(session.uid), { flags: F_REL });
         }
@@ -912,6 +996,7 @@ export class SnapServer {
     // game class, 40-byte entries) and op 72 with room criteria: open rooms
     // that are not full and match.
     onRooms(session, m, all, criteria = parseCriteria(m.body)) {
+        this.serviceRooms(session.gameClass);
         const lobby = m.op === OP.ROOMS && m.body.length >= 4 && this.lobbies.has(be32(m.body, 0))
             ? be32(m.body, 0) : session.lobby;
         const matches = [...this.rooms.values()].filter((room) => {
@@ -999,6 +1084,15 @@ export class SnapServer {
     onData(session, m) {
         const room = this.rooms.get(session.room);
         if (!room) {
+            return;
+        }
+        if (room.service) {
+            let payload = m.body;
+            if (m.op === OP.PRIVATE_DATA) {
+                const count = m.body.length >= 4 ? be32(m.body, 0) : 0;
+                payload = m.body.subarray(Math.min(m.body.length, 4 + 4 * count));
+            }
+            room.service.data(room, session.uid, payload);
             return;
         }
         let targets = null;

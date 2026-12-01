@@ -3,12 +3,21 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace eka2l1 {
     class system;
+}
+
+namespace eka2l1::kernel {
+    class process;
+}
+
+namespace eka2l1::arm {
+    class core;
 }
 
 namespace eka2l1::control {
@@ -203,4 +212,17 @@ namespace eka2l1::enhance {
      * \returns False when the request is for neither.
      */
     bool handle_request(system *sys, const control::request &req, control::response &res);
+
+    /**
+     * Run `func` each time the code at `offset` from the start of an image's
+     * code (named as its file, any letter case; `hash` 0 for any) is about to
+     * run, in the process that runs it, with the guest's registers in `cpu`.
+     * It may read and write the guest's memory and registers. Unlike the
+     * scripting manager's breakpoints it writes nothing into the code, so a
+     * game that checks its own code is not disturbed. It needs the
+     * interpreter's hooks (dyncom); the recompiler leaves hooked addresses to
+     * the interpreter.
+     */
+    using native_hook = std::function<void(kernel::process *pr, arm::core *cpu)>;
+    void add_native_hook(system *sys, const std::string &image, std::uint32_t hash, std::uint32_t offset, native_hook func);
 }
