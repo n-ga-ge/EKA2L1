@@ -6,7 +6,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseGameSettings, gameSettingsPath } from '../shell/arena/settings.js';
+import { parseGameSettings, gameSettingsPath, lobbiesFor } from '../shell/arena/settings.js';
 import { SnapServer } from '../shell/arena/snap.js';
 
 function record(kind, key, tail) {
@@ -62,4 +62,11 @@ test('the SNAP server opens the named lobby, before or after the class has lobbi
     after.nameLobbies(77, ['Ann Lobby']);
     assert.deepEqual(after.lobbiesOf(77).map((l) => l.name).sort(), ['Ann Lobby', 'Lobby']);
     assert.deepEqual(after.lobbiesOf(78).map((l) => l.name), ['Lobby']);
+});
+
+test('the lobbies of a game: its own, else the known ones of its class (Pro Series Golf: its courses)', () => {
+    assert.deepEqual(lobbiesFor({ gameClass: 58510, lobby: 'Multiplayer' }), ['Multiplayer']);
+    assert.deepEqual(lobbiesFor({ gameClass: 20309, lobby: '' }).slice(0, 2), ['Isola', 'Veridian']);
+    assert.deepEqual(lobbiesFor({ gameClass: 33810, lobby: '' }), []);
+    assert.deepEqual(lobbiesFor(null), []);
 });

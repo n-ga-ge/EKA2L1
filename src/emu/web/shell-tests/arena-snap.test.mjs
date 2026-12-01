@@ -385,6 +385,9 @@ test('two players: a room is created, found, joined, and game data passes betwee
     // as it was sent: the receiver finds itself in the list, the header names the sender
     assert.deepEqual([be32(secret.body, 0), be32(secret.body, 4)], [1, ann.uid]);
     assert.equal(secret.user, bo.uid);
+    // an echo packet comes back to its sender
+    bo.send(20, Uint8Array.from([0x4b]), F_REL | F_ONE);
+    assert.deepEqual([...bo.take(20).body], [0x4b]);
     bo.send(OP.TO_SERVER, ascii('to nobody'));
     assert.equal(ann.inbox.length, 0);
 

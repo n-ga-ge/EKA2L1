@@ -75,7 +75,7 @@ const hexOf = (bytes) => Array.from(bytes.subarray(0, 96), (b) => b.toString(16)
 
 export const OP = {
     ACK: 0, CONNECT: 1, LOGOUT: 2, LOBBY_INFO: 3, CREATE_ROOM: 4, JOIN: 6, LEAVE: 7, ATTR: 8, ATTR_GET: 9,
-    USERS: 10, ROOMS: 11, PLAYER_STATE: 13, LOBBIES: 14, DATA: 15, PRIVATE_DATA: 16, TO_SERVER: 17,
+    USERS: 10, ROOMS: 11, PLAYER_STATE: 13, ECHO: 20, LOBBIES: 14, DATA: 15, PRIVATE_DATA: 16, TO_SERVER: 17,
     FAIL: 39, OK: 40, LOGIN_OK: 41, LOGIN: 44, ACCEPTED: 45, CHALLENGE: 64, PROOF: 65, GAME_LOBBIES: 71,
     SELECT_LOBBIES: 72, SELECT_ROOMS: 73,
 };
@@ -545,6 +545,11 @@ export class SnapServer {
             case OP.TO_SERVER:
                 this.log('snap: ' + m.body.length + ' bytes for a game server dropped (none here)');
                 return undefined;
+            case OP.ECHO:
+                // the client's echo packet (ArenaGlue's ResultEchoPacketCallback):
+                // its data back to it, as it came; NAFSNAPComm hands an
+                // incoming op 20 to that callback
+                return this.message(session, OP.ECHO, m.body, { flags: m.flags & F_REL, cmd: m.cmd });
             case 5: case 12: case OP.PLAYER_STATE: case 37: case 67: case 70: case 74: case 75:
                 // not identified: success, as PhantomLink's server answers them
                 return this.result(session, m, true, 0);
