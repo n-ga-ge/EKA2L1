@@ -60,6 +60,9 @@ import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
 import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside } from './ngage2.js';
 import { FP1_LIBRARIES, stubLibrary } from './compat.js';
+import { InetHub, hasInet } from './inet.js';
+import { installRoomArena } from './arena/room.js';
+import { gameSettingsPath, parseGameSettings } from './arena/settings.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
@@ -80,6 +83,9 @@ const page = {
   emu: null,
   input: null,
   net: null, // the multiplayer Session (net.js), once the emulator is up
+  // The guest's TCP and UDP (inet.js): an InetHub, made before any game is
+  // launched; services for the names a game connects to register with it.
+  inet: null,
   support: null,
   // What the page does by itself on a slow device (adapt.js): the session's
   // state ({ device, canvas, rest }) and `lowered`, the canvas the picture is
@@ -230,6 +236,23 @@ async function removeCard() {
   await page.emu.request('DELETE', '/v1/card');
 }
 
+// An N-Gage 2.0 game's own online settings name the lobby its Play Now looks
+// for (arena/settings.js): the page's game server opens it.
+async function nameArenaLobby(app) {
+  if (!page.arena || !page.arena.snap) return;
+  try {
+    const res = await page.emu.request('GET', `/v1/files?path=${encodeURIComponent(gameSettingsPath(app.uid))}`);
+    if (!res.ok) return;
+    const found = parseGameSettings(res.body);
+    if (found.gameClass && found.lobby) {
+      page.arena.snap.nameLobbies(found.gameClass, [found.lobby]);
+      console.info(`arena: the game's lobby is "${found.lobby}" (game class ${found.gameClass})`);
+    }
+  } catch (error) {
+    console.info(`arena: no lobby from the game's settings: ${error.message}`);
+  }
+}
+
 async function launch(app) {
   setStatus(`Starting ${app.name}…`);
   if (!(page.ended && page.ended.stopped)) page.ended = null;
@@ -246,6 +269,7 @@ async function launch(app) {
   const status = await page.emu.call('GET', '/v1/status');
   if (status.screen && status.screen.width) page.screen = { width: status.screen.width, height: status.screen.height };
   if (page.platform === 'ngage2') followScreen();
+  if (page.platform === 'ngage2') nameArenaLobby(app);
 
   applyBindings();
   applyDisplay();
@@ -1771,6 +1795,7 @@ function renderMultiplayer() {
 // The session changed: the room, its players or the state of the connection.
 function netChanged() {
   const net = page.net;
+  if (page.arena) page.arena.follow();
   renderNetChip();
   if ($('multiplayer').open) renderMultiplayer();
   followVisibility();
@@ -2190,6 +2215,13 @@ async function main() {
   }
 
   emu.onEvent((name) => { onEmulatorEvent(name).catch(reportError); });
+  if (hasInet(emu.module)) {
+    page.inet = new InetHub(emu.module);
+    // Every place a game tries, once each, for whoever reads the console.
+    page.inet.onattempt = ({ proto, host, port, served }) => {
+      console.info(`inet: the game tries ${proto} ${host}:${port}${served ? '' : ' (nothing answers there)'}`);
+    };
+  }
   page.input = new Input((scancode, down) => { if (!page.paused) emu.key(scancode, down); });
   page.input.attachKeyboard();
   page.input.attachButtons(document.body);
@@ -2200,6 +2232,10 @@ async function main() {
   wireDisplayDialog();
   wireSavesDialog();
   page.net = new Session(emu.module, async () => new RelayTransport(await relayBase()), (method, target, body) => emu.request(method, target, body));
+  // The N-Gage 2.0 service (N-Gage Arena), answered by the page itself: any
+  // name and password logs in, nothing is kept, and the players of one room
+  // meet on the game server of its first member's page (arena/room.js).
+  if (page.inet) page.arena = installRoomArena(page.inet, page.net, { log: (line) => console.info(`arena: ${line}`) });
   wireMultiplayerDialog();
   wireAudio();
   startFpsReadout();

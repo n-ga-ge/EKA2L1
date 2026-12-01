@@ -22,7 +22,12 @@
 #include <services/socket/server.h>
 
 #include <common/log.h>
+#include <common/platform.h>
 #include <common/thread.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <services/internet/protocols/web/inet_web.h>
+#endif
 
 #if EKA2L1_PLATFORM(WIN32)
 #include <ws2tcpip.h>
@@ -43,6 +48,12 @@ namespace eka2l1::epoc::internet {
     }
 
     void add_internet_stack_protocols(socket_server *sock, const bool oldarch) {
+#if EKA2L1_PLATFORM(WEB)
+        // A page has no sockets: its own code answers the guest (web/inet_web.h).
+        web::add_protocols(sock, oldarch);
+        return;
+#endif
+
         const auto host_port_mapper = std::make_shared<internet::host_port_mapper>();
         for (const auto id : { INET_TCP_PROTOCOL_ID, INET_UDP_PROTOCOL_ID }) {
             std::unique_ptr<epoc::socket::protocol> inet_br_pr = std::make_unique<inet_bridged_protocol>(

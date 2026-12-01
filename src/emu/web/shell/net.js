@@ -69,6 +69,9 @@ import { siteConfig } from './catalog.js';
 // events above. Nothing outside RelayTransport may know about WebSocket.
 
 export const MAX_FRAME = 32768;
+// The first byte of a frame of the page's N-Gage service (arena/), which the
+// room's other pages hand to theirs instead of to the emulator.
+export const ARENA_MAGIC = 0xa4;
 export const MAX_PLAYERS = 8;
 export const NAME_LENGTH = 24;
 
@@ -684,6 +687,17 @@ export class Session {
     transport.connect(wanted);
   }
 
+  // One frame of the page's N-Gage service to member `dst`; false when it
+  // cannot go now (no room, or too long).
+  sendArena(dst, bytes) {
+    if (this.state !== 'open' || !this.transport || !this.peers.has(dst) || bytes.length + 1 > MAX_FRAME) return false;
+    const frame = new Uint8Array(bytes.length + 1);
+    frame[0] = ARENA_MAGIC;
+    frame.set(bytes, 1);
+    this.transport.send(dst, frame);
+    return true;
+  }
+
   // Leaves the room. Safe to call at any time.
   leave() {
     this.attempt++;
@@ -865,6 +879,13 @@ export class Session {
   }
 
   onFrame(src, bytes) {
+    // A frame of the page's own N-Gage service (arena/), not the emulator's:
+    // its first byte is ARENA_MAGIC, which no Bluetooth frame begins with
+    // (theirs is 0xB7, services/.../bluetooth/protocols/web/stack.h).
+    if (bytes.length > 1 && bytes[0] === ARENA_MAGIC) {
+      if (this.state === 'open' && this.peers.has(src) && this.onArena) this.onArena(src, bytes.subarray(1));
+      return;
+    }
     if (this.state !== 'open' || !this.linked || !this.peers.has(src) || bytes.length < 1 || bytes.length > MAX_FRAME) return;
     const module = this.module;
     if (!this.scratch) this.scratch = module._malloc(MAX_FRAME);

@@ -19,6 +19,7 @@
 
 #include <web/diag.h>
 #include <web/diag_exits.h>
+#include <web/inet.h>
 #include <web/input.h>
 #include <web/net.h>
 #include <web/persist.h>
@@ -423,6 +424,7 @@ int main(int argc, char **argv) {
     setup_control();
     state.input.start();
     web::net_setup(notify_page);
+    web::inet_setup();
     web::diag_setup(state);
     web::exits_setup(notify_page);
 
@@ -455,6 +457,7 @@ int main(int argc, char **argv) {
 
         control::response written;
         if (write_piece(pending.request, written) || web::net_route(pending.request, written)
+            || web::inet_route(pending.request, written)
             || web::diag_route(pending.request, written) || web::exits_route(pending.request, written)
             || web::recompiler_route(pending.request, written) || web::slow_route(pending.request, written)
             || web::input_route(state.input, pending.request, written) || web::waits_route(pending.request, written)) {

@@ -169,6 +169,17 @@ namespace eka2l1::manager {
 
         breakpoint_info_list breakpoint_wait_patch; ///< Breakpoints that still require patching
 
+        // A word of an image's code replaced once, when the image is attached
+        // to a process (register_code_patch): no breakpoint stays behind.
+        struct code_patch {
+            std::string lib_name_; ///< Lower case.
+            std::uint32_t addr_; ///< Linked address in the image.
+            std::uint32_t uid3_;
+            std::uint32_t seghash_;
+            std::uint32_t value_;
+        };
+        std::vector<code_patch> code_patches;
+
         std::size_t ipc_send_callback_handle;
         std::size_t ipc_complete_callback_handle;
         std::size_t breakpoint_hit_callback_handle;
@@ -263,6 +274,16 @@ namespace eka2l1::manager {
             const std::uint32_t method_hash, const std::uint32_t hook_offset, const std::uint32_t process_uid,
             const std::uint32_t uid3, breakpoint_hit_func func);
         std::uint32_t register_ipc(const std::string &server_name, const int opcode, const int invoke_when, void* func);
+
+        /**
+         * \brief Replace one 32-bit word of an image's code when the image is attached.
+         *
+         * Unlike a breakpoint, nothing is written again at each process switch, so
+         * a game runs as fast as without it. For a change that needs no code of
+         * the emulator's to run: replacing a call with a no-op.
+         */
+        void register_code_patch(const std::string &lib_name, const std::uint32_t addr, const std::uint32_t uid3,
+            const std::uint32_t seghash, const std::uint32_t value);
 
         bool call_breakpoints(const std::uint32_t addr, const std::uint32_t process_uid);
 

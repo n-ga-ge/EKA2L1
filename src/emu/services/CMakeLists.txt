@@ -415,3 +415,11 @@ if (EKA2L1_WEB)
                 src/bluetooth/protocols/web/socket_web.cpp
                 src/bluetooth/protocols/web/stack.cpp)
 endif()
+
+# The guest's TCP and UDP in a browser: the page answers in place of host sockets.
+if (EKA2L1_WEB)
+        target_sources(epocservs PRIVATE
+                include/services/internet/protocols/web/inet_web.h
+                src/internet/protocols/web/hub.cpp
+                src/internet/protocols/web/socket_web.cpp)
+endif()
