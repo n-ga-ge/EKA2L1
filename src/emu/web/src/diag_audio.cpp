@@ -21,6 +21,19 @@
 //                   as old as the suspension)
 //   streamsCutShort streams ended because their source gave less than asked
 //                   for; a clip that simply reached its end counts too
+//   clips           the audio player's MP3 files (a song a game keeps as a
+//                   file; player_minimp3.cpp):
+//     opened          files and descriptors opened
+//     refused         those refused because they hold no MP3, which is all the
+//                     player decodes in this build: the game was told "not
+//                     supported" and plays without that sound
+//     durationMs      the length of the clip opened last
+//     decodedMs       how far into the clip that played last the mixer has
+//                     decoded: the place being heard, give or take a frame and
+//                     what waits in the ring
+//     positionMs      the position the game was told when it asked last
+//     positionReads   times it asked; a game that times itself by its song
+//                     asks every frame
 //   mixer           the mixer thread:
 //     intervalMs      how long it sleeps between two top-ups
 //     lateAfterMs     a wakeup this much later than asked for counts as late
@@ -44,10 +57,10 @@
 //     underrunFrames  frames missing from them (it plays silence instead)
 //     gaps            runs of such blocks, which is what is heard as one gap
 //
-// All but rate, attached, capacity, fill, targetMs, sounding, streams and
-// playing are totals since the page loaded; the worklet's wrap at 2^32. An
-// empty ring while the game is silent is no underrun: the worklet looks at
-// `sounding` to tell.
+// All but rate, attached, capacity, fill, targetMs, sounding, streams,
+// playing and the clips' three times are totals since the page loaded; the
+// worklet's wrap at 2^32. An empty ring while the game is silent is no
+// underrun: the worklet looks at `sounding` to tell.
 
 #include <web/diag.h>
 #include <web/state.h>
@@ -85,6 +98,14 @@ namespace eka2l1::web {
             { "streams", counters.streams.load(std::memory_order_relaxed) },
             { "playing", counters.streams_playing.load(std::memory_order_relaxed) },
             { "streamsCutShort", total(counters.streams_cut_short) },
+            { "clips", control::json({
+                           { "opened", total(counters.clips_opened) },
+                           { "refused", total(counters.clips_refused) },
+                           { "durationMs", ms(counters.clip_duration_us) },
+                           { "decodedMs", ms(counters.clip_decoded_us) },
+                           { "positionMs", ms(counters.clip_position_us) },
+                           { "positionReads", total(counters.clip_position_reads) },
+                       }) },
             { "mixer", control::json({
                            { "intervalMs", drivers::WEB_AUDIO_MIX_INTERVAL_MS },
                            { "lateAfterMs", drivers::WEB_AUDIO_LATE_WAKEUP_MS },

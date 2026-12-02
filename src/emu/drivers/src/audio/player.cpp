@@ -20,6 +20,8 @@
 #include <common/platform.h>
 #if EKA2L1_HAS_FFMPEG
 #include <drivers/audio/backend/ffmpeg/player_ffmpeg.h>
+#else
+#include <drivers/audio/backend/minimp3/player_minimp3.h>
 #endif
 #include <drivers/audio/backend/minibae/player_minibae.h>
 #include <drivers/audio/backend/tinysoundfont/player_tsf.h>
@@ -67,6 +69,9 @@ namespace eka2l1::drivers {
 #if EKA2L1_HAS_FFMPEG
         case player_type_ffmpeg:
             return std::make_unique<player_ffmpeg>(aud);
+#else
+        case player_type_minimp3:
+            return std::make_unique<player_minimp3>(aud);
 #endif
 
         default:

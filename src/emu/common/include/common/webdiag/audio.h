@@ -44,6 +44,22 @@ namespace eka2l1::webdiag {
         // Streams ended because their source returned less than asked for
         // (stream_web.cpp). A clip that reached its end counts as well.
         std::atomic<std::uint64_t> streams_cut_short{ 0 };
+
+        // The audio player's MP3 files (drivers/audio/backend/minimp3/
+        // player_minimp3.cpp): sources it opened, and sources it refused
+        // because they hold no MP3 (the guest is told "not supported").
+        std::atomic<std::uint64_t> clips_opened{ 0 };
+        std::atomic<std::uint64_t> clips_refused{ 0 };
+        // Of the clip opened last, its length; of the clip that played last,
+        // how far into it the mixer has decoded (the place being heard, give
+        // or take a frame and what waits in the ring).
+        std::atomic<std::uint64_t> clip_duration_us{ 0 };
+        std::atomic<std::uint64_t> clip_decoded_us{ 0 };
+        // The position the guest was told when it asked last, and how many
+        // times it has asked: a game that times itself by its song asks
+        // every frame.
+        std::atomic<std::uint64_t> clip_position_us{ 0 };
+        std::atomic<std::uint64_t> clip_position_reads{ 0 };
     };
 
     inline audio_counters audio;
