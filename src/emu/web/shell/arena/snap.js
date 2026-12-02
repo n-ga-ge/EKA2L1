@@ -110,7 +110,20 @@ const A_HOST = fourcc('HOST');
 const RX_WINDOW = 64;     // reliable messages from a client buffered ahead
 const OUT_QUEUE = 128;    // reliable messages to a client waiting at most
 const SERIES_MS = 5000;
+// Game classes whose game data takes this long, in milliseconds, from one
+// member of a room to the others. Between two pages nothing takes time, and a
+// game written for phones on a mobile network may count on it:
+//   4130  AMF Bowling Pinbusters!. Before the first frame each game pings
+//         twice a second until it hears the other's ping, and it hears one
+//         only while it pings itself. The first to choose its bowler stopped
+//         pinging at the other's first ping, in the same instant, so the
+//         other never heard one and both said "Waiting for opponent." for
+//         ever (it went well only when the two fell into one tick). With the
+//         delay the first pings on for as long as the second's ping travels.
+export const DATA_DELAY_MS = new Map([[4130, 300]]);
+
 const LIST_MAX = 20;      // entries in one list answer (it fits one datagram)
+const ENTER_MS = 3000;    // a newcomer that does not ask for the room's users has entered after this
 
 // --- framing ----------------------------------------------------------------------
 
@@ -243,9 +256,11 @@ export class SnapServer {
         log = () => {}, now = () => Date.now(), login = 'direct', keyFor = () => null,
         address = '127.0.0.1', port = SNAP_PORT, defaultLobby = 'Lobby', lobbies = {},
         resendMs = 1000, resendMaxMs = 8000, idleMs = 30 * 60 * 1000, window = 16, debug = false,
+        dataDelay = DATA_DELAY_MS,
     } = {}) {
         Object.assign(this, { log, now, login, keyFor, address, port, defaultLobby, lobbyNames: lobbies,
-            resendMs, resendMaxMs, idleMs, window, debug });
+            resendMs, resendMaxMs, idleMs, window, debug, dataDelay });
+        this.later = [];             // { at, run }: game data on its way (dataDelay)
         this.sessions = new Map();   // playerId -> session
         this.lobbies = new Map();    // id -> { id, name, gameClass, max }
         this.rooms = new Map();      // id -> { id, name, lobby, gameClass, max, status, owner, attrs, members: [uid] }
@@ -326,6 +341,7 @@ export class SnapServer {
         const session = {
             player: playerId, send, address: address ?? this.address, name: '', uid: 0, gameClass: 0,
             loggedIn: false, challenge: null, nonce: null, accepted: null, lobby: 0, room: 0,
+            entering: 0, held: [],
             txRel: 0, txUnrel: 1, inflight: [], waiting: [], rxNext: 0, rxEarly: new Map(),
             seq0: [], series: 0, seriesSeq: 0, seriesAt: 0, heard: this.now(),
         };
@@ -447,7 +463,23 @@ export class SnapServer {
             { flags: F_REL | (request.flags & F_LOBBY), cmd: request.cmd });
     }
 
+    // Runs `run` after `ms` (in order with what else waits): on the server's
+    // clock, by tick(), and by a timer of its own while the server runs.
+    after(ms, run) {
+        this.later.push({ at: this.now() + ms, run });
+        if (this.timer) {
+            setTimeout(() => this.due(), ms + 1);
+        }
+    }
+
+    due(now = this.now()) {
+        while (this.later.length && this.later[0].at <= now) {
+            this.later.shift().run();
+        }
+    }
+
     tick(now = this.now()) {
+        this.due(now);
         for (const service of this.services) {
             service.tick?.(now);
         }
@@ -462,6 +494,9 @@ export class SnapServer {
                 session.inflight = [];
                 session.waiting = [];
                 continue;
+            }
+            if (session.entering && now - session.entering >= ENTER_MS) {
+                this.settle(session); // it never asked who is in the room
             }
             for (const entry of session.inflight) {
                 const interval = Math.min(this.resendMaxMs, this.resendMs * 2 ** (entry.tries - 1));
@@ -612,6 +647,10 @@ export class SnapServer {
                 this.leaveRoom(session);
                 session.loggedIn = false;
                 session.lobby = 0;
+                // what it has not acknowledged it will not: its library is
+                // gone, and resending for ever reached the next log in
+                session.inflight = [];
+                session.waiting = [];
                 return undefined;
             case OP.LOBBY_INFO: return this.onLobbyInfo(session, m);
             case OP.LOBBIES: return this.onLobbies(session, m);
@@ -933,11 +972,29 @@ export class SnapServer {
             this.message(other, OP.JOIN, this.userEntry(session), { flags: F_REL });
         }
         this.message(session, OP.ATTR, concat(words(room.id, A_HOST), words(room.owner)), { flags: F_REL });
+        // Until the newcomer has asked who is in the room (the last step of
+        // its entry), what the others change in the room waits for it.
+        if (others.length) {
+            session.entering = this.now();
+            session.held = [];
+        }
+    }
+
+    // The newcomer has entered: what was held back for it goes out, in order.
+    settle(session) {
+        const held = session.held || [];
+        session.entering = 0;
+        session.held = [];
+        for (const body of held) {
+            this.message(session, OP.ATTR, body, { flags: F_REL });
+        }
     }
 
     leaveRoom(session) {
         const room = this.rooms.get(session.room);
         session.room = 0;
+        session.entering = 0;
+        session.held = [];
         if (!room) {
             return;
         }
@@ -1046,6 +1103,9 @@ export class SnapServer {
             (lobbyList ? s.lobby === where : s.room === where && where)).slice(0, LIST_MAX);
         this.message(session, OP.USERS, concat(words(where, users.length, users.length), ...users.map((u) => this.userEntry(u))),
             { flags: F_REL | (m.flags & F_LOBBY), cmd: m.cmd });
+        if (!lobbyList && session.entering) {
+            this.settle(session);
+        }
     }
 
     // op 8 {attribute, value}: kept for the room (STAT is its status, MAXI its
@@ -1062,8 +1122,18 @@ export class SnapServer {
                 room.max = be32(value, 0);
             }
             for (const other of this.members(room)) {
-                if (other !== session) {
-                    this.message(other, OP.ATTR, concat(words(room.id), m.body.slice(0, 4 + value.length)), { flags: F_REL });
+                if (other === session) {
+                    continue;
+                }
+                const body = concat(words(room.id), m.body.slice(0, 4 + value.length));
+                if (other.entering) {
+                    // A host starts the game the moment its room is full, and
+                    // the joiner's library drops a status that reaches it
+                    // while it still reads the room (AMF Bowling: the host
+                    // went on to its bowler, the joiner stayed in the menu).
+                    other.held.push(body);
+                } else {
+                    this.message(other, OP.ATTR, body, { flags: F_REL });
                 }
             }
         }
@@ -1128,11 +1198,19 @@ export class SnapServer {
         // id is in that list ("Private data is addressed to me") and hands
         // the game the data after it. The header names the sender.
         const body = m.body;
-        for (const other of this.members(room)) {
-            if (other === session || (targets && !targets.includes(other.uid))) {
-                continue;
+        const pass = () => {
+            for (const other of this.members(room)) {
+                if (other === session || (targets && !targets.includes(other.uid))) {
+                    continue;
+                }
+                this.message(other, m.op, body, { flags: m.flags & (F_REL | F_SET), user: session.uid });
             }
-            this.message(other, m.op, body, { flags: m.flags & (F_REL | F_SET), user: session.uid });
+        };
+        const delay = this.dataDelay.get(room.gameClass) || 0;
+        if (delay) {
+            this.after(delay, pass);
+        } else {
+            pass();
         }
     }
 }
