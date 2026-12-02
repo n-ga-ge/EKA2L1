@@ -672,6 +672,9 @@ export class SnapServer {
                 if (room && room.service) {
                     room.service.data(room, session.uid, m.body);
                 } else {
+                    // Passing it on to the room, or to its host, starts nothing
+                    // (tried with Million Dollar Poker, whose players wait for
+                    // a dealer): it is for a server only the game's makers had.
                     this.log('snap: ' + m.body.length + ' bytes for a game server dropped (none here)');
                 }
                 return undefined;

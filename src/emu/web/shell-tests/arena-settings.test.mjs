@@ -6,7 +6,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseGameSettings, gameSettingsPath, lobbiesFor } from '../shell/arena/settings.js';
+import { parseGameSettings, gameSettingsPath, gameSettingsPaths, lobbiesFor } from '../shell/arena/settings.js';
 import { SnapServer } from '../shell/arena/snap.js';
 
 function record(kind, key, tail) {
@@ -50,6 +50,8 @@ test('game.rsc: nothing usable gives nothing', () => {
     assert.equal(parseGameSettings(file(text(0x200a, ''))).lobby, '');
     assert.equal(gameSettingsPath(0x2000afbd), 'C:/private/2000AFBD/Arena/game.rsc');
     assert.equal(gameSettingsPath('0x2000afbd'), 'C:/private/2000AFBD/Arena/game.rsc');
+    // drive C first, then the card (Dance Fabulous has the file only there)
+    assert.deepEqual(gameSettingsPaths('0x2000afc7'), ['C:/private/2000AFC7/Arena/game.rsc', 'E:/private/2000AFC7/Arena/game.rsc']);
 });
 
 test('the SNAP server opens the named lobby, before or after the class has lobbies', () => {

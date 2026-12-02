@@ -64,7 +64,7 @@ import { InetHub, hasInet } from './inet.js';
 import { installRoomArena, DATA_CAPTURES } from './arena/room.js';
 import { resetGeneration, CAPTURES_PATH } from './arena/resgen.js';
 import { newestCaptures } from './arena/resgen-data.js';
-import { gameSettingsPath, lobbiesFor, parseGameSettings } from './arena/settings.js';
+import { gameSettingsPaths, lobbiesFor, parseGameSettings } from './arena/settings.js';
 import { MAX_PLAYERS, NAME_LENGTH, RelayTransport, Session, cleanCode, cleanGame, cleanName, errorText, gameFromUid, publicRooms, relayBase, relayHealthy } from './net.js';
 import { DeviceChooser } from './chooser.js';
 import { autoProfile, gameProfiles, isStandard, lookUpEnhancement, lookUpGame, lookUpProfile, profileById, siteLinks, standardProfile, switchBindings, usePlatform } from './profiles.js';
@@ -244,13 +244,18 @@ async function removeCard() {
 async function nameArenaLobby(app) {
   if (!page.arena || !page.arena.snap) return;
   try {
-    const res = await page.emu.request('GET', `/v1/files?path=${encodeURIComponent(gameSettingsPath(app.uid))}`);
-    if (!res.ok) return;
-    const found = parseGameSettings(res.body);
-    const lobbies = lobbiesFor(found);
-    if (lobbies.length) {
-      page.arena.snap.nameLobbies(found.gameClass, lobbies);
-      console.info(`arena: the game's lobbies are ${lobbies.map((name) => `"${name}"`).join(', ')} (game class ${found.gameClass})`);
+    // on drive C for most games, only on the card for some
+    for (const path of gameSettingsPaths(app.uid)) {
+      const res = await page.emu.request('GET', `/v1/files?path=${encodeURIComponent(path)}`);
+      if (!res.ok) continue;
+      const found = parseGameSettings(res.body);
+      if (!found.gameClass) continue;
+      const lobbies = lobbiesFor(found);
+      if (lobbies.length) {
+        page.arena.snap.nameLobbies(found.gameClass, lobbies);
+        console.info(`arena: the game's lobbies are ${lobbies.map((name) => `"${name}"`).join(', ')} (game class ${found.gameClass})`);
+      }
+      return;
     }
   } catch (error) {
     console.info(`arena: no lobby from the game's settings: ${error.message}`);
