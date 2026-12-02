@@ -203,6 +203,8 @@ dialog .devices button small { color: #7ddc9a; font-weight: 400; }
 /* Touch controls only where there is a touch screen (or ?touch=1). */
 .touch-only { display: none; }
 body.touch .touch-only { display: flex; }
+/* The game keys A and B: an N-Gage 2.0 phone's only. */
+body:not(.phone) .phone-only { display: none; }
 body.touch .desktop-only { display: none; }
 
 /* Portrait: screen on top, both control clusters in a row below it. */

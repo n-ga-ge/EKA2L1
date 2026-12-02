@@ -26,6 +26,18 @@ export const NGAGE_KEYS = [
   { id: 'clear', label: 'Clear (C)' },
 ];
 
+// The keys of the phone N-Gage 2.0 games run on: the N-Gage's, and the game
+// keys A and B an N-Gage 2.0 game in landscape knows (KEYS in eka2l1-client.js).
+export const PHONE_KEYS = [
+  ...NGAGE_KEYS,
+  { id: 'a', label: 'Game key A' }, { id: 'b', label: 'Game key B' },
+];
+
+// The keys of a platform ('ngage' or 'ngage2').
+export function keysFor(platform) {
+  return platform === 'ngage2' ? PHONE_KEYS : NGAGE_KEYS;
+}
+
 const DIGIT_ROW = {
   1: ['Digit1', 'Numpad1'], 2: ['Digit2', 'Numpad2'], 3: ['Digit3', 'Numpad3'],
   4: ['Digit4', 'Numpad4'], 5: ['Digit5', 'Numpad5'], 6: ['Digit6', 'Numpad6'],
@@ -52,16 +64,20 @@ export const STANDARD_PROFILE = {
   ],
 };
 
-// The Nokia 5320 XpressMusic, the phone N-Gage 2.0 games run on here. As far
-// as the games use them its keys are the N-Gage's (two soft keys, a five-way
-// navigation key whose press is OK, a phone keypad and the clear key), so the
-// layout is the same; only what the guide says differs.
+// The Nokia 5320 XpressMusic, the phone N-Gage 2.0 games run on here. Its keys
+// are the N-Gage's (two soft keys, a five-way navigation key whose press is OK,
+// a phone keypad and the clear key) and the game keys A and B, which games in
+// landscape use as their main actions. On a gamepad A and B take Y and the
+// right stick's press, so 7 has no button here.
 export const PHONE_PROFILE = {
   ...STANDARD_PROFILE,
   id: 'ngage2',
   name: 'Nokia 5320 standard',
+  keyboard: { ...STANDARD_PROFILE.keyboard, a: ['KeyZ'], b: ['KeyX'] },
+  gamepad: { ...STANDARD_PROFILE.gamepad, 7: [], a: ['b3'], b: ['b11'] },
   notes: [
     'N-Gage 2.0 games run on a Nokia 5320 phone: a five-way navigation key that also presses in (OK), two soft keys under the screen, a phone keypad and a clear key (C). Most games play on the navigation key and the soft keys, with the screen turned to landscape.',
+    'A game in landscape usually acts on its game keys A and B (Z and X here); its own key settings call them A and B.',
   ],
 };
 
@@ -123,7 +139,6 @@ export function profileFor(uid, fallback = STANDARD_PROFILE) {
 // shape and plain strings of a sane length get through, and everything else is
 // dropped as if it had not been written.
 
-const KEY_IDS = NGAGE_KEYS.map((key) => key.id);
 const INPUT_SHAPE = {
   keyboard: /^[A-Z][A-Za-z0-9]{0,31}$/, // KeyboardEvent.code
   gamepad: /^(b\d{1,2}|a\d[+-])$/,
@@ -152,13 +167,13 @@ function textList(value, limit) {
 // map that is there, a key it leaves out keeps its standard inputs except
 // those the map gives to another key: a layout that moves "walk" to W must not
 // leave W pressing the right soft key as well.
-function layout(given, device) {
-  const standard = STANDARD_PROFILE[device];
+function layout(given, device, platform) {
+  const standard = standardFor(platform)[device];
   const table = {};
   const taken = new Set();
 
   if (isRecord(given)) {
-    for (const id of KEY_IDS) {
+    for (const { id } of keysFor(platform)) {
       if (!Object.hasOwn(given, id) || !Array.isArray(given[id])) continue;
       const inputs = [...new Set(given[id].filter((input) => typeof input === 'string' && INPUT_SHAPE[device].test(input)))].slice(0, MAX_INPUTS);
       // An empty list unbinds the key on purpose. A list with nothing usable
@@ -169,7 +184,7 @@ function layout(given, device) {
     }
   }
 
-  for (const id of KEY_IDS) {
+  for (const { id } of keysFor(platform)) {
     if (!table[id]) table[id] = (standard[id] || []).filter((input) => !taken.has(input));
   }
   return table;
@@ -185,9 +200,10 @@ export function profileFromEntry(entry) {
   if (!id || id === 'auto' || id === STANDARD_PROFILE.id || id === PHONE_PROFILE.id) return null;
 
   const { controls } = entry;
+  const platform = entry.platform === 'ngage2' ? 'ngage2' : 'ngage';
   const actions = {};
   if (isRecord(controls.actions)) {
-    for (const key of KEY_IDS) {
+    for (const { id: key } of keysFor(platform)) {
       const action = Object.hasOwn(controls.actions, key) ? text(controls.actions[key], LIMITS.action) : '';
       if (action) actions[key] = action;
     }
@@ -199,8 +215,8 @@ export function profileFromEntry(entry) {
     id,
     name: text(entry.title, LIMITS.title) || id,
     actions,
-    keyboard: layout(controls.keyboard, 'keyboard'),
-    gamepad: layout(controls.gamepad, 'gamepad'),
+    keyboard: layout(controls.keyboard, 'keyboard', platform),
+    gamepad: layout(controls.gamepad, 'gamepad', platform),
     notes: [...textList(controls.notes, LIMITS.note), ...textList(entry.notes, LIMITS.note)],
     source: text(controls.source, LIMITS.source),
   };

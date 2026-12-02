@@ -11,7 +11,9 @@ device, `shell/adapt.js`), `speedmode.test.mjs` (when the speed mode comes on
 by itself, `shell/speedmode.js`), `chooser.test.mjs` (the device chooser,
 `shell/chooser.js`, with the parts of `net.js` and `input.js` it works with)
 `canvas.test.mjs` (how the canvas is handed to the graphics thread,
-`shell/canvas.js`) and `inet.test.mjs` (which service on the page answers the
+`shell/canvas.js`), `games.test.mjs` (the keys of each platform, the N-Gage
+2.0 game keys A and B, and the layouts built from catalogue entries,
+`shell/games.js`) and `inet.test.mjs` (which service on the page answers the
 guest's TCP and UDP, `shell/inet.js`).
 
 The `arena-*.test.mjs` files test the N-Gage 2.0 service the page answers

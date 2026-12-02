@@ -9,12 +9,19 @@
 
 import { directCanvas } from './canvas.js';
 
-// Symbian scan codes the emulator expects (same table as GET /v1/keys).
+// Symbian scan codes the emulator expects (same table as GET /v1/keys, which
+// has no a and b: there those names are the letter keys).
+//
+// a and b are the N-Gage 2.0 game keys A and B: the primary and secondary
+// action keys the N-Gage application's capabilities give the 5320 when a game
+// turns the screen to landscape (repository 0x20001079, orientation_270), and
+// the keys such a game's own key settings call "A" and "B".
 export const KEYS = {
   up: 0x10, down: 0x11, left: 0x0e, right: 0x0f, ok: 0xa7,
   lsk: 0xa4, rsk: 0xa5, clear: 0x01, call: 0xb4, end: 0xb5, edit: 0x12,
   star: 0x2a, hash: 0x7f, applications: 0x94,
   0: 0x30, 1: 0x31, 2: 0x32, 3: 0x33, 4: 0x34, 5: 0x35, 6: 0x36, 7: 0x37, 8: 0x38, 9: 0x39,
+  a: 0xe4, b: 0xe5,
 };
 
 // How many of the emulator's last log lines are kept for a diagnostics report.

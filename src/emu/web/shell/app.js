@@ -55,7 +55,7 @@ import { setupHud } from './diag/hud.js';
 import { formatText, redact } from './diag/report.js';
 import { SECTIONS } from './diag/sections.js';
 import { Eka2l1 } from './eka2l1-client.js';
-import { NGAGE_KEYS, keyName, padName } from './games.js';
+import { keyName, keysFor, padName } from './games.js';
 import { Input } from './input.js';
 import { Downloads, LoadError, beginLoad, fileSource, wantedFromParams } from './loader.js';
 import { NGAGE_APP_UID, PHONE_CLOCK_MS, PHONE_MEMORY_MB, ngageFile, startsBeside } from './ngage2.js';
@@ -610,7 +610,17 @@ function effectiveBindings(profile) {
   // storage) do not count.
   const isTable = (table) => table !== null && typeof table === 'object'
     && Object.values(table).every((inputs) => Array.isArray(inputs) && inputs.every((input) => typeof input === 'string'));
-  return custom && isTable(custom.keyboard) && isTable(custom.gamepad) ? custom : { keyboard: profile.keyboard, gamepad: profile.gamepad };
+  if (!custom || !isTable(custom.keyboard) || !isTable(custom.gamepad)) return { keyboard: profile.keyboard, gamepad: profile.gamepad };
+  // A key the saved tables do not have at all (one added to the player after
+  // they were saved, like the game keys A and B) keeps the layout's inputs
+  // that the saved tables have not given to another key.
+  for (const device of ['keyboard', 'gamepad']) {
+    const taken = new Set(Object.values(custom[device]).flat());
+    for (const [key, inputs] of Object.entries(profile[device] || {})) {
+      if (!Object.hasOwn(custom[device], key)) custom[device][key] = inputs.filter((input) => !taken.has(input));
+    }
+  }
+  return custom;
 }
 
 // A profile or the game's facts arrived from the catalogue: use them now.
@@ -678,8 +688,8 @@ function applyBindings() {
   appliedProfile = profile;
   switchBindings(page.input, effectiveBindings(profile));
 
-  // Say what each number key does on the touch keypad.
-  for (const caption of document.querySelectorAll('#keypad .key')) {
+  // Say what each number key and game key does on the touch keypad.
+  for (const caption of document.querySelectorAll('#keypad .key, #game-keys .key')) {
     const action = profile.actions[caption.dataset.key] || '';
     // A closing remark in brackets does not fit on a key.
     caption.querySelector('small').textContent = shortAction(action).replace(/(\S)\s*\([^)]*\)$/, '$1');
@@ -688,7 +698,7 @@ function applyBindings() {
 
   const line = profile === standardProfile() ? '' : summary(profile);
   $('help').textContent = profile === standardProfile()
-    ? 'Arrows move · Enter OK · Q / W soft keys · 0–9 keypad · - ✱ · = # · Backspace clear. Menu → Guide lists every control.'
+    ? `Arrows move · Enter OK · ${page.platform === 'ngage2' ? 'Z / X game keys A / B · ' : ''}Q / W soft keys · 0–9 keypad · - ✱ · = # · Backspace clear. Menu → Guide lists every control.`
     : `${profile.name} layout${line ? `: ${line}` : ''}. Menu → Guide lists every control.`;
 }
 
@@ -701,7 +711,7 @@ function shortAction(action) {
 function summary(profile) {
   const bindings = effectiveBindings(profile).keyboard;
   const first = (key) => (bindings[key] && bindings[key][0] ? keyName(bindings[key][0]) : '?');
-  const order = ['up', '4', 'left', '1', '3', '7', '5', 'rsk', ...NGAGE_KEYS.map((key) => key.id)];
+  const order = ['up', '4', 'left', 'a', 'b', '1', '3', '7', '5', 'rsk', ...keysFor(page.platform).map((key) => key.id)];
   const pick = [...new Set(order)].filter((key) => profile.actions[key]).slice(0, 8);
   return pick.map((key) => `${first(key)} ${shortAction(profile.actions[key]).toLowerCase()}`).join(' · ');
 }
@@ -726,7 +736,7 @@ function renderControls() {
       device === 'keyboard' ? keyName(input) : padName(input))),
     el('button', { type: 'button', class: 'chip add', title: 'Add a binding', data: { device, key } }, '+'));
 
-  $('bindings').tBodies[0].replaceChildren(...NGAGE_KEYS.map(({ id, label }) => el('tr', null,
+  $('bindings').tBodies[0].replaceChildren(...keysFor(page.platform).map(({ id, label }) => el('tr', null,
     el('td', null, label), el('td', null, profile.actions[id] || ''), el('td', null, chips(id, 'keyboard')), el('td', null, chips(id, 'gamepad')))));
 }
 
@@ -1573,7 +1583,7 @@ function renderGuide() {
     el('h3', null, game && profile.name === game.title ? 'Controls' : `Controls: ${profile.name}`),
     el('div', { class: 'table-wrap' }, el('table', null,
       el('thead', null, el('tr', null, ...[described ? 'Action' : 'Key', 'N-Gage key', 'Keyboard', 'Gamepad'].map((heading) => el('th', null, heading)))),
-      el('tbody', null, NGAGE_KEYS.filter(({ id }) => !described || profile.actions[id]).map(({ id, label }) => el('tr', null,
+      el('tbody', null, keysFor(page.platform).filter(({ id }) => !described || profile.actions[id]).map(({ id, label }) => el('tr', null,
         el('td', null, profile.actions[id] || label), el('td', null, label), el('td', null, names(id, 'keyboard')), el('td', null, names(id, 'gamepad'))))))),
     el('ul', null, (profile.notes || []).map((note) => el('li', null, el('span'), el('span', null, note)))));
   if (profile.source) parts.push(el('p', { class: 'hint' }, `Where these controls come from: ${profile.source}`));
@@ -2241,6 +2251,8 @@ async function main() {
   const unknown = new Promise((resolve) => setTimeout(() => resolve('ngage'), 10000));
   page.platform = early ? await Promise.race([early.platform.catch(() => 'ngage'), unknown]) : 'ngage';
   usePlatform(page.platform);
+  // The phone's game keys A and B are on the touch controls of an N-Gage 2.0 phone only.
+  document.body.classList.toggle('phone', page.platform === 'ngage2');
   const memoryMB = params.has('memory') ? Number(params.get('memory')) : (page.platform === 'ngage2' ? PHONE_MEMORY_MB : undefined);
 
   const emu = new Eka2l1();
