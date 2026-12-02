@@ -20,8 +20,10 @@ arena.stats();   // what each part counts, the last requests and messages
 | --- | --- | --- |
 | `http.js` | HTTP/1.1 over one guest connection: requests split across reads, `Content-Length` and chunked bodies, `Expect: 100-continue`, pipelining, keep-alive on request | (used by `community.js`) |
 | `community.js` | the web services: SOAP accounts, profiles and ratings, the ranking, achievement, upload and update servlets, the default profile picture, the Store's front page and the Rankings page | TCP `new.arena.n-gage.com:80`, `showroom.n-gage.com:80`, `playapps.ngage.mobi:80` |
+| `rankings.js` | the rankings servlet's store: what the games submit, kept for the life of the page, and the boards answered from it (`topn`, `proximitylist`, `getplayer`, `getMatchID`), in the shapes the phone's parser takes | (used by `community.js`; `room.js` passes the scores between the pages of a room) |
 | `xmpp.js` | the Jabber (SegaChat) server: stream, `jabber:iq:auth`, roster, offline messages, browse, presence, the older SDK's score reports | TCP `imps.arena.n-gage.com:5222` |
-| `snap.js` | the SNAP lobby and room server: framing, reliable delivery, login (direct or with the challenge), lobbies, rooms, attributes, searches, game data | UDP port 9090 of every game's SNAP host |
+| `snap.js` | the SNAP lobby and room server: framing, reliable delivery, login (direct or with the challenge), lobbies, rooms, attributes, searches, game data | UDP port 9090 of every game's SNAP host: any `snap.<game>.arena.n-gage.com` |
+| `settings.js` | a game's own Arena settings (`game.rsc` on drive C or on the card): its game class and the lobby it wants | |
 | `resgen.js`, `resgen-data.js` | Reset Generation's own game server behind its SNAP rooms: CasinoSystem (log in, statistics, Quick Match) and the battles, started from battle starts the game's engine made (kept or made by the emulator, `web/src/resgen.cpp`) | the rooms `CasinoSystem` and `table_N` of the lobby `resgen` |
 | `crypto.js` | Blowfish (ECB) and SHA-1 for the SNAP challenge | |
 | `xml.js`, `bytes.js` | a small XML reader (SOAP and the Jabber stream) and byte helpers | |
@@ -77,12 +79,41 @@ What each module takes from where:
   default picture at `/ngi/assets/avatar.png` (ngage-arena profiles/protocol.md
   and service.py). `rateContent` answers `content` and `overallRating`
   (ngage-arena profiles/ratings.py).
-- **Rankings** (`community.js`): `<data format="csv">`, status `0`, message
-  `OK`, a header with the numeric query ID second (NAFRanking_V3), a submit
-  confirmed with `1|<query>|0|0|submit|0`, point boards with a seven-field
-  header, `highscores` seven and `hsfilter` eight (ngage-arena
-  rankings/service.py, points.py, games/hooked). Achievements: a body that
-  starts with `OK` (ngage-arena games/hooked/protocol.md).
+- **Rankings** (`rankings.js`): the requests' shape (`<rankings EventType>`,
+  `gameinfo gameclassid`, `playerlist`, the `itemlist` with `board`, `stat`,
+  `offset`, `limit`, `name`, `above`, `below`, `ordering` and, for `hsfilter`,
+  an item `filters` with a list of its own), `<data format="csv">`, status
+  `0`, message `OK`, a header with the numeric query ID second and the board
+  fifth, rows `name|rank|score|0`, a submit confirmed with
+  `1|<query>|0|0|submit|0`, every report kept with its own items so that a
+  filter selects by them, each player's best value, equal scores sharing a
+  rank (ngage-arena rankings/service.py, points.py, games/hooked: its
+  fixtures and `ReportStore`). The number of header fields for each board and
+  operation, the same number of fields in every row, an answer without rows
+  being a result and not an error, and `getMatchID`'s line of four fields
+  with the id last are read from the phone's own parser, `nafranking_v3.dll`
+  of the N-Gage runtime 1.40, dumped from a running game (the response
+  dispatcher at code offset 0x6ad8, the parsers at 0x6c8a to 0x79d4); they
+  are the numbers PhantomLink's docs/ARENA.md has for the older
+  `arenabase.dll` (its table of `playerskills`, `highscores`, `hsfilter`),
+  except `hsfilter`, which wants one field more here, as ngage-arena found.
+  The page had sent seven header fields for every operation: a `getplayer`
+  on `highscores` wants six (Café Sudoku's "Failed!"). Seen with the games:
+  a `getplayer` may name several stats and gets one row for each (Café
+  Sudoku asks for PLAYCOUNT and SCORE and shows the rows' scores as "Games
+  played" and "Total score"); items may be texts (Guitar Hero World Tour:
+  DIFFICULTY "Easy", INSTRUMENT "Guitar", in the report and as filters);
+  Powerboat Challenge asks for another player's `ASSET_ID` with `getplayer`
+  and then posts `<download app_id asset_class="PBC_Ghost_Data" asset_id>` to
+  `/ngi/servlets/download` (a kept upload, which is not built). The
+  `playerskills` row `name|rank|points|wins|losses|draws` is PhantomLink's.
+  Point boards (`ngps`, `ngpsglobal`) have a seven-field header and nobody on
+  them (ngage-arena rankings/points.py). Achievements: a body that starts
+  with `OK` (ngage-arena games/hooked/protocol.md).
+- **Rankings between the pages of a room** (`room.js`, frames of the kind
+  `KIND_SCORES`): every page keeps its own boards; a page sends each score its
+  player submits to the others, and all of them to a member new to it. No
+  document describes this: the service was one for everybody.
 - **Store and Rankings pages** (`community.js`): the four files of the
   Store's Update Now and the featured game's UTF-16 text of four lines
   (ngage-arena catalogue/protocol.md); the Rankings tab's page on
@@ -140,7 +171,17 @@ What each module takes from where:
 - **Game data** (`snap.js`): 15 to the room and 16 `{count, user ids, data}` to
   some members, passed on with their reliability and the 0x0400 flag, 16
   with its list; 17 is for a game server: dropped, unless the room is a
-  service's (PhantomLink gcs_snap.c).
+  service's (PhantomLink gcs_snap.c, and docs/ARENA.md: "game data to the
+  room's game server", `SendGameDataToServer`). Passing 17 on to the room or
+  to its host starts nothing: tried with Million Dollar Poker, whose players
+  send `50 00000001` (the host) and `08 00000000` (each) and wait for a
+  dealer.
+- **A game's settings** (`settings.js`): the keys of `game.rsc` by the
+  framework's own names, from the file's source that Dance Fabulous ships
+  beside it (`E:\private\2000AFC7\Arena\game.rss`): `EParamLobbyToJoin`
+  (0x200a), `EParamRoomToJoin` (0x200b), `EParamCreateRoomToJoin` (0x2023),
+  `EParamRatedLobbies` (0x2022) and the rest. The file is on drive C for most
+  games and only on the card for some.
 - **Services** (`snap.js` `addService`): a game's server behind its rooms, as
   PhantomLink's `gcs_snap_game`. Its fixed rooms exist before anybody enters
   (made when a player of the class looks with 11, 72 or 73); in its rooms
@@ -173,8 +214,29 @@ Each is a place to look first when a game does not get on.
   (the servers that worked answered HTTP/1.0 and closed).
 - `community.js`: a profile request without a session is taken as the
   page's last login (one player per page) instead of refused. The update
-  servlet's empty 200, the download servlet's 404, the refused upload and the
-  answer to `getmatchid` are not from any document.
+  servlet's empty 200, the download servlet's 404 and the refused upload are
+  not from any document.
+- `rankings.js`:
+  - a row's fourth field is 0 (ngage-arena: "trailing metadata"; PhantomLink
+    put a date there). No game seen shows it.
+  - `ordering` is `natural` in every request seen: the board's own order,
+    which the service knew for each game. Here it is the highest first,
+    except for the game classes listed as times (`TIMES`: Ducati Moto's laps,
+    Powerboat Challenge's `CHALLENGE_TIMES`); a game not listed whose scores
+    are times gets its board upside down.
+  - a board nobody is on yet is answered with the asking player's own row,
+    rank 1 and score 0, which is not kept (`TAKES_NO_ROWS` lists the games
+    that are given the empty list instead). Six of the eight games seen asking
+    for a top list do not survive an empty one, so a game not seen yet gets
+    the row. It is never another player's.
+  - a `getplayer` for a player without a score answers the row with rank 0
+    and score 0 (PhantomLink: "getplayer for a player without ranked games
+    answers rank 0").
+  - the header's fourth field is the first stat of the request, its sixth the
+    number of rows; nothing checks either.
+  - a match id is a number made from the clock.
+  - two players of the same name on two pages of a room are one player on
+    the boards.
 - `xmpp.js`: the stream header's `from` is the stream's `to` (ngage-arena sent
   a fixed name, so the client does not seem to check). Presence goes nowhere
   and chat is dropped: friends between the pages of a room are not built.
@@ -201,7 +263,22 @@ Each is a place to look first when a game does not get on.
     player's Jabber password (another page's player) the nonce is encrypted
     with SHA-1 of an empty password.
   - one service object answers every game's SNAP host name: a page plays one
-    game at a time.
+    game at a time. Any `snap.<game>.arena.n-gage.com` is answered, since
+    what speaks there is the games' common library; Age of Empires III and
+    AMF Bowling Pinbusters! needed nothing but their names.
+  - what the others change in a room (op 8) waits for a newcomer until it has
+    asked for the room's users (op 10), or three seconds: a host's "started"
+    status that reached a joiner still reading the room was dropped by its
+    library (AMF Bowling; in the runs that went well it happened to come
+    later).
+  - game data of the game classes in `DATA_DELAY_MS` takes that long to the
+    other members: AMF Bowling's start counts on a link that takes time (the
+    comment there says how).
+  - a logout drops what the player had not acknowledged.
+  - Ranked Mode (AMF Bowling, tried on one page) ends with "No Lobby To
+    Join" after a room search (op 73 with `STAT` masked 0x30000010): its
+    settings have `EParamRatedLobbies`, and how a lobby says its rating is
+    not known. A lobby named "Ranked" is not it.
 
 ## For the coordinator
 

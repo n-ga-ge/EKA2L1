@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
     SnapServer, SnapRemote, udpService, registerSnap, decodeDatagram, encodeMessage, datagram, parseCriteria,
-    OP, F_REL, F_ACK, F_ONE, F_LOBBY, F_MORE, SNAP_HOSTS,
+    OP, F_REL, F_ACK, F_ONE, F_LOBBY, F_MORE, SNAP_HOSTS, isSnapHost,
 } from '../shell/arena/snap.js';
 import { Blowfish, sha1 } from '../shell/arena/crypto.js';
 import { installArena } from '../shell/arena/index.js';
@@ -435,6 +435,102 @@ test('a reliable message lost on the way to the client is sent again until ackno
     assert.equal(new TextDecoder().decode(bo.take(OP.DATA).body), 'again');
 });
 
+test('a newcomer hears what changed in the room once it has entered, not while it enters', () => {
+    const { server, advance } = setup();
+    const ann = new Client(server, 'Ann');
+    const bo = new Client(server, 'Bo');
+    const cy = new Client(server, 'Cy');
+    for (const c of [ann, bo, cy]) {
+        c.login();
+        c.send(OP.GAME_LOBBIES, new Uint8Array(0), F_REL | F_ONE | F_LOBBY);
+        c.send(OP.JOIN, words(be32(c.take(OP.GAME_LOBBIES).body, 12 + 32)), F_REL | F_ONE | F_LOBBY);
+        c.take(OP.OK);
+    }
+    ann.send(OP.CREATE_ROOM, concat(field('Lane 1', 16), words(3), new Uint8Array(16), words(0, 0)));
+    const roomId = be32(ann.take(OP.CREATE_ROOM).body, 32);
+    ann.clear();
+
+    // Bo joins, and Ann, whose room is full enough, starts the game at once:
+    // her status reaches the server before Bo has asked who is in the room
+    bo.send(OP.JOIN, concat(words(roomId), new Uint8Array(16), words(0)));
+    ann.send(OP.ATTR, concat(ascii('STAT'), words(0xd0000000)));
+    ann.send(OP.ATTR, concat(ascii('ARNA'), words(1)));
+    assert.deepEqual(bo.ops(), [OP.CREATE_ROOM, OP.OK, OP.ATTR]);          // his entry and HOST, nothing of the start yet
+    bo.take(OP.CREATE_ROOM); bo.take(OP.OK); bo.take(OP.ATTR);
+    bo.send(OP.ATTR_GET, concat(words(roomId), ascii('ARNA')));
+    assert.deepEqual(bo.ops(), [OP.ATTR_GET, OP.OK]);
+    bo.take(OP.ATTR_GET); bo.take(OP.OK);
+    bo.send(OP.USERS, words(roomId));
+    assert.deepEqual(bo.ops(), [OP.USERS, OP.ATTR, OP.ATTR]);             // the list, then what was held, in order
+    bo.take(OP.USERS);
+    const status = bo.take(OP.ATTR);
+    assert.deepEqual([be32(status.body, 0), name(status.body, 4, 4), be32(status.body, 8)], [roomId, 'STAT', 0xd0000000]);
+    assert.equal(name(bo.take(OP.ATTR).body, 4, 4), 'ARNA');
+    // from then on a change reaches him as it is made
+    ann.send(OP.ATTR, concat(ascii('ARNB'), words(2)));
+    assert.equal(name(bo.take(OP.ATTR).body, 4, 4), 'ARNB');
+
+    // Cy never asks for the users: what was held goes out after three seconds
+    cy.send(OP.JOIN, concat(words(roomId), new Uint8Array(16), words(0)));
+    cy.take(OP.CREATE_ROOM); cy.take(OP.OK); cy.take(OP.ATTR);
+    ann.send(OP.ATTR, concat(ascii('ARNC'), words(3)));
+    assert.deepEqual(cy.ops(), []);
+    advance(2000);
+    assert.deepEqual(cy.ops(), []);
+    advance(1500);
+    assert.equal(name(cy.take(OP.ATTR).body, 4, 4), 'ARNC');
+    // a member that left while entering is sent nothing more
+    cy.send(OP.LEAVE, new Uint8Array(0));
+    cy.take(OP.OK);
+    ann.send(OP.ATTR, concat(ascii('ARND'), words(4)));
+    advance(4000);
+    assert.deepEqual(cy.ops(), []);
+});
+
+test('game data of a class with a delay reaches the others that much later, in order', () => {
+    const { server, advance } = setup({ dataDelay: new Map([[4242, 300]]) });
+    const ann = new Client(server, 'Ann');
+    const bo = new Client(server, 'Bo');
+    for (const c of [ann, bo]) {
+        c.login();
+        c.send(OP.GAME_LOBBIES, new Uint8Array(0), F_REL | F_ONE | F_LOBBY);
+        c.send(OP.JOIN, words(be32(c.take(OP.GAME_LOBBIES).body, 12 + 32)), F_REL | F_ONE | F_LOBBY);
+        c.take(OP.OK);
+    }
+    ann.send(OP.CREATE_ROOM, concat(field('Lane 1', 16), words(2), new Uint8Array(16), words(0, 0)));
+    const roomId = be32(ann.take(OP.CREATE_ROOM).body, 32);
+    bo.send(OP.JOIN, concat(words(roomId), new Uint8Array(16), words(0)));
+    bo.send(OP.USERS, words(roomId));
+    ann.clear();
+    bo.clear();
+    ann.send(OP.DATA, ascii('ping 1'));
+    advance(100);
+    ann.send(OP.DATA, ascii('ping 2'));
+    bo.send(OP.DATA, ascii('pong'));
+    assert.deepEqual([ann.ops(), bo.ops()], [[], []]);
+    advance(150);
+    assert.deepEqual([ann.ops(), bo.ops()], [[], []]);                       // 250 ms: nothing yet
+    advance(60);
+    assert.equal(new TextDecoder().decode(bo.take(OP.DATA).body), 'ping 1');   // 310 ms: the first
+    assert.deepEqual([ann.ops(), bo.ops()], [[], []]);
+    advance(100);
+    assert.equal(new TextDecoder().decode(bo.take(OP.DATA).body), 'ping 2');
+    assert.equal(new TextDecoder().decode(ann.take(OP.DATA).body), 'pong');
+    // a class without one passes game data on at once
+    const fast = setup();
+    const cy = new Client(fast.server, 'Cy');
+    const di = new Client(fast.server, 'Di');
+    for (const c of [cy, di]) {
+        c.login();
+        c.send(OP.GAME_LOBBIES, new Uint8Array(0), F_REL | F_ONE | F_LOBBY);
+        c.send(OP.JOIN, words(be32(c.take(OP.GAME_LOBBIES).body, 12 + 32)), F_REL | F_ONE | F_LOBBY);
+    }
+    cy.send(OP.CREATE_ROOM, concat(field('Lane 2', 16), words(2), new Uint8Array(16), words(0, 0)));
+    di.send(OP.JOIN, concat(words(be32(cy.take(OP.CREATE_ROOM).body, 32)), new Uint8Array(16), words(0)));
+    cy.send(OP.DATA, ascii('now'));
+    assert.equal(new TextDecoder().decode(di.take(OP.DATA).body), 'now');
+});
+
 test('the client resending, reordering and sending a series: each request once, in order', () => {
     const { server } = setup();
     const ann = new Client(server, 'Ann');
@@ -510,20 +606,36 @@ test('the page transports: udpService answers through the latest peer; SnapRemot
     assert.deepEqual(remote.counters, { up: 1, down: 1 });
     assert.deepEqual(server.stats().sessions.map((s) => s.name), ['Ann', 'Bo']);
 
+    // every game's SNAP host is answered, by its pattern; nothing else under the suffix is
     const registered = [];
-    registerSnap({ register: (proto, host, port) => registered.push(proto + ' ' + host + ':' + port) }, service);
-    assert.equal(registered.length, SNAP_HOSTS.length);
-    assert.ok(registered.includes('udp snap.mhp.arena.n-gage.com:9090'));
+    const got = [];
+    registerSnap({ registerSuffix: (proto, suffix, port, s) => registered.push([proto + ' ' + suffix + ':' + port, s]) },
+        { datagram: (peer, bytes) => got.push(peer.host + ' ' + bytes.length) });
+    assert.deepEqual(registered.map((r) => r[0]), ['udp .arena.n-gage.com:9090']);
+    for (const host of [...SNAP_HOSTS, 'snap.a-game-not-seen-yet.arena.n-gage.com']) {
+        assert.ok(isSnapHost(host), host);
+        assert.ok(host.endsWith('.arena.n-gage.com'));
+    }
+    for (const host of ['new.arena.n-gage.com', 'imps.arena.n-gage.com', 'snap.arena.n-gage.com', 'snap.x.y.arena.n-gage.com',
+        'snap.mhp.arena.n-gage.com.example', '']) {
+        assert.equal(isSnapHost(host), false, host);
+    }
+    registered[0][1].datagram({ host: 'snap.empires3.arena.n-gage.com' }, new Uint8Array(3));
+    registered[0][1].datagram({ host: 'imps.arena.n-gage.com' }, new Uint8Array(5));
+    assert.deepEqual(got, ['snap.empires3.arena.n-gage.com 3']);
 });
 
 test('installArena puts all three on a hub and hands the Jabber password to the SNAP challenge', () => {
     const services = new Map();
-    const hub = { register: (proto, host, port, service) => services.set(proto + ' ' + host + ':' + port, service) };
+    const hub = {
+        register: (proto, host, port, service) => services.set(proto + ' ' + host + ':' + port, service),
+        registerSuffix: (proto, suffix, port, service) => services.set(proto + ' *' + suffix + ':' + port, service),
+    };
     const arena = installArena(hub, { snapOptions: { login: 'challenge' } });
     try {
         assert.ok(services.has('tcp new.arena.n-gage.com:80'));
         assert.ok(services.has('tcp imps.arena.n-gage.com:5222'));
-        assert.ok(services.has('udp snap.worms.arena.n-gage.com:9090'));
+        assert.ok(services.has('udp *.arena.n-gage.com:9090'));
         const xmppConn = { host: 'imps.arena.n-gage.com', port: 5222, write() {}, end() {} };
         services.get('tcp imps.arena.n-gage.com:5222').accept(xmppConn);
         const verifier = Buffer.from(sha1(ascii('kayak'))).toString('hex');

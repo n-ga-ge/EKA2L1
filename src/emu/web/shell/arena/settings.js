@@ -18,10 +18,20 @@
 // ARENA.md names them for the original N-Gage's game.rsc (0x2007 the game
 // class, 0x200d and 0x200e the most and fewest players), and 0x200A the lobby:
 // with a lobby of that name Snakes Subsonic enters it at once.
+//
+// Dance Fabulous ships the file's source beside it (game.rss, the framework's
+// sample with the game's class put in), which names the keys: 0x2007
+// EParamGameClassId, 0x2000 EParamUserDataSize, 0x200d EParamMaxPlayers,
+// 0x200e EParamMinPlayers, 0x200a EParamLobbyToJoin, 0x200b EParamRoomToJoin
+// (a room the game enters by itself in that lobby), 0x2023
+// EParamCreateRoomToJoin (it makes that room when it is not there), 0x201b
+// EParamReturnContextOnLobbyEntry, 0x2022 EParamRatedLobbies, 0x201f
+// EParamLaunchModeWithHost, 0x202c EParamBypassCommunity.
 
 const MAGIC = 0x12345678;
 export const KEY_GAME_CLASS = 0x2007;
 export const KEY_LOBBY = 0x200a;
+export const KEY_ROOM = 0x200b;
 export const KEY_MAX_PLAYERS = 0x200d;
 export const KEY_MIN_PLAYERS = 0x200e;
 
@@ -59,6 +69,7 @@ export function parseGameSettings(bytes) {
     return {
         gameClass: number(KEY_GAME_CLASS),
         lobby: text(KEY_LOBBY),
+        room: text(KEY_ROOM),
         minPlayers: number(KEY_MIN_PLAYERS),
         maxPlayers: number(KEY_MAX_PLAYERS),
         values,
@@ -83,7 +94,14 @@ export function lobbiesFor(found) {
     return found.lobby ? [found.lobby] : (KNOWN_LOBBIES.get(found.gameClass) || []);
 }
 
-// The path of the file for a game's UID (a number or "0x..." text).
+// Where the file may be for a game's UID (a number or "0x..." text): most
+// games have it on drive C, some only on the card (Dance Fabulous, AMF Bowling
+// Pinbusters!: E:\private\<uid>\Arena\game.rsc).
+export function gameSettingsPaths(uid) {
+    const folder = '/private/' + (Number(uid) >>> 0).toString(16).toUpperCase().padStart(8, '0') + '/Arena/game.rsc';
+    return ['C:' + folder, 'E:' + folder];
+}
+
 export function gameSettingsPath(uid) {
-    return 'C:/private/' + (Number(uid) >>> 0).toString(16).toUpperCase().padStart(8, '0') + '/Arena/game.rsc';
+    return gameSettingsPaths(uid)[0];
 }

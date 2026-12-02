@@ -10,7 +10,8 @@
 // Every name and password is accepted, and nothing is kept beyond the page's
 // lifetime: a login makes a session (a JSESSIONID cookie, also accepted as the
 // `;jsessionid=` matrix part of a path), a profile is what that session last
-// wrote. Rankings are empty, updates are none, avatar uploads are refused.
+// wrote, a ranking board holds what was submitted (rankings.js). Updates are
+// none, avatar uploads are refused.
 //
 // Paths (sources in README.md next to this file):
 //   /ngi/axis/services/NGICommunity   GET/HEAD: the heartbeat, 200 and empty;
@@ -22,7 +23,8 @@
 //                                     getFriendsMiniProfiles, getFriendsExtendedProfile,
 //                                     updateProfile, setUserEmailAddress
 //   /ngi/axis/services/ratings        SOAP rateContent
-//   /ngi/servlets/rankings            CSV in <data>: submits confirmed, boards empty
+//   /ngi/servlets/rankings            CSV in <data>: submits kept, boards answered
+//                                     from them (rankings.js)
 //   /ngi/servlets/xmlachievements     OK
 //   /ngi/servlets/upload              refused (<upload_resp ret_code="1"/>)
 //   /ngi/servlets/update              200, empty: nothing to update
@@ -33,6 +35,7 @@
 import { HttpServer } from './http.js';
 import { parseXml, escapeText, escapeAttr, child, fields } from './xml.js';
 import { utf8, text, concat, randomBytes, hex } from './bytes.js';
+import { Rankings } from './rankings.js';
 
 export const COMMUNITY_HOST = 'new.arena.n-gage.com';
 export const STORE_HOST = 'showroom.n-gage.com';
@@ -104,6 +107,7 @@ export class Community {
         this.profiles = new Map();   // lower-case name -> profile
         this.lastName = '';          // the last name that logged in on this page
         this.trace = [];             // the last requests, for the diagnostics
+        this.scores = new Rankings({ now, log });   // what the games submitted, and their boards
         this.http = new HttpServer({ handler: (request) => this.handle(request), keepAlive, log });
         this.avatar = null;
     }
@@ -123,7 +127,7 @@ export class Community {
     }
 
     stats() {
-        return { ...this.http.stats, sessions: this.sessions.size, last: this.trace.slice(-10) };
+        return { ...this.http.stats, sessions: this.sessions.size, last: this.trace.slice(-10), rankings: this.scores.stats() };
     }
 
     note(entry) {
@@ -419,7 +423,7 @@ export class Community {
     rankings(body) {
         let payload;
         try {
-            payload = rankingAnswer(parseXml(text(body)));
+            payload = this.scores.answer(parseXml(text(body)));
         } catch (error) {
             payload = '1\n' + error.message + '\n';
         }
@@ -466,43 +470,6 @@ export class Community {
         }
         return this.avatar;
     }
-}
-
-// The answer to one /ngi/servlets/rankings request, as the CSV text the NAF
-// ranking parser reads: a status line ("0"), a message ("OK"), a header whose
-// second field is the numeric query ID (NAFRanking_V3), then no rows.
-export function rankingAnswer(root) {
-    const request = child(root, 'request');
-    const operation = request?.attrs.type || root.attrs.EventType || '';
-    const params = {};
-    for (const item of child(request, 'itemlist')?.children || []) {
-        if (item.attrs.name && item.attrs.value !== undefined) {
-            params[item.attrs.name] = item.attrs.value;
-        }
-    }
-    const query = params.queryid || '0';
-    if (operation === 'submit') {
-        return '0\nOK\n1|' + query + '|0|0|submit|0\n';
-    }
-    const board = params.board || '';
-    const offset = params.offset || '0';
-    let header;
-    if (board === 'ngps' || board === 'ngpsglobal') {
-        header = ['1', query, operation, '', board, '0', offset];
-    } else {
-        header = ['1', query, operation, params.stat || '', board, '0', offset, params.periodicity || 'alltime'];
-        if (board !== 'hsfilter') {
-            header.pop();
-        }
-    }
-    // The player's own skills: one row name|rank|points|wins|losses|draws
-    // (PhantomLink's playerskills rows). Without it the N-Gage 2.0 Play Now
-    // (Snakes Subsonic's Filtered Mode) waits for the profile until its
-    // countdown runs out, logs out and starts again.
-    if (operation === 'getplayer' && board === 'playerskills' && params.name) {
-        return '0\nOK\n' + header.join('|') + '\n' + [params.name.replace(/[|\n]/g, ''), 0, 0, 0, 0, 0].join('|') + '\n';
-    }
-    return '0\nOK\n' + header.join('|') + '\n';
 }
 
 // --- small media, drawn here (no Nokia assets) ----------------------------------
