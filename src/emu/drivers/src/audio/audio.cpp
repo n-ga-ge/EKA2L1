@@ -71,7 +71,12 @@ namespace eka2l1::drivers {
         } else
 #endif  
         {
+#if EKA2L1_HAS_FFMPEG
             res.push_back(player_type_ffmpeg);
+#else
+            // What is left to try without FFmpeg: an MP3 file, decoded with minimp3.
+            res.push_back(player_type_minimp3);
+#endif
         }
 
         return res;
