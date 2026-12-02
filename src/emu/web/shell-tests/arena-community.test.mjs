@@ -8,7 +8,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Community, rankingAnswer, timestamp } from '../shell/arena/community.js';
+import { Community, timestamp } from '../shell/arena/community.js';
 import { parseXml, child, fields } from '../shell/arena/xml.js';
 
 const ascii = (s) => new TextEncoder().encode(s);
@@ -131,22 +131,23 @@ test('a profile request before any login is a 401 ngpexception', async () => {
     assert.match(answer.body, /<ngpException><errorCode>401<\/errorCode>/);
 });
 
-test('rankings: a submit is confirmed with the query ID second, boards are empty', async () => {
-    const request = (type, items) => parseXml('<rankings EventType="' + type + '" name="Ann" source="jabber:Ann"><request type="' +
-        type + '"><gameinfo gameclassid="58600"/><itemlist>' +
-        Object.entries(items).map(([k, v]) => '<item name="' + k + '" value="' + v + '"/>').join('') + '</itemlist></request></rankings>');
-    assert.equal(rankingAnswer(request('submit', { $version: 1, queryid: 77, SCORE: 5 })), '0\nOK\n1|77|0|0|submit|0\n');
-    assert.equal(rankingAnswer(request('topn', { $version: 1, queryid: 8, board: 'ngpsglobal', offset: 0, limit: 10 })),
-        '0\nOK\n1|8|topn||ngpsglobal|0|0\n');
-    assert.equal(rankingAnswer(request('topn', { $version: 1, queryid: 9, board: 'hsfilter', stat: 'TOTAL_XP', offset: 0 })),
-        '0\nOK\n1|9|topn|TOTAL_XP|hsfilter|0|0|alltime\n');
-    assert.equal(rankingAnswer(request('proximitylist', { queryid: 3, board: 'highscores', stat: 'S' })),
-        '0\nOK\n1|3|proximitylist|S|highscores|0|0\n');
+test('rankings: the servlet keeps a submit and answers the board from it (the store has its own tests)', async () => {
     const community = new Community();
-    const answer = await exchange(community, { path: '/ngi/servlets/rankings',
-        body: '<rankings EventType="submit"><request type="submit"><gameinfo gameclassid="1"/><itemlist>' +
-            '<item name="queryid" value="5"/></itemlist></request></rankings>' });
-    assert.equal(answer.body, '<data format="csv">0\nOK\n1|5|0|0|submit|0\n</data>');
+    const post = (type, name, items) => exchange(community, { path: '/ngi/servlets/rankings',
+        body: '<rankings EventType="' + type + '" name="' + name + '" source="jabber:' + name + '"><request type="' + type +
+            '"><gameinfo gameclassid="58600"/><playerlist><player name="' + name + '"/></playerlist><itemlist>' +
+            Object.entries(items).map(([k, v]) => '<item name="' + k + '" value="' + v + '"/>').join('') +
+            '</itemlist></request></rankings>' });
+    assert.equal((await post('submit', 'Ann', { $version: 1, queryid: 5, SCORE: 41 })).body,
+        '<data format="csv">0\nOK\n1|5|0|0|submit|0\n</data>');
+    assert.equal((await post('topn', 'Bo', { $version: 1, queryid: 6, board: 'highscores', stat: 'SCORE', offset: 0, limit: 10 })).body,
+        '<data format="csv">0\nOK\n1|6|topn|SCORE|highscores|1|0\nAnn|1|41|0\n</data>');
+    assert.equal(community.stats().rankings.reports, 1);
+    assert.equal(community.stats().rankings.last.length, 2);
+    // a body that is not XML is an error line, not a thrown exception
+    const bad = await exchange(community, { path: '/ngi/servlets/rankings', body: '<rankings' });
+    assert.equal(bad.status, 200);
+    assert.match(bad.body, /^<data format="csv">1\n/);
 });
 
 test('servlets, the avatar and the public pages', async () => {

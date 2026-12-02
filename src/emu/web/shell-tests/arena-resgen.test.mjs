@@ -404,7 +404,7 @@ function roomOf(id, peers, wire) {
         state: 'open', id, peers,
         sendArena: (dst, bytes) => { wire.push({ from: id, dst, bytes }); return true; },
     };
-    const hub = { register() {} };
+    const hub = { register() {}, registerSuffix() {} };
     return { session, arena: installRoomArena(hub, session) };
 }
 

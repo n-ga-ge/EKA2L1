@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
     SnapServer, SnapRemote, udpService, registerSnap, decodeDatagram, encodeMessage, datagram, parseCriteria,
-    OP, F_REL, F_ACK, F_ONE, F_LOBBY, F_MORE, SNAP_HOSTS,
+    OP, F_REL, F_ACK, F_ONE, F_LOBBY, F_MORE, SNAP_HOSTS, isSnapHost,
 } from '../shell/arena/snap.js';
 import { Blowfish, sha1 } from '../shell/arena/crypto.js';
 import { installArena } from '../shell/arena/index.js';
@@ -510,20 +510,36 @@ test('the page transports: udpService answers through the latest peer; SnapRemot
     assert.deepEqual(remote.counters, { up: 1, down: 1 });
     assert.deepEqual(server.stats().sessions.map((s) => s.name), ['Ann', 'Bo']);
 
+    // every game's SNAP host is answered, by its pattern; nothing else under the suffix is
     const registered = [];
-    registerSnap({ register: (proto, host, port) => registered.push(proto + ' ' + host + ':' + port) }, service);
-    assert.equal(registered.length, SNAP_HOSTS.length);
-    assert.ok(registered.includes('udp snap.mhp.arena.n-gage.com:9090'));
+    const got = [];
+    registerSnap({ registerSuffix: (proto, suffix, port, s) => registered.push([proto + ' ' + suffix + ':' + port, s]) },
+        { datagram: (peer, bytes) => got.push(peer.host + ' ' + bytes.length) });
+    assert.deepEqual(registered.map((r) => r[0]), ['udp .arena.n-gage.com:9090']);
+    for (const host of [...SNAP_HOSTS, 'snap.a-game-not-seen-yet.arena.n-gage.com']) {
+        assert.ok(isSnapHost(host), host);
+        assert.ok(host.endsWith('.arena.n-gage.com'));
+    }
+    for (const host of ['new.arena.n-gage.com', 'imps.arena.n-gage.com', 'snap.arena.n-gage.com', 'snap.x.y.arena.n-gage.com',
+        'snap.mhp.arena.n-gage.com.example', '']) {
+        assert.equal(isSnapHost(host), false, host);
+    }
+    registered[0][1].datagram({ host: 'snap.empires3.arena.n-gage.com' }, new Uint8Array(3));
+    registered[0][1].datagram({ host: 'imps.arena.n-gage.com' }, new Uint8Array(5));
+    assert.deepEqual(got, ['snap.empires3.arena.n-gage.com 3']);
 });
 
 test('installArena puts all three on a hub and hands the Jabber password to the SNAP challenge', () => {
     const services = new Map();
-    const hub = { register: (proto, host, port, service) => services.set(proto + ' ' + host + ':' + port, service) };
+    const hub = {
+        register: (proto, host, port, service) => services.set(proto + ' ' + host + ':' + port, service),
+        registerSuffix: (proto, suffix, port, service) => services.set(proto + ' *' + suffix + ':' + port, service),
+    };
     const arena = installArena(hub, { snapOptions: { login: 'challenge' } });
     try {
         assert.ok(services.has('tcp new.arena.n-gage.com:80'));
         assert.ok(services.has('tcp imps.arena.n-gage.com:5222'));
-        assert.ok(services.has('udp snap.worms.arena.n-gage.com:9090'));
+        assert.ok(services.has('udp *.arena.n-gage.com:9090'));
         const xmppConn = { host: 'imps.arena.n-gage.com', port: 5222, write() {}, end() {} };
         services.get('tcp imps.arena.n-gage.com:5222').accept(xmppConn);
         const verifier = Buffer.from(sha1(ascii('kayak'))).toString('hex');

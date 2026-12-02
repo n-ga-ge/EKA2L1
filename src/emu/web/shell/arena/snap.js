@@ -3,7 +3,8 @@
 //
 // The N-Gage Arena's SNAP game server (kkClient's UDP lobby and room service),
 // answered by the page. Each N-Gage 2.0 game with online play names one in its
-// nafSettings (snap.mhp.arena.n-gage.com, snap.worms..., UDP port 9090); the
+// nafSettings (snap.mhp.arena.n-gage.com, snap.worms..., UDP port 9090; any
+// name of that pattern is answered); the
 // NAF libraries in the games speak the SNAP of the original N-Gage Arena. The
 // server keeps lobbies and game rooms and passes game data between the members
 // of a room. A game whose rooms have a game server behind them gets one as a
@@ -58,10 +59,26 @@ import {
 } from './bytes.js';
 
 export const SNAP_PORT = 9090;
-// The SNAP servers the N-Gage 2.0 games name (their nafSettings).
+// Every game names a SNAP server of its own in its nafSettings, all on one
+// pattern: snap.<game>.arena.n-gage.com. Any name of that pattern is answered:
+// what speaks there is the games' common library (NAFSNAPComm), not the game,
+// so the lobby and room server is the same for all of them, and a game whose
+// name nothing answers stops at "A network error has occured" before it has
+// shown what it needs. A game with a server of its own behind its rooms still
+// needs that server (addService).
+export const SNAP_SUFFIX = '.arena.n-gage.com';
+export function isSnapHost(host) {
+    return /^snap\.[a-z0-9-]+\.arena\.n-gage\.com$/.test(String(host || '').toLowerCase());
+}
+// The names seen so far, for whoever reads a log: Mile High Pinball, Worms
+// World Party, Pro Series Golf, System Rush: Evolution, Snakes Subsonic, Reset
+// Generation, Age of Empires III, AMF Bowling Pinbusters!, Million Dollar
+// Poker, Dance Fabulous, Mega Monsters.
 export const SNAP_HOSTS = [
     'snap.mhp.arena.n-gage.com', 'snap.worms.arena.n-gage.com', 'snap.mgolf.arena.n-gage.com',
     'snap.evolution.arena.n-gage.com', 'snap.snakes2.arena.n-gage.com', 'snap.rg.arena.n-gage.com',
+    'snap.empires3.arena.n-gage.com', 'snap.pinbusters.arena.n-gage.com', 'snap.mdp.arena.n-gage.com',
+    'snap.dancefabulous.arena.n-gage.com', 'snap.megamonsters.arena.n-gage.com',
 ];
 
 export const F_REL = 0x8000;
@@ -1175,8 +1192,13 @@ export class SnapRemote {
     }
 }
 
+// Puts the SNAP service on a hub: UDP 9090 of every game's SNAP host.
 export function registerSnap(hub, service) {
-    for (const host of SNAP_HOSTS) {
-        hub.register('udp', host, SNAP_PORT, service);
-    }
+    hub.registerSuffix('udp', SNAP_SUFFIX, SNAP_PORT, {
+        datagram(peer, bytes) {
+            if (isSnapHost(peer.host)) {
+                service.datagram(peer, bytes);
+            }
+        },
+    });
 }

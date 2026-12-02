@@ -30,6 +30,14 @@
 //                 first: the answer. Reset Generation's kept battle starts
 //                 (resgen.js) travel so, one per frame (DATA_CAPTURES).
 //
+//   KIND_SCORES  3  ranking reports, as JSON text: a list of { gameClass,
+//                 name, values, at } (rankings.js). Every page keeps its own
+//                 rankings; a page sends each score its player submits to
+//                 all the others, and everything its player submitted so far
+//                 to a member that is new to it. So the boards of a room's
+//                 pages hold the scores of all its players, whoever came
+//                 first and whoever leaves.
+//
 // A member that leaves the room, or the room's first becoming someone else,
 // detaches that member from the server like a player that went silent.
 
@@ -38,7 +46,10 @@ import { nameAddress } from '../inet.js';
 
 export const KIND_SNAP = 1;
 export const KIND_GAME_DATA = 2;
+export const KIND_SCORES = 3;
 export const DATA_CAPTURES = 1;
+const SCORES_FRAME = 16000;   // bytes of reports in one frame, about
+const SCORES_MAX = 512;       // reports taken from one frame
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -59,6 +70,44 @@ function gameDataFrame(what, bytes) {
     frame[1] = what;
     frame.set(bytes, 2);
     return frame;
+}
+
+// Ranking reports as frames of KIND_SCORES, each under the relay's limit.
+export function scoreFrames(reports) {
+    const frames = [];
+    let batch = [];
+    let size = 2;
+    const flush = () => {
+        if (batch.length) {
+            const text = encoder.encode('[' + batch.join(',') + ']');
+            const frame = new Uint8Array(1 + text.length);
+            frame[0] = KIND_SCORES;
+            frame.set(text, 1);
+            frames.push(frame);
+        }
+        batch = [];
+        size = 2;
+    };
+    for (const report of reports) {
+        const one = JSON.stringify(report);
+        if (one.length > SCORES_FRAME) continue;
+        if (size + one.length + 1 > SCORES_FRAME) flush();
+        batch.push(one);
+        size += one.length + 1;
+    }
+    flush();
+    return frames;
+}
+
+// The reports of one KIND_SCORES frame; an empty list when it is not one.
+export function parseScoreFrame(bytes) {
+    if (bytes.length < 3 || bytes[0] !== KIND_SCORES) return [];
+    try {
+        const list = JSON.parse(decoder.decode(bytes.subarray(1)));
+        return Array.isArray(list) ? list.slice(0, SCORES_MAX).filter((item) => item && typeof item === 'object') : [];
+    } catch {
+        return [];
+    }
 }
 
 function parseSnapFrame(bytes) {
@@ -86,7 +135,7 @@ export function installRoomArena(hub, session, { log = () => {}, snapOptions = {
             local.datagram(peer, bytes);
         },
     };
-    const counters = { up: 0, down: 0, served: 0 };
+    const counters = { up: 0, down: 0, served: 0, scoresIn: 0, scoresOut: 0 };
     const joined = () => session && session.state === 'open' && session.id && session.id !== 1;
     const hosting = () => session && session.state === 'open' && session.id === 1;
 
@@ -100,6 +149,13 @@ export function installRoomArena(hub, session, { log = () => {}, snapOptions = {
 
     if (session) {
         session.onArena = (src, bytes) => {
+            if (bytes.length && bytes[0] === KIND_SCORES) {
+                // another player's scores: kept beside this page's own
+                let kept = 0;
+                for (const report of parseScoreFrame(bytes)) kept += arena.community.scores.add(report) ? 1 : 0;
+                counters.scoresIn += kept;
+                return;
+            }
             if (bytes.length >= 2 && bytes[0] === KIND_GAME_DATA) {
                 const what = bytes[1];
                 const body = bytes.slice(2);
@@ -130,8 +186,17 @@ export function installRoomArena(hub, session, { log = () => {}, snapOptions = {
         };
     }
 
+    // The scores this page's player submitted, to the other pages of the room:
+    // each as it is submitted, and all of them to a member new to this page.
+    const told = new Set(); // member ids that have this page's scores
+    const sendScores = (id, reports) => {
+        for (const frame of scoreFrames(reports)) {
+            if (session.sendArena(id, frame)) counters.scoresOut++;
+        }
+    };
+
     // Who is in the room changed: members that left, or all of them when this
-    // page no longer hosts, leave the server.
+    // page no longer hosts, leave the server; new members get this page's scores.
     const follow = () => {
         for (const id of [...members.keys()]) {
             if (!hosting() || !session.peers.has(id)) {
@@ -139,9 +204,32 @@ export function installRoomArena(hub, session, { log = () => {}, snapOptions = {
                 members.delete(id);
             }
         }
+        if (!session) return;
+        const open = session.state === 'open';
+        for (const id of [...told]) {
+            if (!open || !session.peers.has(id)) told.delete(id);
+        }
+        if (!open || !arena) return;
+        for (const id of session.peers.keys()) {
+            if (told.has(id)) continue;
+            told.add(id);
+            sendScores(id, arena.community.scores.own());
+        }
     };
 
     arena = installArena(hub, { log, remote: proxy });
+    arena.community.scores.onreport = (report) => {
+        if (!session || session.state !== 'open') return;
+        for (const id of session.peers.keys()) {
+            if (told.has(id)) {
+                sendScores(id, [report]);
+            } else {
+                // a member not told yet gets everything, this report included
+                told.add(id);
+                sendScores(id, arena.community.scores.own());
+            }
+        }
+    };
     return {
         ...arena,
         snap: server,
