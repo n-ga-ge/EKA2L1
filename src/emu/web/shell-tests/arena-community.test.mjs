@@ -145,9 +145,9 @@ test('rankings: the servlet keeps a submit and answers the board from it (the st
     assert.equal(community.stats().rankings.reports, 1);
     assert.equal(community.stats().rankings.last.length, 2);
     // a body that is not XML is an error line, not a thrown exception
-    const bad = await exchange(community, { path: '/ngi/servlets/rankings', body: '<rankings' });
-    assert.equal(bad.status, 200);
-    assert.match(bad.body, /^<data format="csv">1\n/);
+    const broken = await exchange(community, { path: '/ngi/servlets/rankings', body: '<rankings' });
+    assert.equal(broken.status, 200);
+    assert.match(broken.body, /^<data format="csv">1\n/);
 });
 
 test('servlets, the avatar and the public pages', async () => {
