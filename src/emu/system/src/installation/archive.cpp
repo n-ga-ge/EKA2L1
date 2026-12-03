@@ -256,7 +256,8 @@ namespace eka2l1::loader {
                     return;
                 }
 
-                progress_cb(done * progress_ceiling / total, ARCHIVE_PROGRESS_TOTAL);
+                // In 64 bits: the counts are bytes, and a size_t has 32 bits in a browser.
+                progress_cb(static_cast<std::size_t>(static_cast<std::uint64_t>(done) * progress_ceiling / total), ARCHIVE_PROGRESS_TOTAL);
             };
         }
 

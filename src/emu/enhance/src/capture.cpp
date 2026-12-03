@@ -269,17 +269,18 @@ namespace eka2l1::enhance {
 
             // A game's code arrives after the profile was loaded, and goes
             // away with its process: look the addresses up again both times.
-            k->register_codeseg_loaded_callback([this](const std::string &, kernel::process *, codeseg_ptr seg) {
+            k->register_codeseg_loaded_callback([this](const std::string &, kernel::process *attacher, codeseg_ptr seg) {
                 const std::lock_guard<std::mutex> guard(lock_);
                 if (debug_hooks_.empty() && profile_hooks_.empty() && native_hooks_.empty()) {
                     return;
                 }
 
                 // Only code that a hook names can change where the hooks
-                // are (addresses_of, exports_of). A phone attaches some six
-                // hundred libraries while a game starts, and looking every
-                // hook up among every loaded library each time was 2% of
-                // the work of that start.
+                // are (addresses_of, exports_of), and code that comes to
+                // lie where a hook is, which then is a hook of code that
+                // went. A phone attaches some six hundred libraries while a
+                // game starts, and looking every hook up among every loaded
+                // library each time was 2% of the work of that start.
                 if (seg) {
                     const std::string name = base_name(seg->name());
                     const std::string file = base_name(common::ucs2_to_utf8(seg->get_full_path()));
@@ -295,6 +296,13 @@ namespace eka2l1::enhance {
                     }
                     for (const native_entry &hook : native_hooks_) {
                         wanted = wanted || named(hook.image);
+                    }
+                    if (!wanted) {
+                        const address base = seg->get_code_run_addr(seg->is_rom() ? nullptr : attacher);
+                        const std::uint32_t size = seg->get_code_size();
+                        for (const auto &[hooked, list] : targets_) {
+                            wanted = wanted || (base && hooked >= base && hooked - base < size);
+                        }
                     }
                     if (!wanted) {
                         return;

@@ -124,7 +124,12 @@ namespace eka2l1::arm::wasmjit {
         // takes everything. Everything goes by the page or by the block,
         // whichever is fewer, so the size costs nothing: the limit is for
         // tests of the old behaviour (64 KB, under which the end of any
-        // process threw away the code of all the others).
+        // process threw away the code of all the others). What a process
+        // that ended ran outside its code chunk now stays until the
+        // interpreter's translation cache is full: its blocks, and the
+        // functions of code it wrote for itself. An address space's number
+        // is not given out again in the memory model that has shared
+        // ranges, so nothing can come to run them.
         std::uint32_t forget_most = 0xFFFFFFFFU;
         // A function made only of code that every address space maps alike
         // (ARMul_State::shared_code: the ROM and the programs and libraries

@@ -494,6 +494,10 @@ namespace eka2l1::arm::wasmjit {
             }
             last_flush = now;
             hold_until = now + hold;
+            // What hot() compares hold_until with: an older reading would
+            // read as a hold that was not asked for.
+            now_us = now;
+            now_stale = false;
 
             if (!used_slots.empty()) {
                 eka2l1_wasmjit_js_release(used_slots.data(), static_cast<int>(used_slots.size()));

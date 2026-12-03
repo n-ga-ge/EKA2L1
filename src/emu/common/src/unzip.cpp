@@ -91,7 +91,7 @@ namespace eka2l1::common {
         }
 
         struct job {
-            std::uint32_t header_offset;
+            std::uint64_t data_offset; // where the entry's bytes begin, behind its own header
             std::uint32_t packed_size;
             std::uint32_t size;
             std::uint32_t crc;
@@ -210,7 +210,19 @@ namespace eka2l1::common {
                 if (destination.empty()) {
                     continue;
                 }
-                jobs.push_back({ header_offset, packed_size, size, crc, method, &destination });
+                // The entry's bytes follow its own header, whose name and extra field may differ
+                // in length from the directory's. Looked at now, so that an archive whose headers
+                // are not where the directory says (bytes in front of the archive, say) is still
+                // found out before anything is written.
+                std::uint8_t header[LOCAL_HEADER_SIZE];
+                if (!read_at(file, header_offset, header, sizeof(header)) || u32(header) != LOCAL_SIGNATURE) {
+                    return false;
+                }
+                const std::uint64_t data_offset = static_cast<std::uint64_t>(header_offset) + LOCAL_HEADER_SIZE + u16(header + 26) + u16(header + 28);
+                if (data_offset + packed_size > file_size) {
+                    return false;
+                }
+                jobs.push_back({ data_offset, packed_size, size, crc, method, &destination });
                 const std::string folder = eka2l1::file_directory(destination);
                 if (!folder.empty() && folders_seen.insert(folder).second) {
                     folders.push_back(folder);
@@ -226,13 +238,7 @@ namespace eka2l1::common {
 
         // Unpacks one entry. `done` counts the bytes written, for the progress.
         bool unpack(std::FILE *archive, const job &entry, worker_buffers &buffers, std::atomic<std::uint64_t> &done) {
-            std::uint8_t header[LOCAL_HEADER_SIZE];
-            if (!read_at(archive, entry.header_offset, header, sizeof(header)) || u32(header) != LOCAL_SIGNATURE) {
-                return false;
-            }
-            // The entry's bytes follow its own header, whose name and extra field may differ in
-            // length from the directory's.
-            if (!seek(archive, static_cast<std::uint64_t>(entry.header_offset) + LOCAL_HEADER_SIZE + u16(header + 26) + u16(header + 28))) {
+            if (!seek(archive, entry.data_offset)) {
                 return false;
             }
 
