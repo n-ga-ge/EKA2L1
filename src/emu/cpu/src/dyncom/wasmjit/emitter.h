@@ -253,6 +253,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t i32_locals = 0;
         std::uint32_t i64_locals = 0;
         byte_writer body; // without the final `end`
+        std::string name; // for the module's name section, when it has one
     };
 
     // A module of functions of the type (i32, i32) -> i32. It imports a
@@ -266,7 +267,7 @@ namespace eka2l1::arm::wasmjit {
     constexpr std::uint32_t MODULE_IMPORTS = 6;
 
     inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs, const bool shared_memory,
-        const bool table = false) {
+        const bool table = false, const bool names = false) {
         const std::uint32_t import_count = MODULE_IMPORTS;
 
         byte_writer out;
@@ -359,6 +360,20 @@ namespace eka2l1::arm::wasmjit {
                 s.append(body);
             }
             out.section(10, s);
+        }
+        if (names) {
+            // The custom section "name", function names only: what a host's
+            // profiler and a disassembler show for each function.
+            byte_writer list;
+            list.uleb(static_cast<std::uint32_t>(funcs.size()));
+            for (std::size_t i = 0; i < funcs.size(); i++) {
+                list.uleb(import_count + static_cast<std::uint32_t>(i));
+                list.name(funcs[i].name.empty() ? "j" + std::to_string(i) : funcs[i].name);
+            }
+            byte_writer s;
+            s.name("name");
+            s.section(1, list);
+            out.section(0, s);
         }
 
         return out.d;

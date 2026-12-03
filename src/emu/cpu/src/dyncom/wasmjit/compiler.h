@@ -72,6 +72,7 @@ namespace eka2l1::arm::wasmjit {
         std::vector<entry> entries;
         std::uint32_t entry_blk = 0;
         std::uint32_t insts = 0;
+        std::uint32_t blocks = 0;
         // The 4 KB pages of guest code it was made from, and the stretches
         // of it (first byte, byte after), merged.
         std::vector<std::uint32_t> pages;

@@ -3151,6 +3151,11 @@ namespace eka2l1::arm::wasmjit {
             blk_loaded_ = 0;
             in_cond_ = 0;
             acc_bases_ = 0;
+            if (limits_.names) {
+                // A mark for whoever reads the code: where this block is from.
+                c.i32c(key_of(b.pc, b.thumb));
+                c.drop();
+            }
             count_exit(MIX_BLOCK);
 
             const int standin = standin_at(b.pc);
@@ -3464,6 +3469,14 @@ namespace eka2l1::arm::wasmjit {
 
             out.entry_blk = static_cast<u32>(entry);
             out.insts = max_pass_;
+            out.blocks = static_cast<u32>(count);
+            if (limits_.names) {
+                static const char digits[] = "0123456789abcdef";
+                out.function.name = "j_";
+                for (int shift = 28; shift >= 0; shift -= 4) {
+                    out.function.name += digits[(entry_key >> shift) & 15];
+                }
+            }
             out.pages.clear();
             out.spans.clear();
             for (const dinst &d : insts_) {

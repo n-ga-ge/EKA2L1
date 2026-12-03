@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 namespace eka2l1::web {
     control::json recompiler_state() {
@@ -100,6 +101,14 @@ namespace eka2l1::web {
                 } else if (body["directState"].is_number()) {
                     tune.direct_state = body["directState"].number() != 0;
                 }
+                for (const auto &[name, value] : { std::pair<const char *, bool *>{ "names", &tune.names },
+                         std::pair<const char *, bool *>{ "keep", &tune.keep_modules } }) {
+                    if (body[name].is_boolean()) {
+                        *value = body[name].boolean();
+                    } else if (body[name].is_number()) {
+                        *value = body[name].number() != 0;
+                    }
+                }
                 if (body["pageTable"].is_boolean()) {
                     tune.page_table = body["pageTable"].boolean();
                 } else if (body["pageTable"].is_number()) {
@@ -120,7 +129,43 @@ namespace eka2l1::web {
             return true;
         }
 
+        if (!req.param("module").empty()) {
+            // One kept module, as the host got it ("keep").
+            std::uint32_t id = 0;
+            try {
+                id = static_cast<std::uint32_t>(std::stoul(req.param("module")));
+            } catch (const std::exception &) {
+                res = control::response::error(400, "bad_request", "\"module\" must be a number");
+                return true;
+            }
+            std::string bytes(arm::wasmjit::kept_module(id, nullptr, 0), '\0');
+            if (bytes.empty() || arm::wasmjit::kept_module(id, reinterpret_cast<std::uint8_t *>(bytes.data()), bytes.size()) != bytes.size()) {
+                res = control::response::error(404, "not_found", "no such module is kept");
+                return true;
+            }
+            res = control::response{ 200, "application/wasm", std::move(bytes), {} };
+            return true;
+        }
+
         control::json state = recompiler_state();
+        if (req.param("regions") == "1") {
+            // What is kept ("keep"): a function each, by module.
+            std::vector<arm::wasmjit::kept_region> list(arm::wasmjit::kept_regions(nullptr, 0) + 64);
+            list.resize(std::min(list.size(), arm::wasmjit::kept_regions(list.data(), list.size())));
+            control::json::array regions;
+            for (const arm::wasmjit::kept_region &r : list) {
+                regions.push_back(control::json({
+                    { "module", static_cast<double>(r.module) },
+                    { "index", static_cast<double>(r.index) },
+                    { "key", control::hex(r.key) },
+                    { "asid", static_cast<double>(r.asid) },
+                    { "instructions", static_cast<double>(r.insts) },
+                    { "blocks", static_cast<double>(r.blocks) },
+                    { "bytes", static_cast<double>(r.bytes) },
+                }));
+            }
+            state["regions"] = control::json(std::move(regions));
+        }
         if (req.param("exits") == "1") {
             // What sent compiled code back to the interpreter, by the
             // interpreter's instruction index (and compiler.h's extra ones),

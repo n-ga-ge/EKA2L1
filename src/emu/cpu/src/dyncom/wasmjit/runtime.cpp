@@ -43,6 +43,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -167,6 +169,39 @@ namespace eka2l1::arm::wasmjit {
 
         // The counters as other threads may read them.
         std::atomic<std::uint64_t> g_published[15];
+
+        // settings::keep_modules: what was handed to the host, for a person
+        // to read. Other threads ask for it (the control API's).
+        constexpr std::size_t KEPT_BYTES_MOST = 64U << 20;
+        struct kept {
+            std::uint32_t id;
+            std::vector<std::uint8_t> bytes;
+            std::vector<kept_region> regions;
+        };
+        std::mutex g_kept_lock;
+        std::deque<kept> g_kept;
+        std::size_t g_kept_bytes = 0;
+        std::uint32_t g_kept_next = 0;
+
+        void keep_module(const std::vector<std::uint8_t> &bytes, std::vector<kept_region> regions) {
+            const std::lock_guard<std::mutex> guard(g_kept_lock);
+            const std::uint32_t id = g_kept_next++;
+            for (kept_region &r : regions) {
+                r.module = id;
+            }
+            g_kept_bytes += bytes.size();
+            g_kept.push_back({ id, bytes, std::move(regions) });
+            while (g_kept_bytes > KEPT_BYTES_MOST && g_kept.size() > 1) {
+                g_kept_bytes -= g_kept.front().bytes.size();
+                g_kept.pop_front();
+            }
+        }
+
+        void forget_kept() {
+            const std::lock_guard<std::mutex> guard(g_kept_lock);
+            g_kept.clear();
+            g_kept_bytes = 0;
+        }
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
             return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * MAP_ASID_MIX)) & (MAP_SIZE - 1);
@@ -424,6 +459,7 @@ namespace eka2l1::arm::wasmjit {
             functions.clear();
             functions_by_page.clear();
             clear_map();
+            forget_kept();
             asked = 0;
             window_spent = 0;
             warm.clear(); // their headers went with the translations
@@ -493,6 +529,33 @@ namespace eka2l1::arm::wasmjit {
 
     const std::uint32_t *exit_counts() {
         return g_exit_counts;
+    }
+
+    std::size_t kept_regions(kept_region *out, const std::size_t most) {
+        const std::lock_guard<std::mutex> guard(g_kept_lock);
+        std::size_t count = 0;
+        for (const kept &k : g_kept) {
+            for (const kept_region &r : k.regions) {
+                if (out && count < most) {
+                    out[count] = r;
+                }
+                count++;
+            }
+        }
+        return count;
+    }
+
+    std::size_t kept_module(const std::uint32_t module, std::uint8_t *out, const std::size_t most) {
+        const std::lock_guard<std::mutex> guard(g_kept_lock);
+        for (const kept &k : g_kept) {
+            if (k.id == module) {
+                if (out && most >= k.bytes.size()) {
+                    std::memcpy(out, k.bytes.data(), k.bytes.size());
+                }
+                return k.bytes.size();
+            }
+        }
+        return 0;
     }
 
     static state *create(ARMul_State *cpu) {
@@ -930,6 +993,7 @@ namespace eka2l1::arm::wasmjit {
             std::vector<std::uint64_t> added; // what it put into the map
             std::vector<std::uint32_t> pages;
             std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
+            kept_region kept; // for settings::keep_modules
         };
         std::vector<member> members;
         std::vector<module_function> functions;
@@ -954,7 +1018,8 @@ namespace eka2l1::arm::wasmjit {
                 return false;
             }
 
-            member m{ header, key, space, r.entry_blk, slot, {}, std::move(r.pages), std::move(r.spans) };
+            member m{ header, key, space, r.entry_blk, slot, {}, std::move(r.pages), std::move(r.spans),
+                { 0, 0, key, space, r.insts, r.blocks, static_cast<std::uint32_t>(r.function.body.d.size()) } };
             for (const region::entry &e : r.entries) {
                 if (j->put(e.key, space, slot, e.blk)) {
                     m.added.push_back(state::wide(e.key, space));
@@ -1006,10 +1071,18 @@ namespace eka2l1::arm::wasmjit {
                 slots.push_back(members[i].slot);
             }
             const std::vector<module_function> part(functions.begin() + from, functions.begin() + to);
-            const std::vector<std::uint8_t> module = build_module(part, j->shared, j->where.map != 0);
+            const std::vector<std::uint8_t> module = build_module(part, j->shared, j->where.map != 0, g_settings.names);
             if (!eka2l1_wasmjit_js_load(module.data(), static_cast<int>(module.size()), slots.data(), static_cast<int>(slots.size()), helper,
                     standin_helper, helper_write, system_call_helper, exclusive_read_helper, exclusive_write_helper)) {
                 return false;
+            }
+            if (g_settings.keep_modules) {
+                std::vector<kept_region> regions;
+                for (std::size_t i = from; i < to; i++) {
+                    regions.push_back(members[i].kept);
+                    regions.back().index = static_cast<std::uint32_t>(i - from);
+                }
+                keep_module(module, std::move(regions));
             }
             module_bytes += module.size();
             j->n.modules++;

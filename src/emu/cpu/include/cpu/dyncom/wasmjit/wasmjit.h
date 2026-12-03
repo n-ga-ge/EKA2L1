@@ -112,6 +112,15 @@ namespace eka2l1::arm::wasmjit {
         // LDREX and STREX are compiled, as calls of the exclusive monitor.
         bool exclusive = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
+        // For reading generated code. `names`: a module names its functions
+        // after the guest address they start at ("j_<address>", an odd
+        // address for Thumb code), which a host's profiler then shows
+        // instead of a number, and a block's code starts with its address
+        // as a constant that is dropped. `keep_modules`: the modules' bytes
+        // are kept (kept_regions(), kept_module()), the newest 64 MB of
+        // them, until the next flush.
+        bool names = false;
+        bool keep_modules = false;
     };
 
     // The values the next compiled region uses. Changing them is for tests and
@@ -155,6 +164,20 @@ namespace eka2l1::arm::wasmjit {
     };
 
     counters totals();
+
+    // What was compiled while settings::keep_modules was on, for reading it.
+    // May be called from any thread.
+    struct kept_region {
+        std::uint32_t module; // the number kept_module() takes
+        std::uint32_t index; // of its function in that module, imports not counted
+        std::uint32_t key; // the guest address it starts at, bit 0 set for Thumb
+        std::uint32_t asid;
+        std::uint32_t insts;
+        std::uint32_t blocks;
+        std::uint32_t bytes; // of its body
+    };
+    std::size_t kept_regions(kept_region *out, std::size_t most);
+    std::size_t kept_module(std::uint32_t module, std::uint8_t *out, std::size_t most);
 
     // Entries of exit_counts(): the interpreter's decoder indices, then these.
     constexpr std::size_t EXIT_SLOTS = 320;
