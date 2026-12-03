@@ -154,6 +154,10 @@ namespace eka2l1::arm::wasmjit {
         constexpr std::uint32_t SPACE_COMMON = 0xFFFFFFF0U;
         constexpr int SLOT_CHUNK = 256;
         constexpr std::uint32_t RETRY_AFTER = 8;
+        // A changed range of at most this many bytes marks its pages as
+        // rewritten (settings::rewritten_threshold): what a program does to
+        // its own code, not a program that is unloaded.
+        constexpr std::uint64_t REWRITTEN_MOST = 64 * 1024;
 
         struct map_entry {
             std::uint32_t key; // address | Thumb bit
@@ -171,7 +175,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t g_exit_counts[EXIT_SLOTS];
 
         // The counters as other threads may read them.
-        constexpr int PUBLISHED = 20;
+        constexpr int PUBLISHED = 21;
         std::atomic<std::uint64_t> g_published[PUBLISHED];
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
@@ -355,6 +359,10 @@ namespace eka2l1::arm::wasmjit {
         std::vector<std::uint32_t> pages;
         std::vector<std::uint32_t> pages_set;
         std::vector<bool> listed; // by page: on pages_set
+        // By 4 KB page: its code was changed, and the interpreter forgot the
+        // blocks that start in it (forget_code). Kept for good: a page that
+        // was written once is likely to be written again.
+        std::vector<bool> rewritten;
         std::uint32_t page_bits = 12;
 
         // Blocks halfway to being hot, whose regions go into the next module.
@@ -517,7 +525,7 @@ namespace eka2l1::arm::wasmjit {
         void publish() {
             const std::uint64_t values[PUBLISHED] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
                 n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained, n.forgotten,
-                n.shared, n.adopted, n.kept, n.aliased, n.unhooked };
+                n.shared, n.adopted, n.kept, n.aliased, n.unhooked, n.eager };
             for (int i = 0; i < PUBLISHED; i++) {
                 g_published[i].store(values[i], std::memory_order_relaxed);
             }
@@ -577,6 +585,7 @@ namespace eka2l1::arm::wasmjit {
         c.kept = v[17];
         c.aliased = v[18];
         c.unhooked = v[19];
+        c.eager = v[20];
         return c;
     }
 
@@ -668,6 +677,7 @@ namespace eka2l1::arm::wasmjit {
         j->page_bits = j->where.page_bits;
         j->pages.assign(static_cast<std::size_t>(2) << (32 - j->page_bits), PAGE_ASK);
         j->listed.assign(static_cast<std::size_t>(1) << (32 - j->page_bits), false);
+        j->rewritten.assign(static_cast<std::size_t>(1) << (32 - 12), false);
         j->where.pages = address(j->pages.data());
         return j;
     }
@@ -775,6 +785,14 @@ namespace eka2l1::arm::wasmjit {
         // must all go with them.
         if (!pthread_equal(j->owner, pthread_self()) || j->gen != cpu->trans_gen) {
             return false;
+        }
+
+        // The blocks of these pages are about to be translated again, with
+        // their counts at nothing.
+        if (size <= REWRITTEN_MOST) {
+            for (std::uint32_t page = first_page ? first_page - 1 : 0; page <= last_page; page++) {
+                j->rewritten[page] = true;
+            }
         }
 
         // The functions that have code in the range's pages: by the page,
@@ -1018,15 +1036,21 @@ namespace eka2l1::arm::wasmjit {
 
     void translated(ARMul_State *cpu, const std::size_t ptr) {
         state *j = cpu->jit;
-        if (!g_settings.adopt) {
-            return;
+        block_header *h = reinterpret_cast<block_header *>(&cpu->trans_cache_buf[ptr - sizeof(block_header)]);
+        if (g_settings.adopt) {
+            j->sync(cpu);
+            if (const map_entry *e = j->find(cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid)) {
+                h->fn = HEADER_COMPILED | e->fn;
+                h->blk = e->blk;
+                j->n.adopted++;
+                return;
+            }
         }
-        j->sync(cpu);
-        if (const map_entry *e = j->find(cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid)) {
-            block_header *h = reinterpret_cast<block_header *>(&cpu->trans_cache_buf[ptr - sizeof(block_header)]);
-            h->fn = HEADER_COMPILED | e->fn;
-            h->blk = e->blk;
-            j->n.adopted++;
+        // Code that is written again and again: the block was most likely
+        // here before, and lost its count with its translation.
+        if (j->rewritten[cpu->Reg[15] >> 12] && g_settings.rewritten_threshold < g_threshold) {
+            h->fn = g_threshold - (g_settings.rewritten_threshold ? g_settings.rewritten_threshold : 1);
+            j->n.eager++;
         }
     }
 

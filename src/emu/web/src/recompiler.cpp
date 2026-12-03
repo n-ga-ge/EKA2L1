@@ -35,6 +35,7 @@ namespace eka2l1::web {
             { "shared", number(c.shared) },
             { "adopted", number(c.adopted) },
             { "kept", number(c.kept) },
+            { "eager", number(c.eager) },
             { "entries", number(c.calls) },
             { "chained", number(c.chained) },
             { "instructions", number(c.insts) },
@@ -65,6 +66,7 @@ namespace eka2l1::web {
                     }
                 };
                 take("threshold", tune.threshold, 1, 1000000);
+                take("rewrittenThreshold", tune.rewritten_threshold, 1, 1000000);
                 take("regionInstructions", tune.max_region_insts, 1, 20000);
                 take("regionBlocks", tune.max_region_blocks, 1, 2000);
                 take("windowUs", tune.window_us, 0, 1000000);

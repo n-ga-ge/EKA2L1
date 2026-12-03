@@ -60,6 +60,14 @@ namespace eka2l1::arm::wasmjit {
         // was until December 2026, an N-Gage 2.0 game's start compiled
         // 3,300 regions and took longer than with the recompiler off.
         std::uint32_t threshold = 2000;
+        // The same for a block in a page whose code was changed (an
+        // IMB_Range of up to 64 KB, which forgets the blocks of its pages
+        // and of the page before): a game that writes code for itself and
+        // says so hundreds of times a second (Crash Nitro Kart) has those
+        // blocks translated again each time, so they never come to
+        // `threshold`, and 7% of its instructions stayed interpreted. Such
+        // a block starts this far from `threshold` when it is translated.
+        std::uint32_t rewritten_threshold = 60;
         std::uint32_t max_region_insts = 600;
         std::uint32_t max_region_blocks = 96;
         std::uint32_t max_block_insts = 96;
@@ -186,6 +194,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint64_t shared = 0; // of `regions`: made of code every process maps alike, and kept once for all of them
         std::uint64_t adopted = 0; // blocks given compiled code as the interpreter translated them
         std::uint64_t kept = 0; // times the interpreter's translations started again and the functions stayed
+        std::uint64_t eager = 0; // blocks translated in a page of rewritten code, which ask sooner (settings::rewritten_threshold)
         // For the differential test, which must have come this way:
         std::uint64_t aliased = 0; // blocks of the common space entered under a process's own
         std::uint64_t unhooked = 0; // interpreter blocks that were kept and taken off a function that went
