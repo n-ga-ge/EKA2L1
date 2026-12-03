@@ -61,7 +61,19 @@ namespace eka2l1::web::persist {
         // OPFS one by one took seconds on every visit, more with each game
         // ever played. What remains is what a visitor creates: the phone's
         // own memory (C:), where games keep their saves.
-        constexpr const char *REBUILT[] = { "roms", "drives/z", "drives/e", "devices.yml" };
+        //
+        // The registry of installed packages lies on C: and is not kept
+        // either. Every start registers the phone's preinstalled packages
+        // again (upstream's mark that would spare it lies on Z:), and the
+        // page installs the N-Gage application and the game every session,
+        // so what a visit left there was brought back only to be written
+        // over: on a Nokia 5320 about 190 folders of two small files, 0.8 s
+        // of every later start in Chrome and 0.5 s in Firefox on a fast and
+        // quiet machine, 2 s on a busy one. (The entries of games of earlier
+        // visits went with it: their files were on E:, which is not kept.)
+        // Without it a later visit registers into an empty registry, as a
+        // first visit does and as the per-game tests always did.
+        constexpr const char *REBUILT[] = { "roms", "drives/z", "drives/e", "devices.yml", "drives/c/sys/install/sisregistry" };
 
         bool rebuilt(const std::string &name) {
             for (const char *prefix : REBUILT) {
