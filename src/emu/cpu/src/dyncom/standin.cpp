@@ -18,13 +18,28 @@ namespace eka2l1::arm::standin {
     namespace {
         std::atomic<bool> switched_on{ true };
 
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+        const routine *test_routine = nullptr; // standin.h, set_test_routine()
+#endif
+
+        // The routine with an index: one of the table or, in the
+        // differential test, the test's own behind it.
+        const routine &entry(const std::size_t index) {
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+            if (index == ROUTINE_COUNT && test_routine) {
+                return *test_routine;
+            }
+#endif
+            return ROUTINES[index];
+        }
+
         struct index_tables {
             std::unordered_multimap<std::uint32_t, int> by_address;
             std::unordered_multimap<std::uint32_t, int> by_first_word;
             std::vector<counters> stats;
 
             index_tables()
-                : stats(ROUTINE_COUNT) {
+                : stats(ROUTINE_COUNT + 1) {
                 for (std::size_t i = 0; i < ROUTINE_COUNT; i++) {
                     if (ROUTINES[i].address) {
                         by_address.emplace(ROUTINES[i].address, static_cast<int>(i));
@@ -119,8 +134,14 @@ namespace eka2l1::arm::standin {
     }
 
     const routine &routine_at(const std::size_t index) {
-        return ROUTINES[index];
+        return entry(index);
     }
+
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+    void set_test_routine(const routine *made_up) {
+        test_routine = made_up;
+    }
+#endif
 
     counters &counters_at(const std::size_t index) {
         return tables().stats[index];
@@ -136,6 +157,13 @@ namespace eka2l1::arm::standin {
 
     int find(ARMul_State *cpu, const std::uint32_t pc) {
         index_tables &index = tables();
+
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+        if (test_routine && test_routine->address == pc && matches(cpu, *test_routine, pc)) {
+            index.stats[ROUTINE_COUNT].found.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<int>(ROUTINE_COUNT);
+        }
+#endif
 
         const auto at_address = index.by_address.equal_range(pc);
         for (auto it = at_address.first; it != at_address.second; ++it) {
@@ -166,7 +194,7 @@ namespace eka2l1::arm::standin {
     }
 
     bool covers(const int index, const std::uint32_t pc, const std::uint32_t addr) {
-        for (const stretch &part : ROUTINES[index].code) {
+        for (const stretch &part : entry(static_cast<std::size_t>(index)).code) {
             if (part.length == 0) {
                 break;
             }
@@ -185,7 +213,7 @@ namespace eka2l1::arm::standin {
         }
 
         counters &stats = tables().stats[static_cast<std::size_t>(index)];
-        const std::uint32_t instructions = ROUTINES[index].run(cpu, pc);
+        const std::uint32_t instructions = entry(static_cast<std::size_t>(index)).run(cpu, pc);
 
         // One thread runs the guest, so a plain load and store does for a count.
         if (instructions) {
