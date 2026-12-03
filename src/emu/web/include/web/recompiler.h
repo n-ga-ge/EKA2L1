@@ -30,7 +30,15 @@ namespace eka2l1::web {
     // "directState" (false or 0: the
     // state is addressed through a local), "pageTable" (false or
     // 0: a load or store looks its page up in the interpreter's TLB, not in
-    // the recompiler's own page table), "again" (true: throw away
+    // the recompiler's own page table), "forgetMost" (bytes: a range of
+    // guest code that changes or goes takes only its own translations with
+    // it up to this size, and everything above; 65536 was the rule until
+    // December 2026), "share" (false or 0: compiled code of the ROM and of
+    // loaded programs serves only the process it was compiled in), "adopt"
+    // (false or 0: a block the interpreter translates is not given the
+    // compiled code its address already has until it is hot), "keepCompiled"
+    // (false or 0: a full translation cache of the interpreter takes the
+    // compiled functions with it), "again" (true: throw away
     // what is compiled, so that everything is compiled anew under the limits
     // just set) and "countExits"; with
     // countExits on, GET ...?exits=1 adds "exits": how often compiled code
@@ -63,6 +71,15 @@ namespace eka2l1::web {
     ///                     into compiling in that sixtieth of a second
     ///   flushes           times everything compiled was thrown away, with
     ///                     the interpreter's translations
+    ///   forgotten         functions thrown away because the guest code they
+    ///                     were made from changed or went
+    ///   shared            of `regions`: those made of code every process
+    ///                     maps alike (the ROM, loaded programs), which are
+    ///                     kept once and serve all processes
+    ///   adopted           blocks given the compiled code their address had
+    ///                     when the interpreter translated them
+    ///   kept              times the interpreter's translation cache was full
+    ///                     and started again while the functions stayed
     ///   entries           entries into compiled code from the interpreter
     ///   chained           steps from one compiled function straight to another
     ///   instructions      guest instructions run as compiled code; the rest

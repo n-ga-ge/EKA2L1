@@ -111,6 +111,7 @@ namespace eka2l1::arm {
         bool set_hooks(const std::vector<address> &addresses) override;
 
         void set_asid(const std::uint32_t asid) override;
+        void set_shared_ranges(const std::vector<std::pair<address, address>> &ranges) override;
 
         std::uint32_t get_num_instruction_executed() override;
 
@@ -122,6 +123,8 @@ namespace eka2l1::arm {
         // Test-only: every register, bank, flag and coprocessor as in a new core
         // in user mode, so that a test case cannot see what an earlier one did.
         void reset_state_for_test();
+        // Every translated block goes, as when the translation cache is full.
+        void restart_translations_for_test();
 #endif
     };
 }

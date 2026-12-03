@@ -41,7 +41,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -137,9 +136,12 @@ namespace eka2l1::arm::wasmjit {
         constexpr std::uint64_t HOLD_MOST_US = 8000000;
         constexpr std::size_t WARM_MOST = 64;
 
+        // The host's clock, read directly. The standard library's clocks read
+        // it too, but through WASI's clock_time_get, which costs one to three
+        // microseconds a reading in a browser against a quarter of one
+        // (common/webdiag/speed.h has the measurement).
         std::uint64_t clock_us() {
-            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
+            return static_cast<std::uint64_t>(emscripten_get_now() * 1000.0);
         }
         constexpr std::uint32_t MAP_BITS = 14;
         constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
@@ -147,6 +149,9 @@ namespace eka2l1::arm::wasmjit {
         constexpr std::uint32_t PAGE_ASK = 1; // a word of the page table that says "ask the helper"
         constexpr std::size_t PAGES_SET_MOST = 1U << 16;
         constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
+        // The address space that code every process maps alike is kept
+        // under (state::space_of); no process has this number.
+        constexpr std::uint32_t SPACE_COMMON = 0xFFFFFFF0U;
         constexpr int SLOT_CHUNK = 256;
         constexpr std::uint32_t RETRY_AFTER = 8;
 
@@ -166,7 +171,8 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t g_exit_counts[EXIT_SLOTS];
 
         // The counters as other threads may read them.
-        std::atomic<std::uint64_t> g_published[15];
+        constexpr int PUBLISHED = 20;
+        std::atomic<std::uint64_t> g_published[PUBLISHED];
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
             return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * MAP_ASID_MIX)) & (MAP_SIZE - 1);
@@ -280,6 +286,41 @@ namespace eka2l1::arm::wasmjit {
         // lookup between two functions, which must be quick.
         std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> all;
         std::vector<map_entry> map;
+        // The address space a block's code is kept under. A function made
+        // only of code that every address space maps alike (settings::share)
+        // is kept under SPACE_COMMON, and a process that has no function of
+        // its own (none made from code only it has, which is code a game
+        // wrote for itself) looks everything up there, generated code
+        // included. So the ROM and the loaded programs are compiled once for
+        // all processes and found by all of them through one entry. A
+        // process with functions of its own has its own space; what the
+        // common one holds is entered under it when it first asks (find).
+        std::unordered_map<std::uint32_t, std::uint32_t> own_functions; // by address space: how many it has of its own
+        std::uint32_t space_asid = MAP_EMPTY; // the address space space_of() answered for last
+        std::uint32_t space_last = SPACE_COMMON;
+
+        std::uint32_t space_of(const std::uint32_t asid) {
+            if (asid != space_asid) {
+                space_asid = asid;
+                space_last = own_functions.count(asid) ? asid : SPACE_COMMON;
+            }
+            return space_last;
+        }
+
+        // A function of an address space's own was made (1) or went (-1).
+        void own(const std::uint32_t asid, const int change) {
+            const auto it = own_functions.find(asid);
+            if (change > 0) {
+                if (it == own_functions.end()) {
+                    own_functions.emplace(asid, 1);
+                } else {
+                    it->second++;
+                }
+            } else if (it != own_functions.end() && --it->second == 0) {
+                own_functions.erase(it);
+            }
+            space_asid = MAP_EMPTY;
+        }
         // What generated code reads to find its way in `map` (layout::asid,
         // asid_mix, linked): the address space the processor is in, that
         // times map_slot()'s constant, and the steps it took by itself.
@@ -296,6 +337,7 @@ namespace eka2l1::arm::wasmjit {
             std::vector<std::uint32_t> pages;
             std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
             std::vector<std::uint64_t> keys;
+            std::uint32_t owner = SPACE_COMMON; // the address space whose own code it is made of, or all
         };
         std::unordered_map<std::uint32_t, function_info> functions; // by table slot
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> functions_by_page;
@@ -327,6 +369,22 @@ namespace eka2l1::arm::wasmjit {
         // settings::window_us of it in any stretch of WINDOW_US.
         std::uint64_t window_start = 0;
         std::uint64_t window_spent = 0;
+        // The clock as it was read last: once in a time slice, when the
+        // first block of the slice asks to be compiled (`now_stale`, set by
+        // slice_begin), and at the end of every compilation. Whether a block
+        // may be compiled now is decided on this, so that putting a block
+        // off costs no reading of the clock: while a game starts, tens of
+        // thousands of blocks a second are put off.
+        std::uint64_t now_us = 0;
+        bool now_stale = true;
+
+        std::uint64_t now() {
+            if (now_stale) {
+                now_us = clock_us();
+                now_stale = false;
+            }
+            return now_us;
+        }
 
         // Translations thrown away again and again (a game with breakpoints
         // patched into it has its code "changed" at every hit) would have
@@ -344,6 +402,8 @@ namespace eka2l1::arm::wasmjit {
         void clear_map() {
             map.assign(MAP_SIZE, { MAP_EMPTY, MAP_EMPTY, 0, 0 });
             all.clear();
+            own_functions.clear();
+            space_asid = MAP_EMPTY;
         }
 
         static std::uint64_t wide(const std::uint32_t key, const std::uint32_t asid) {
@@ -371,17 +431,36 @@ namespace eka2l1::arm::wasmjit {
         }
 
         // The block's entry in the quick table, filled from the full one
-        // when it was pushed out. Null when the block has no code.
+        // when it was pushed out, for the process `asid`. Null when the
+        // block has no code. In a process with a space of its own, a block
+        // that the common space has code for is entered under the
+        // process's first; the function keeps that key with its own, to be
+        // dropped with them.
         const map_entry *find(const std::uint32_t key, const std::uint32_t asid) {
-            map_entry &e = map[map_slot(key, asid)];
-            if (e.key == key && e.asid == asid) {
+            const std::uint32_t space = space_of(asid);
+            map_entry &e = map[map_slot(key, space)];
+            if (e.key == key && e.asid == space) {
                 return &e;
             }
-            const auto it = all.find(wide(key, asid));
+            auto it = all.find(wide(key, space));
             if (it == all.end()) {
-                return nullptr;
+                if (space == SPACE_COMMON) {
+                    return nullptr;
+                }
+                const auto common = all.find(wide(key, SPACE_COMMON));
+                if (common == all.end()) {
+                    return nullptr;
+                }
+                const auto info = functions.find(common->second.first);
+                if (info == functions.end()) {
+                    return nullptr; // not handed to the host yet
+                }
+                const std::pair<std::uint32_t, std::uint32_t> code = common->second;
+                it = all.emplace(wide(key, space), code).first;
+                info->second.keys.push_back(wide(key, space));
+                n.aliased++;
             }
-            e = { key, asid, it->second.first, it->second.second };
+            e = { key, space, it->second.first, it->second.second };
             return &e;
         }
 
@@ -432,9 +511,10 @@ namespace eka2l1::arm::wasmjit {
         }
 
         void publish() {
-            const std::uint64_t values[15] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
-                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained, n.forgotten };
-            for (int i = 0; i < 15; i++) {
+            const std::uint64_t values[PUBLISHED] = { n.regions, n.region_insts, n.module_bytes, n.compile_us, n.compile_us_max,
+                n.refused, n.failed, n.deferred, n.flushes, n.live, n.calls, n.insts, n.modules, n.chained, n.forgotten,
+                n.shared, n.adopted, n.kept, n.aliased, n.unhooked };
+            for (int i = 0; i < PUBLISHED; i++) {
                 g_published[i].store(values[i], std::memory_order_relaxed);
             }
             published_regions = n.regions;
@@ -469,8 +549,8 @@ namespace eka2l1::arm::wasmjit {
 
     counters totals() {
         counters c;
-        std::uint64_t v[15];
-        for (int i = 0; i < 15; i++) {
+        std::uint64_t v[PUBLISHED];
+        for (int i = 0; i < PUBLISHED; i++) {
             v[i] = g_published[i].load(std::memory_order_relaxed);
         }
         c.regions = v[0];
@@ -488,6 +568,11 @@ namespace eka2l1::arm::wasmjit {
         c.modules = v[12];
         c.chained = v[13];
         c.forgotten = v[14];
+        c.shared = v[15];
+        c.adopted = v[16];
+        c.kept = v[17];
+        c.aliased = v[18];
+        c.unhooked = v[19];
         return c;
     }
 
@@ -618,6 +703,7 @@ namespace eka2l1::arm::wasmjit {
 
         g_threshold = g_settings.threshold ? g_settings.threshold : 1;
         g_warm = g_settings.batch_regions > 1 ? g_threshold / 2 : 0;
+        j->now_stale = true;
         cpu->jit = j;
     }
 
@@ -671,10 +757,10 @@ namespace eka2l1::arm::wasmjit {
         }
     }
 
-    bool forget_code(ARMul_State *cpu, const std::uint32_t address, const std::uint32_t size) {
+    bool forget_code(ARMul_State *cpu, const std::uint32_t address, const std::uint64_t size) {
+        const std::uint64_t end = std::min<std::uint64_t>(static_cast<std::uint64_t>(address) + size, 1ULL << 32);
         const std::uint32_t first_page = address >> 12;
-        const std::uint32_t last_page = (address + (size ? size : 1) - 1) >> 12;
-        const std::uint64_t end = static_cast<std::uint64_t>(address) + size;
+        const std::uint32_t last_page = static_cast<std::uint32_t>((std::max<std::uint64_t>(end, static_cast<std::uint64_t>(address) + 1) - 1) >> 12);
         state *j = cpu->jit_state;
         if (!j) {
             return true;
@@ -687,16 +773,31 @@ namespace eka2l1::arm::wasmjit {
             return false;
         }
 
+        // The functions that have code in the range's pages: by the page,
+        // or by the function where the range has more pages than there are
+        // pages with functions (a whole program that is unloaded).
         std::vector<std::uint32_t> slots;
-        for (std::uint32_t page = first_page; page <= last_page; page++) {
-            const auto it = j->functions_by_page.find(page);
-            if (it != j->functions_by_page.end()) {
-                slots.insert(slots.end(), it->second.begin(), it->second.end());
+        if (static_cast<std::uint64_t>(last_page - first_page) < j->functions_by_page.size()) {
+            for (std::uint32_t page = first_page;; page++) {
+                const auto it = j->functions_by_page.find(page);
+                if (it != j->functions_by_page.end()) {
+                    slots.insert(slots.end(), it->second.begin(), it->second.end());
+                }
+                if (page == last_page) {
+                    break;
+                }
+            }
+        } else {
+            for (const auto &[page, list] : j->functions_by_page) {
+                if (page >= first_page && page <= last_page) {
+                    slots.insert(slots.end(), list.begin(), list.end());
+                }
             }
         }
         std::sort(slots.begin(), slots.end());
         slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
 
+        std::vector<std::uint32_t> gone;
         for (const std::uint32_t slot : slots) {
             const auto it = j->functions.find(slot);
             if (it == j->functions.end()) {
@@ -714,16 +815,33 @@ namespace eka2l1::arm::wasmjit {
             }
             for (const std::uint64_t wide_key : it->second.keys) {
                 j->drop(wide_key);
-                // An interpreter block that is kept (its code did not change)
-                // and was sent to this function counts towards a function of
-                // its own again.
-                const std::uint32_t key = static_cast<std::uint32_t>(wide_key);
-                const std::uint64_t block_key = (wide_key & 0xFFFFFFFF00000000ULL) | (key & ~1U);
-                const auto block = cpu->instruction_cache.find(block_key);
-                if (block != cpu->instruction_cache.end()) {
-                    block_header *h = reinterpret_cast<block_header *>(&cpu->trans_cache_buf[block->second - sizeof(block_header)]);
-                    if (h->fn == (HEADER_COMPILED | slot)) {
-                        h->fn = 0;
+            }
+            if (it->second.owner != SPACE_COMMON) {
+                j->own(it->second.owner, -1);
+            }
+            // An interpreter block that is kept (its code did not change)
+            // and was sent to this function counts towards a function of
+            // its own again. Such a block may be any process's, so they are
+            // looked for where they start: in the pages the function has
+            // code in, less those whose blocks the interpreter forgets next
+            // (the range's and the one before: dyncom_core::imb_range).
+            for (const std::uint32_t page : it->second.pages) {
+                if (page + 1 >= first_page && page <= last_page) {
+                    continue;
+                }
+                const auto blocks = cpu->blocks_by_page.find(page);
+                if (blocks == cpu->blocks_by_page.end()) {
+                    continue;
+                }
+                for (const std::uint64_t block_key : blocks->second) {
+                    const auto block = cpu->instruction_cache.find(block_key);
+                    if (block != cpu->instruction_cache.end()) {
+                        block_header *h = reinterpret_cast<block_header *>(&cpu->trans_cache_buf[block->second - sizeof(block_header)]);
+                        if (h->fn == (HEADER_COMPILED | slot)) {
+                            h->fn = 0;
+                            h->blk = 0;
+                            j->n.unhooked++;
+                        }
                     }
                 }
             }
@@ -735,11 +853,18 @@ namespace eka2l1::arm::wasmjit {
                 }
             }
             j->functions.erase(it);
-            j->used_slots.erase(std::remove(j->used_slots.begin(), j->used_slots.end(), slot), j->used_slots.end());
-            eka2l1_wasmjit_js_release(&slot, 1);
-            j->free_slots.push_back(slot);
+            gone.push_back(slot);
             j->n.live--;
             j->n.forgotten++;
+        }
+
+        // `gone` is in rising order, as `slots` was.
+        if (!gone.empty()) {
+            j->used_slots.erase(std::remove_if(j->used_slots.begin(), j->used_slots.end(), [&gone](const std::uint32_t slot) {
+                return std::binary_search(gone.begin(), gone.end(), slot);
+            }), j->used_slots.end());
+            eka2l1_wasmjit_js_release(gone.data(), static_cast<int>(gone.size()));
+            j->free_slots.insert(j->free_slots.end(), gone.begin(), gone.end());
         }
 
         // The interpreter moves its generation on next: that is this, seen.
@@ -862,6 +987,18 @@ namespace eka2l1::arm::wasmjit {
         delete j;
     }
 
+    void translations_restarted(ARMul_State *cpu) {
+        state *j = cpu->jit_state;
+        // Functions of a generation that was not seen yet are thrown away
+        // as ever (sync), and so is everything when another thread asks.
+        if (!j || !g_settings.keep_compiled || j->gen + 1 != cpu->trans_gen || !pthread_equal(j->owner, pthread_self())) {
+            return;
+        }
+        j->gen = cpu->trans_gen;
+        j->warm.clear(); // their headers went with the translations
+        j->n.kept++;
+    }
+
     void warm(ARMul_State *cpu, block_header *h) {
         state *j = cpu->jit;
         if (j->gen != cpu->trans_gen) {
@@ -873,6 +1010,20 @@ namespace eka2l1::arm::wasmjit {
             j->warm.erase(j->warm.begin());
         }
         j->warm.push_back({ h, cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid });
+    }
+
+    void translated(ARMul_State *cpu, const std::size_t ptr) {
+        state *j = cpu->jit;
+        if (!g_settings.adopt) {
+            return;
+        }
+        j->sync(cpu);
+        if (const map_entry *e = j->find(cpu->Reg[15] | (cpu->TFlag ? 1U : 0U), cpu->instruction_cache_asid)) {
+            block_header *h = reinterpret_cast<block_header *>(&cpu->trans_cache_buf[ptr - sizeof(block_header)]);
+            h->fn = HEADER_COMPILED | e->fn;
+            h->blk = e->blk;
+            j->n.adopted++;
+        }
     }
 
     bool hot(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs) {
@@ -890,13 +1041,13 @@ namespace eka2l1::arm::wasmjit {
             return run(cpu, h, num_instrs);
         }
 
-        const std::uint64_t now = clock_us();
-        if (now - j->window_start >= WINDOW_US) {
-            j->window_start = now;
+        // On the slice's time, not the clock's (state::now_us).
+        if (j->now() - j->window_start >= WINDOW_US) {
+            j->window_start = j->now_us;
             j->window_spent = 0;
         }
         const bool put_off = g_settings.defer_all_but_one_in && (j->asked++ % g_settings.defer_all_but_one_in) != 0;
-        if (put_off || j->window_spent >= g_settings.window_us || now < j->hold_until) {
+        if (put_off || j->window_spent >= g_settings.window_us || j->now_us < j->hold_until) {
             // Enough compiled for now (the game must get its frame out), or
             // the translations are being thrown away faster than compiling
             // pays. The block asks again after a few more entries.
@@ -913,9 +1064,11 @@ namespace eka2l1::arm::wasmjit {
                 return clock_us() - from;
             }
             ~spent() {
-                j->window_spent += us();
+                const std::uint64_t end = clock_us();
+                j->window_spent += end - from;
+                j->now_us = end;
             }
-        } timer{ j, now };
+        } timer{ j, clock_us() };
 
         // One module: the region of this block, then those of the blocks
         // that are on their way to being hot, each a function of its own.
@@ -924,7 +1077,7 @@ namespace eka2l1::arm::wasmjit {
         struct member {
             block_header *header;
             std::uint32_t key;
-            std::uint32_t asid;
+            std::uint32_t owner; // the space it is kept under: the process's, or SPACE_COMMON
             std::uint32_t entry_blk;
             std::uint32_t slot;
             std::vector<std::uint64_t> added; // what it put into the map
@@ -936,9 +1089,11 @@ namespace eka2l1::arm::wasmjit {
         std::size_t bytes = 0;
         std::uint64_t insts = 0;
 
-        const auto translate = [&](block_header *header, const std::uint32_t key, const std::uint32_t space) {
-            const auto compiled = [j, space](const std::uint32_t block) {
-                return j->all.count(state::wide(block, space)) != 0;
+        const auto translate = [&](block_header *header, const std::uint32_t key, const std::uint32_t process) {
+            // (Through find(), so that code another process had compiled
+            // counts, where it is this one's too.)
+            const auto compiled = [j, process](const std::uint32_t block) {
+                return j->find(block, process) != nullptr;
             };
 
             region r;
@@ -954,10 +1109,22 @@ namespace eka2l1::arm::wasmjit {
                 return false;
             }
 
-            member m{ header, key, space, r.entry_blk, slot, {}, std::move(r.pages), std::move(r.spans) };
+            // Made only of code that every process has at these addresses?
+            // Then it is every process's function. Otherwise it is this
+            // process's own, which from now on has a space of its own.
+            bool for_all = g_settings.share && !r.spans.empty();
+            for (const auto &span : r.spans) {
+                for_all = for_all && cpu->shared_code(span.first, span.second - 1);
+            }
+            const std::uint32_t owner = for_all ? SPACE_COMMON : process;
+            if (!for_all) {
+                j->own(process, 1);
+            }
+
+            member m{ header, key, owner, r.entry_blk, slot, {}, std::move(r.pages), std::move(r.spans) };
             for (const region::entry &e : r.entries) {
-                if (j->put(e.key, space, slot, e.blk)) {
-                    m.added.push_back(state::wide(e.key, space));
+                if (j->put(e.key, owner, slot, e.blk)) {
+                    m.added.push_back(state::wide(e.key, owner));
                 }
             }
             bytes += r.function.body.d.size();
@@ -976,7 +1143,7 @@ namespace eka2l1::arm::wasmjit {
             if (w.header == h || (w.header->fn & HEADER_COMPILED)) {
                 continue; // this one, or dealt with since
             }
-            if (j->all.count(state::wide(w.key, w.asid))) {
+            if (j->find(w.key, w.asid)) {
                 continue; // inside a region by now; its header finds that when it is hot
             }
             if (w.asid != asid || members.size() >= g_settings.batch_regions || bytes >= g_settings.batch_bytes) {
@@ -1019,6 +1186,9 @@ namespace eka2l1::arm::wasmjit {
             for (const std::uint64_t key : m.added) {
                 j->drop(key);
             }
+            if (m.owner != SPACE_COMMON) {
+                j->own(m.owner, -1);
+            }
             j->free_slots.push_back(m.slot);
             m.header->fn = HEADER_NEVER;
             j->n.failed++;
@@ -1031,8 +1201,11 @@ namespace eka2l1::arm::wasmjit {
             state::function_info &info = j->functions[m.slot];
             info.pages = std::move(m.pages);
             info.spans = std::move(m.spans);
-            info.keys = m.added;
-            info.keys.push_back(state::wide(m.key, m.asid)); // its own header points at it too
+            info.owner = m.owner;
+            if (m.owner == SPACE_COMMON) {
+                j->n.shared++;
+            }
+            info.keys.insert(info.keys.end(), m.added.begin(), m.added.end());
             m.header->fn = HEADER_COMPILED | m.slot;
             m.header->blk = m.entry_blk;
             j->n.regions++;
@@ -1089,9 +1262,10 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t chained = 0;
 
         // Functions that go on in one another by themselves look blocks up
-        // as find() does, in this address space.
-        j->link_asid = asid;
-        j->link_asid_mix = asid * MAP_ASID_MIX;
+        // as find() does, in this process's space.
+        const std::uint32_t space = j->space_of(asid);
+        j->link_asid = space;
+        j->link_asid_mix = space * MAP_ASID_MIX;
         j->linked = 0;
 
         for (;; chained++) {

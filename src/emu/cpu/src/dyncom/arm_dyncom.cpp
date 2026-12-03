@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <iterator>
 #include <cpu/dyncom/arm_dyncom.h>
 #include <cpu/dyncom/arm_dyncom_interpreter.h>
 #include <cpu/dyncom/arm_dyncom_trans.h>
@@ -282,18 +283,24 @@ namespace eka2l1::arm {
         if (defer_code_change(addr, size, false)) {
             return;
         }
-        // A small range forgets the blocks that start in its pages and in
+        // A range forgets the blocks that start in its pages and in
         // the page before (a block may run one instruction into the next
         // page), and the compiled code made from those pages; the rest stays.
         // A game that writes code for itself (Crash Nitro Kart) or has a
         // breakpoint patched in at every hit (Warhammer 40,000) would
         // otherwise have everything translated anew a few hundred times a
         // second, and nothing compiled at all.
-        constexpr std::size_t PARTIAL_MOST = 64 * 1024;
-        if (size && size <= PARTIAL_MOST) {
-            const std::uint32_t last = static_cast<std::uint32_t>((addr + size - 1) >> 12);
+        //
+        // That holds for a range of any size (settings::forget_most): when a
+        // process ends, its code chunk goes, megabytes of it, and until
+        // December 2026 that threw away the translations of every other
+        // process too, a phone's whole start among them (100,000 blocks
+        // translated a second time while an N-Gage 2.0 game loaded).
+        if (size && size <= wasmjit::tune().forget_most) {
+            const std::uint64_t end = std::min<std::uint64_t>(static_cast<std::uint64_t>(addr) + size, 1ULL << 32);
+            const std::uint32_t last = static_cast<std::uint32_t>((end - 1) >> 12);
             const std::uint32_t first = (addr >> 12) ? (addr >> 12) - 1 : 0;
-            if (!wasmjit::forget_code(state_.get(), addr, static_cast<std::uint32_t>(size))) {
+            if (!wasmjit::forget_code(state_.get(), addr, end - addr)) {
                 // Its functions all go at the next generation; the blocks
                 // kept here would point at them (Pro Series Golf's breakpoint,
                 // written back each time its process is switched in, crashed
@@ -301,15 +308,32 @@ namespace eka2l1::arm {
                 clear_instruction_cache();
                 return;
             }
-            for (std::uint32_t page = first; page <= last; page++) {
-                const auto it = state_->blocks_by_page.find(page);
-                if (it == state_->blocks_by_page.end()) {
-                    continue;
-                }
-                for (const std::uint64_t key : it->second) {
+            const auto forget_page = [this](const std::vector<std::uint64_t> &keys) {
+                for (const std::uint64_t key : keys) {
                     state_->instruction_cache.erase(key);
                 }
-                state_->blocks_by_page.erase(it);
+            };
+            if (static_cast<std::uint64_t>(last - first) < state_->blocks_by_page.size()) {
+                for (std::uint32_t page = first;; page++) {
+                    const auto it = state_->blocks_by_page.find(page);
+                    if (it != state_->blocks_by_page.end()) {
+                        forget_page(it->second);
+                        state_->blocks_by_page.erase(it);
+                    }
+                    if (page == last) {
+                        break;
+                    }
+                }
+            } else {
+                // More pages in the range than pages with blocks.
+                for (auto it = state_->blocks_by_page.begin(); it != state_->blocks_by_page.end();) {
+                    if (it->first < first || it->first > last) {
+                        ++it;
+                        continue;
+                    }
+                    forget_page(it->second);
+                    it = state_->blocks_by_page.erase(it);
+                }
             }
             // The quick table and the links between blocks point at blocks
             // that are gone: they go too (by the generation, which also tells
@@ -348,7 +372,28 @@ namespace eka2l1::arm {
         hooks_pending_ = false;
 
         if (hooks_wanted_ != state_->hook_addrs) {
+#if EKA2L1_DYNCOM_WASMJIT
+            // A hook is an instruction of the interpreter's in front of the
+            // hooked one, and the place a compiled region ends at: only what
+            // was translated from the addresses that came or went has to
+            // go. (Everything went, until December 2026: the one hook the
+            // browser build places in a library of the phone's ROM when an
+            // N-Gage 2.0 game starts cost the phone's whole start, 100,000
+            // blocks and every compiled function.)
+            constexpr std::size_t HOOKS_MOST = 64;
+            std::vector<std::uint32_t> changed;
+            std::set_symmetric_difference(hooks_wanted_.begin(), hooks_wanted_.end(), state_->hook_addrs.begin(), state_->hook_addrs.end(),
+                std::back_inserter(changed));
             state_->hook_addrs = hooks_wanted_;
+            if (changed.size() <= HOOKS_MOST && wasmjit::tune().forget_most >= 4) {
+                for (const std::uint32_t addr : changed) {
+                    imb_range(addr, 4);
+                }
+                return;
+            }
+#else
+            state_->hook_addrs = hooks_wanted_;
+#endif
             clear_instruction_cache();
         }
     }
@@ -358,11 +403,29 @@ namespace eka2l1::arm {
         asid_instruction_cache_ = true;
     }
 
+    void dyncom_core::set_shared_ranges(const std::vector<std::pair<address, address>> &ranges) {
+#if EKA2L1_DYNCOM_WASMJIT
+        for (std::size_t i = 0; i < 2; i++) {
+            state_->shared_first[i] = i < ranges.size() ? ranges[i].first : 1;
+            state_->shared_last[i] = i < ranges.size() ? ranges[i].second : 0;
+        }
+#else
+        (void)ranges;
+#endif
+    }
+
     std::uint32_t dyncom_core::get_num_instruction_executed() {
         return ticks_executed_;
     }
 
 #if defined(EKA2L1_DYNCOM_DIFFTEST)
+    void dyncom_core::restart_translations_for_test() {
+        state_->forget_all_blocks();
+#if EKA2L1_DYNCOM_WASMJIT
+        wasmjit::translations_restarted(state_.get());
+#endif
+    }
+
     void dyncom_core::reset_state_for_test() {
         ARMul_State &s = *state_;
         s.Reset();
