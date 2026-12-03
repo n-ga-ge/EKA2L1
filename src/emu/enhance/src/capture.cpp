@@ -269,11 +269,38 @@ namespace eka2l1::enhance {
 
             // A game's code arrives after the profile was loaded, and goes
             // away with its process: look the addresses up again both times.
-            k->register_codeseg_loaded_callback([this](const std::string &, kernel::process *, codeseg_ptr) {
+            k->register_codeseg_loaded_callback([this](const std::string &, kernel::process *, codeseg_ptr seg) {
                 const std::lock_guard<std::mutex> guard(lock_);
-                if (!debug_hooks_.empty() || !profile_hooks_.empty() || !native_hooks_.empty()) {
-                    resolve();
+                if (debug_hooks_.empty() && profile_hooks_.empty() && native_hooks_.empty()) {
+                    return;
                 }
+
+                // Only code that a hook names can change where the hooks
+                // are (addresses_of, exports_of). A phone attaches some six
+                // hundred libraries while a game starts, and looking every
+                // hook up among every loaded library each time was 2% of
+                // the work of that start.
+                if (seg) {
+                    const std::string name = base_name(seg->name());
+                    const std::string file = base_name(common::ucs2_to_utf8(seg->get_full_path()));
+                    const auto named = [&](const std::string &image) {
+                        return !image.empty() && (image == name || image == file);
+                    };
+                    bool wanted = false;
+                    for (const debug_hook &hook : debug_hooks_) {
+                        wanted = wanted || named(hook.image);
+                    }
+                    for (const profile_hook &hook : profile_hooks_) {
+                        wanted = wanted || named(hook.image);
+                    }
+                    for (const native_entry &hook : native_hooks_) {
+                        wanted = wanted || named(hook.image);
+                    }
+                    if (!wanted) {
+                        return;
+                    }
+                }
+                resolve();
             });
 
             k->register_process_exit_callback([this](kernel::process *ended) {
