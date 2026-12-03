@@ -7,6 +7,7 @@
 
 #include <cpu/arm_interface.h>
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -213,6 +214,28 @@ namespace eka2l1::arm::standin {
         }
 
         counters &stats = tables().stats[static_cast<std::size_t>(index)];
+
+        // A routine with a hook anywhere in the code its stand-in replaces
+        // runs its own code, so that the hook is reached. Asked here, at
+        // every call, and not where the block was translated: a hook may
+        // come after that, into a part of the routine that is not the
+        // block's, and one that went must let the stand-in back in. (The
+        // hooks are few and kept in order.)
+        if (!cpu->hook_addrs.empty()) {
+            const std::uint32_t at = pc & ~1U;
+            for (const stretch &part : entry(static_cast<std::size_t>(index)).code) {
+                if (part.length == 0) {
+                    break;
+                }
+                const std::uint32_t first = at + static_cast<std::uint32_t>(part.offset);
+                const auto hook = std::lower_bound(cpu->hook_addrs.begin(), cpu->hook_addrs.end(), first);
+                if (hook != cpu->hook_addrs.end() && *hook - first < part.length) {
+                    stats.declined.store(stats.declined.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                    return 0;
+                }
+            }
+        }
+
         const std::uint32_t instructions = entry(static_cast<std::size_t>(index)).run(cpu, pc);
 
         // One thread runs the guest, so a plain load and store does for a count.

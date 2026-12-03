@@ -3449,24 +3449,15 @@ namespace eka2l1::arm::wasmjit {
 
         // The stand-in the interpreter would put in front of a block that
         // starts at `pc` (cpu/dyncom/standin.h: host code that does a hot
-        // guest routine's work), or -1. Same rules as the interpreter's:
-        // the routine's code must be the code the stand-in was made for, and
-        // none of it may be hooked.
+        // guest routine's work), or -1. The routine's code must be the code
+        // the stand-in was made for; whether a hook lies in it is asked at
+        // every call (standin::run).
         int compiler::standin_at(const u32 pc) {
             // The lookup goes by the instruction set the processor is in.
             const std::uint32_t was = cpu_->TFlag;
             cpu_->TFlag = thumb_ ? 1 : 0;
             const int found = standin::find(cpu_, pc);
             cpu_->TFlag = was;
-
-            if (found < 0) {
-                return -1;
-            }
-            for (const std::uint32_t hooked : cpu_->hook_addrs) {
-                if (standin::covers(found, pc & ~1U, hooked)) {
-                    return -1;
-                }
-            }
             return found;
         }
 

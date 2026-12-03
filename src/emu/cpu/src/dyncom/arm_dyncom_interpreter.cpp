@@ -338,19 +338,13 @@ static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
 }
 
 // For the first address of a block only: a routine is entered by a branch, so
-// its first instruction always starts one. A routine with a hook anywhere in
-// the code its stand-in replaces is left to its own code, or the hook would
-// never be reached.
+// its first instruction always starts one. Whether a hook lies in the code the
+// stand-in replaces is asked at every call (standin::run), not here: hooks
+// come and go while the block stays.
 static int emit_standin_if_known(ARMul_State *cpu, const std::uint32_t addr) {
     const int standin = eka2l1::arm::standin::find(cpu, addr);
     if (standin < 0) {
         return -1;
-    }
-
-    for (const std::uint32_t hooked : cpu->hook_addrs) {
-        if (eka2l1::arm::standin::covers(standin, addr & ~1U, hooked)) {
-            return -1;
-        }
     }
 
     emit_hook_inst(cpu, addr, standin);
