@@ -13,7 +13,8 @@ namespace eka2l1::web {
     //                                     switch it; answers like GET
     //
     // For measurements, PUT also takes "threshold" (entries of a block before
-    // its code is compiled), "regionInstructions" and "regionBlocks" (the
+    // its code is compiled), "rewrittenThreshold" (the same for a block in a
+    // page whose code an IMB_Range changed), "regionInstructions" and "regionBlocks" (the
     // most one compiled piece may hold), "copiedInstructions" (how much of
     // called functions a piece may hold a copy of), "batchRegions" and
     // "batchBytes" (the most that goes into one module), "windowUs"
@@ -44,7 +45,15 @@ namespace eka2l1::web {
     // flags there before it goes on in the next one, instead of taking and
     // handing them on as arguments; it takes effect with the next "again"
     // or flush, since all functions that go on in one another must agree),
-    // "again" (true: throw away
+    // "forgetMost" (bytes: a range of
+    // guest code that changes or goes takes only its own translations with
+    // it up to this size, and everything above; 65536 was the rule until
+    // December 2026), "share" (false or 0: compiled code of the ROM and of
+    // loaded programs serves only the process it was compiled in), "adopt"
+    // (false or 0: a block the interpreter translates is not given the
+    // compiled code its address already has until it is hot), "keepCompiled"
+    // (false or 0: a full translation cache of the interpreter takes the
+    // compiled functions with it), "again" (true: throw away
     // what is compiled, so that everything is compiled anew under the limits
     // just set) and "countExits"; with
     // countExits on, GET ...?exits=1 adds "exits": how often compiled code
@@ -95,6 +104,17 @@ namespace eka2l1::web {
     ///                     into compiling in that sixtieth of a second
     ///   flushes           times everything compiled was thrown away, with
     ///                     the interpreter's translations
+    ///   forgotten         functions thrown away because the guest code they
+    ///                     were made from changed or went
+    ///   shared            of `regions`: those made of code every process
+    ///                     maps alike (the ROM, loaded programs), which are
+    ///                     kept once and serve all processes
+    ///   adopted           blocks given the compiled code their address had
+    ///                     when the interpreter translated them
+    ///   kept              times the interpreter's translation cache was full
+    ///                     and started again while the functions stayed
+    ///   eager             blocks translated in a page of code that was
+    ///                     rewritten, which ask to be compiled sooner
     ///   entries           entries into compiled code from the interpreter
     ///   chained           steps from one compiled function straight to another
     ///   instructions      guest instructions run as compiled code; the rest

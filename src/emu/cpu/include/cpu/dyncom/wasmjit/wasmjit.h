@@ -53,7 +53,21 @@ namespace eka2l1::arm::wasmjit {
     constexpr std::uint32_t HEADER_NEVER = 0xFFFFFFFFU; // nothing here can be compiled
 
     struct settings {
-        std::uint32_t threshold = 60; // entries of a block before its region is compiled
+        // Entries of a block before its region is compiled. A region costs
+        // half a millisecond to make and saves some 90 ns each time one of
+        // its blocks runs, so code that runs a few hundred times never pays
+        // for it, and a phone's start is mostly such code: at 60, which this
+        // was until December 2026, an N-Gage 2.0 game's start compiled
+        // 3,300 regions and took longer than with the recompiler off.
+        std::uint32_t threshold = 2000;
+        // The same for a block in a page whose code was changed (an
+        // IMB_Range of up to 64 KB, which forgets the blocks of its pages
+        // and of the page before): a game that writes code for itself and
+        // says so hundreds of times a second (Crash Nitro Kart) has those
+        // blocks translated again each time, so they never come to
+        // `threshold`, and 7% of its instructions stayed interpreted. Such
+        // a block starts this far from `threshold` when it is translated.
+        std::uint32_t rewritten_threshold = 60;
         std::uint32_t max_region_insts = 600;
         std::uint32_t max_region_blocks = 96;
         std::uint32_t max_block_insts = 96;
@@ -160,6 +174,34 @@ namespace eka2l1::arm::wasmjit {
         // meanwhile because its code changed stays on the list.
         bool names = false;
         bool keep_modules = false;
+        // Guest code of this many bytes and fewer that changes or goes (an
+        // IMB_Range, a code chunk that is destroyed) takes the translations
+        // made from those bytes with it and leaves the rest; a larger range
+        // takes everything. Everything goes by the page or by the block,
+        // whichever is fewer, so the size costs nothing: the limit is for
+        // tests of the old behaviour (64 KB, under which the end of any
+        // process threw away the code of all the others). What a process
+        // that ended ran outside its code chunk now stays until the
+        // interpreter's translation cache is full: its blocks, and the
+        // functions of code it wrote for itself. An address space's number
+        // is not given out again in the memory model that has shared
+        // ranges, so nothing can come to run them.
+        std::uint32_t forget_most = 0xFFFFFFFFU;
+        // A function made only of code that every address space maps alike
+        // (ARMul_State::shared_code: the ROM and the programs and libraries
+        // loaded into memory) serves every process, not only the one it was
+        // compiled in. Off, every process has its code compiled for itself.
+        bool share = true;
+        // A block the interpreter translates is given the compiled code its
+        // address already has, at once instead of when it has been entered
+        // often enough to ask (another process's code that is this one's
+        // too, or a block inside a region that is entered from elsewhere).
+        bool adopt = true;
+        // When the interpreter's translation cache is full and starts again,
+        // the compiled functions stay: the guest's code did not change, and
+        // a block that is translated again finds its function (hot(), or
+        // at once with settings::adopt).
+        bool keep_compiled = true;
     };
 
     // The values the next compiled region uses. Changing them is for tests and
@@ -201,6 +243,13 @@ namespace eka2l1::arm::wasmjit {
         std::uint64_t flushes = 0;
         std::uint64_t live = 0; // functions in the table now
         std::uint64_t forgotten = 0; // functions thrown away because the code they came from changed
+        std::uint64_t shared = 0; // of `regions`: made of code every process maps alike, and kept once for all of them
+        std::uint64_t adopted = 0; // blocks given compiled code as the interpreter translated them
+        std::uint64_t kept = 0; // times the interpreter's translations started again and the functions stayed
+        std::uint64_t eager = 0; // blocks translated in a page of rewritten code, which ask sooner (settings::rewritten_threshold)
+        // For the differential test, which must have come this way:
+        std::uint64_t aliased = 0; // blocks of the common space entered under a process's own
+        std::uint64_t unhooked = 0; // interpreter blocks that were kept and taken off a function that went
         std::uint64_t calls = 0; // entries from the interpreter
         std::uint64_t chained = 0; // steps from one compiled function straight to the next
         std::uint64_t insts = 0; // guest instructions run in compiled code
@@ -257,12 +306,13 @@ namespace eka2l1::arm::wasmjit {
     // function made from an instruction there goes, the rest stays, and the
     // generation the interpreter is about to move on by one is taken as
     // seen. Called before the interpreter forgets its blocks in those pages
-    // and moves its generation on. False when it could not (called from
+    // and the page before (which this relies on: the blocks it takes off a
+    // function that goes are those of other pages) and moves its generation on. False when it could not (called from
     // another thread than the one that compiled, or with every function about
     // to be thrown away already): the next generation then throws all of them
     // away, and the caller must forget every block as well, or the blocks it
     // keeps go on pointing at functions that are gone.
-    bool forget_code(ARMul_State *cpu, std::uint32_t address, std::uint32_t size);
+    bool forget_code(ARMul_State *cpu, std::uint32_t address, std::uint64_t size);
 
     // The interpreter's data TLB changed: a page was put in, one was taken
     // out, or all were. The recompiler keeps a table of its own of the pages
@@ -274,8 +324,19 @@ namespace eka2l1::arm::wasmjit {
     void slice_end(ARMul_State *cpu);
     void destroy(ARMul_State *cpu);
 
+    // The interpreter threw its translated blocks away for room, not because
+    // guest code changed, and moved its generation on by one: called right
+    // after. The compiled functions stay when they were in step with the
+    // generation before (settings::keep_compiled).
+    void translations_restarted(ARMul_State *cpu);
+
     bool hot(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs);
     void warm(ARMul_State *cpu, block_header *h);
+
+    // Called when the interpreter has translated the block at Reg[15], with
+    // the recompiler on: when compiled code exists for that address already,
+    // the block's header is pointed at it (settings::adopt).
+    void translated(ARMul_State *cpu, std::size_t ptr);
     bool run(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs);
 
     extern std::uint32_t g_threshold;

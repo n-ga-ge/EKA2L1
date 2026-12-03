@@ -2868,6 +2868,9 @@ DISPATCH : {
             constexpr std::size_t TRANS_CACHE_FLUSH_RESERVE = 2 * 1024 * 1024;
             if (cpu->trans_cache_buf_top + TRANS_CACHE_FLUSH_RESERVE > TRANS_CACHE_SIZE) {
                 cpu->forget_all_blocks();
+#if EKA2L1_DYNCOM_WASMJIT
+                eka2l1::arm::wasmjit::translations_restarted(cpu);
+#endif
 #if EKA2L1_PLATFORM(WEB)
                 eka2l1::webdiag::speed.cache_flushes.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -2880,6 +2883,13 @@ DISPATCH : {
                 if (InterpreterTranslateSingle(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
                     goto END;
             }
+#if EKA2L1_DYNCOM_WASMJIT
+            // A block whose address has compiled code already runs it from
+            // its first entry (another process's code that is this one's too).
+            if (cpu->jit) {
+                eka2l1::arm::wasmjit::translated(cpu, ptr);
+            }
+#endif
 #if EKA2L1_PLATFORM(WEB)
             eka2l1::webdiag::speed.cache_blocks.fetch_add(1, std::memory_order_relaxed);
 #endif

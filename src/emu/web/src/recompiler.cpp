@@ -33,6 +33,10 @@ namespace eka2l1::web {
             { "deferred", number(c.deferred) },
             { "flushes", number(c.flushes) },
             { "forgotten", number(c.forgotten) },
+            { "shared", number(c.shared) },
+            { "adopted", number(c.adopted) },
+            { "kept", number(c.kept) },
+            { "eager", number(c.eager) },
             { "entries", number(c.calls) },
             { "chained", number(c.chained) },
             { "instructions", number(c.insts) },
@@ -63,6 +67,7 @@ namespace eka2l1::web {
                     }
                 };
                 take("threshold", tune.threshold, 1, 1000000);
+                take("rewrittenThreshold", tune.rewritten_threshold, 1, 1000000);
                 take("regionInstructions", tune.max_region_insts, 1, 20000);
                 take("regionBlocks", tune.max_region_blocks, 1, 2000);
                 take("windowUs", tune.window_us, 0, 1000000);
@@ -119,6 +124,22 @@ namespace eka2l1::web {
                     tune.page_table = body["pageTable"].boolean();
                 } else if (body["pageTable"].is_number()) {
                     tune.page_table = body["pageTable"].number() != 0;
+                }
+                take("forgetMost", tune.forget_most, 0, 4294967295.0);
+                if (body["share"].is_boolean()) {
+                    tune.share = body["share"].boolean();
+                } else if (body["share"].is_number()) {
+                    tune.share = body["share"].number() != 0;
+                }
+                if (body["keepCompiled"].is_boolean()) {
+                    tune.keep_compiled = body["keepCompiled"].boolean();
+                } else if (body["keepCompiled"].is_number()) {
+                    tune.keep_compiled = body["keepCompiled"].number() != 0;
+                }
+                if (body["adopt"].is_boolean()) {
+                    tune.adopt = body["adopt"].boolean();
+                } else if (body["adopt"].is_number()) {
+                    tune.adopt = body["adopt"].number() != 0;
                 }
                 // "again": true has everything compiled anew under the limits
                 // as they are now, so that two settings can be compared

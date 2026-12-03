@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <cpu/arm_interface.h>
 #include <mem/model/multiple/control.h>
 #include <mem/model/multiple/mmu.h>
 
@@ -26,6 +27,14 @@ namespace eka2l1::mem {
         : mmu_base(manager, cpu, conf)
         , cur_dir_(nullptr) {
         cur_dir_ = &(reinterpret_cast<control_multiple *>(manager)->global_dir_);
+
+        // Programs loaded into memory and the ROM are looked up in the global
+        // directory whatever process runs (control_multiple::get_page_info,
+        // which is where the first range ends in the new memory map): a core
+        // that keeps translations per address space may share those.
+        const bool old_map = manager->using_old_mem_map();
+        cpu->set_shared_ranges({ { old_map ? ram_code_addr_eka1 : ram_code_addr, (old_map ? ram_code_addr_eka1_end : dll_static_data_flexible) - 1 },
+            { old_map ? rom_eka1 : rom, (old_map ? kern_mapping_eka1 : global_data) - 1 } });
     }
 
     bool mmu_multiple::set_current_addr_space(const asid id) {
