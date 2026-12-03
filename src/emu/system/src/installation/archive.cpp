@@ -28,6 +28,8 @@
 #include <common/fileutils.h>
 #include <common/log.h>
 #include <common/path.h>
+#include <common/platform.h>
+#include <common/unzip.h>
 
 #include <yaml-cpp/yaml.h>
 
@@ -241,8 +243,8 @@ namespace eka2l1::loader {
      * @param progress_ceiling Where on the shared 0..ARCHIVE_PROGRESS_TOTAL scale unpacking should land
      *                         when it finishes; the caller owns whatever is left for its own work.
      */
-    static bool extract_planned(const std::string &archive_path, const std::vector<std::string> &destinations,
-        const std::size_t progress_ceiling, progress_changed_callback progress_cb,
+    static bool extract_planned(const std::string &archive_path, const std::vector<common::archive_entry_info> &entries,
+        const std::vector<std::string> &destinations, const std::size_t progress_ceiling, progress_changed_callback progress_cb,
         cancel_requested_callback cancel_cb) {
         std::size_t next_index = 0;
 
@@ -257,6 +259,21 @@ namespace eka2l1::loader {
                 progress_cb(done * progress_ceiling / total, ARCHIVE_PROGRESS_TOTAL);
             };
         }
+
+#if EKA2L1_PLATFORM(WEB)
+        // The browser build installs a phone's archive at every start, so the time it takes is part of
+        // every start: a plain zip is unpacked on several threads, anything else as below.
+        switch (common::unzip_in_parallel(archive_path, entries, destinations, 0, wrapped_cb, cancel_cb)) {
+        case common::unzip_result::done:
+            return true;
+
+        case common::unzip_result::failed:
+            return false;
+
+        default:
+            break;
+        }
+#endif
 
         return common::extract_archive(archive_path,
             [&](const common::archive_entry_info &) -> std::string {
@@ -291,7 +308,7 @@ namespace eka2l1::loader {
 
         // Unpacking is only half the story here: the ROM/RPKG installer still has to dump drive Z out of
         // what we just wrote, so the two get half the bar each.
-        if (!extract_planned(archive_path, destinations, ARCHIVE_PROGRESS_TOTAL / 2, progress_cb, cancel_cb)) {
+        if (!extract_planned(archive_path, entries, destinations, ARCHIVE_PROGRESS_TOTAL / 2, progress_cb, cancel_cb)) {
             common::delete_folder(staging);
 
             return (cancel_cb && cancel_cb()) ? device_installation_general_failure
@@ -416,7 +433,7 @@ namespace eka2l1::loader {
             destinations[layout.devices_yml_index] = packaged_devices_yml;
         }
 
-        if (!extract_planned(archive_path, destinations, ARCHIVE_PROGRESS_TOTAL * 9 / 10, progress_cb, cancel_cb)) {
+        if (!extract_planned(archive_path, entries, destinations, ARCHIVE_PROGRESS_TOTAL * 9 / 10, progress_cb, cancel_cb)) {
             revert();
 
             return (cancel_cb && cancel_cb()) ? device_installation_general_failure
