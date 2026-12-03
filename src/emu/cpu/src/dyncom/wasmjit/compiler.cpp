@@ -2793,6 +2793,19 @@ namespace eka2l1::arm::wasmjit {
             c.if_hint(false);
             in_cond_++;
             {
+                // With an address that is no multiple of four, the last word
+                // may be all that reaches the second page, and the
+                // interpreter then never looks that page up: it reads the
+                // word through the first one. Looking it up here would put
+                // it into the TLB, which shows where a page may only be
+                // read (the interpreter writes such a page once the TLB has
+                // it). Such a transfer is the interpreter's.
+                c.get(L_A);
+                c.i32c(3);
+                c.o(op::I32_AND);
+                c.if_();
+                exit_at(k, d.pc, EXIT_PAGE_CROSS);
+                c.end();
                 count_exit(EXIT_PAGE_CROSS);
                 push_host_ptr(!load, k, d);
                 c.get(L_A);
