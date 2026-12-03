@@ -101,8 +101,14 @@ namespace eka2l1::web {
                 } else if (body["directState"].is_number()) {
                     tune.direct_state = body["directState"].number() != 0;
                 }
+                take("groupSpan", tune.group_span, 8, 2048);
+                take("groupLeast", tune.group_least, 2, 64);
                 for (const auto &[name, value] : { std::pair<const char *, bool *>{ "names", &tune.names },
-                         std::pair<const char *, bool *>{ "keep", &tune.keep_modules } }) {
+                         std::pair<const char *, bool *>{ "keep", &tune.keep_modules },
+                         std::pair<const char *, bool *>{ "accessGroups", &tune.access_groups },
+                         std::pair<const char *, bool *>{ "alignedTest", &tune.aligned_test },
+                         std::pair<const char *, bool *>{ "branchHints", &tune.branch_hints },
+                         std::pair<const char *, bool *>{ "directSteps", &tune.direct_steps } }) {
                     if (body[name].is_boolean()) {
                         *value = body[name].boolean();
                     } else if (body[name].is_number()) {
@@ -148,6 +154,23 @@ namespace eka2l1::web {
         }
 
         control::json state = recompiler_state();
+        {
+            // The switches of the code generator as they are set, and the
+            // one that only takes effect with a new generation as the
+            // functions that run now have it.
+            const arm::wasmjit::settings &tune = arm::wasmjit::tune();
+            state["switches"] = control::json({
+                { "accessGroups", tune.access_groups },
+                { "groupSpan", static_cast<double>(tune.group_span) },
+                { "groupLeast", static_cast<double>(tune.group_least) },
+                { "alignedTest", tune.aligned_test },
+                { "branchHints", tune.branch_hints },
+                { "directSteps", tune.direct_steps },
+                { "directStepsInUse", arm::wasmjit::direct_steps_in_use() },
+                { "names", tune.names },
+                { "keep", tune.keep_modules },
+            });
+        }
         if (req.param("regions") == "1") {
             // What is kept ("keep"): a function each, by module.
             std::vector<arm::wasmjit::kept_region> list(arm::wasmjit::kept_regions(nullptr, 0) + 64);

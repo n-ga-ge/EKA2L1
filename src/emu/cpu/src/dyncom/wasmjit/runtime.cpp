@@ -131,7 +131,12 @@ namespace eka2l1::arm::wasmjit {
     std::uint32_t g_warm = settings().threshold / 2;
 
     namespace {
-        using jit_fn = std::uint32_t (*)(std::uint32_t, std::uint32_t);
+        // A region's function: the instructions executed so far in the
+        // slice and the block to start at; then the room the slice has left
+        // and the flags (N in bit 31, C in bit 0, V in bit 1; and a word
+        // that is zero when Z is set), which only functions compiled with
+        // settings::direct_steps read.
+        using jit_fn = std::uint32_t (*)(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
 
         constexpr std::uint64_t WINDOW_US = 16000;
         constexpr std::uint64_t FLUSH_NEAR_US = 2000000;
@@ -145,7 +150,6 @@ namespace eka2l1::arm::wasmjit {
         }
         constexpr std::uint32_t MAP_BITS = 14;
         constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
-        constexpr std::uint32_t MAP_ASID_MIX = 0x9E3779B1U;
         constexpr std::uint32_t PAGE_ASK = 1; // a word of the page table that says "ask the helper"
         constexpr std::size_t PAGES_SET_MOST = 1U << 16;
         constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
@@ -165,6 +169,7 @@ namespace eka2l1::arm::wasmjit {
         // repository's docs/emulator-port.md has the numbers).
         std::atomic<bool> g_wanted{ true };
         std::atomic<int> g_available{ -1 };
+        std::atomic<bool> g_direct_steps_in_use{ settings().direct_steps };
         std::uint32_t g_exit_counts[EXIT_SLOTS];
 
         // The counters as other threads may read them.
@@ -204,7 +209,7 @@ namespace eka2l1::arm::wasmjit {
         }
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
-            return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * MAP_ASID_MIX)) & (MAP_SIZE - 1);
+            return wasmjit::map_slot(key, asid, MAP_BITS);
         }
 
         void learn_page(ARMul_State *cpu, std::uint32_t address);
@@ -308,6 +313,9 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t gen = 0;
         layout where{};
         bool shared = false;
+        // settings::direct_steps as it was when this generation began: all
+        // functions of a generation agree on it.
+        bool direct_steps = true;
         pthread_t owner{};
 
         // Every block that has compiled code, by address space and address,
@@ -441,6 +449,8 @@ namespace eka2l1::arm::wasmjit {
                 return;
             }
             gen = cpu->trans_gen;
+            direct_steps = g_settings.direct_steps;
+            g_direct_steps_in_use.store(direct_steps, std::memory_order_relaxed);
 
             const std::uint64_t now = clock_us();
             if (g_settings.hold_after_flushes && last_flush && now - last_flush < FLUSH_NEAR_US) {
@@ -485,6 +495,10 @@ namespace eka2l1::arm::wasmjit {
 
     settings &tune() {
         return g_settings;
+    }
+
+    bool direct_steps_in_use() {
+        return g_direct_steps_in_use.load(std::memory_order_relaxed);
     }
 
     void set_enabled(const bool on) {
@@ -575,6 +589,8 @@ namespace eka2l1::arm::wasmjit {
 
         state *j = new state;
         j->gen = cpu->trans_gen;
+        j->direct_steps = g_settings.direct_steps;
+        g_direct_steps_in_use.store(j->direct_steps, std::memory_order_relaxed);
         j->shared = probe == 2;
         j->owner = pthread_self();
         j->clear_map();
@@ -597,11 +613,12 @@ namespace eka2l1::arm::wasmjit {
         {
             module_function probe_function;
             code_writer w;
-            w.get(0);
-            w.get(1);
+            for (std::uint32_t i = 0; i < REGION_PARAMS; i++) {
+                w.get(i);
+            }
             w.i32c(0);
-            w.return_call_indirect(0);
-            probe_function.body.append(w);
+            w.return_call_indirect(REGION_TYPE);
+            probe_function.append(w);
             const std::vector<std::uint8_t> module = build_module({ probe_function }, j->shared, true);
             if (eka2l1_wasmjit_js_valid(module.data(), static_cast<int>(module.size()))) {
                 j->where.map = address(j->map.data());
@@ -820,6 +837,7 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t system_call(const std::uint32_t cpu_address, const std::uint32_t number, const std::uint32_t executed) {
             ARMul_State *cpu = state_of(cpu_address);
             const std::uint32_t gen = cpu->trans_gen;
+            const std::uint32_t asid = cpu->instruction_cache_asid;
 
             cpu->NumInstrsToExecute = executed >= cpu->NumInstrsToExecute ? 0 : cpu->NumInstrsToExecute - executed;
             cpu->Cpsr = (cpu->Cpsr & 0x0fffffdf) | (cpu->NFlag << 31) | (cpu->ZFlag << 30) | (cpu->CFlag << 29) | (cpu->VFlag << 28)
@@ -842,6 +860,11 @@ namespace eka2l1::arm::wasmjit {
                 return ~0U;
             }
             if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
+                return ~0U;
+            }
+            // A function is compiled for one address space and goes on in
+            // functions of that one.
+            if (cpu->instruction_cache_asid != asid) {
                 return ~0U;
             }
             const std::uint64_t budget = cpu->NumInstrsToExecute;
@@ -1006,7 +1029,9 @@ namespace eka2l1::arm::wasmjit {
             };
 
             region r;
-            if (!compile_region(cpu, key, j->where, g_settings, compiled, r)) {
+            settings limits = g_settings;
+            limits.direct_steps = j->direct_steps;
+            if (!compile_region(cpu, key, j->where, limits, compiled, r)) {
                 header->fn = HEADER_NEVER;
                 j->n.refused++;
                 return false;
@@ -1168,7 +1193,11 @@ namespace eka2l1::arm::wasmjit {
         j->linked = 0;
 
         for (;; chained++) {
-            const std::uint32_t after = reinterpret_cast<jit_fn>(static_cast<std::uintptr_t>(fn))(n, blk);
+            // The room the slice has left, in 32 bits (none: -1), and the flags.
+            const std::int64_t room = static_cast<std::int64_t>(cpu->NumInstrsToExecute) - static_cast<std::int64_t>(n);
+            const std::uint32_t rem = room > 0x7FFFFFFF ? 0x7FFFFFFFU : room >= 0 ? static_cast<std::uint32_t>(room) : ~0U;
+            const std::uint32_t flags = (cpu->NFlag << 31) | (cpu->CFlag & 1) | ((cpu->VFlag & 1) << 1);
+            const std::uint32_t after = reinterpret_cast<jit_fn>(static_cast<std::uintptr_t>(fn))(n, blk, rem, flags, cpu->ZFlag ? 0 : 1);
             // A system call made from compiled code may have changed what
             // run() requires (see above).
             if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {

@@ -111,6 +111,44 @@ namespace eka2l1::arm::wasmjit {
         bool split_transfers = true;
         // LDREX and STREX are compiled, as calls of the exclusive monitor.
         bool exclusive = true;
+        // Loads and stores of one block that go through one register's
+        // value with offsets close together (a function's variables in its
+        // stack frame, an object's fields) find their page once: in front
+        // of the first of them the page of the lowest address is looked up
+        // and checked to hold them all, and each access is then one load or
+        // store. Where that check fails (the page is not known yet, or they
+        // lie in two pages) each looks its page up as without this.
+        // `group_span`: the most bytes such a group may cover; the wider,
+        // the more often it lies in two pages. `group_least`: the fewest
+        // accesses that make a group (the lookup in front costs about what
+        // one access and a half cost alone).
+        bool access_groups = true;
+        std::uint32_t group_span = 256;
+        std::uint32_t group_least = 3;
+        // A load or store of two or four bytes first asks one thing: are
+        // the low bits of the page's word and of the address all clear? An
+        // address that is a multiple of the access's size cannot run into
+        // the next page, so that one test stands for "the page is known"
+        // and "the access stays in it". An address that is not aligned
+        // goes on to the two tests as before.
+        bool aligned_test = true;
+        // A module says which of its branches are rarely taken (the custom
+        // section "metadata.code.branch_hint" of the branch hinting
+        // proposal): the ways out to the interpreter, a page that has to be
+        // asked for, a slice that is over. A host that knows the section
+        // moves that code out of the way and keeps the common way's values
+        // in registers across it; one that does not ignores the section.
+        bool branch_hints = true;
+        // A function hands the next one what it would otherwise read back
+        // from the state: the room the slice has left and the flags, as
+        // arguments of the tail call. The flags and the program counter then
+        // reach the state only where compiled code is left for good, and a
+        // way out to an address known when the function was compiled comes
+        // with the block map's entry for it already worked out. Fixed for
+        // all functions of one generation of translations (runtime.cpp): a
+        // function that passes its flags on must not go on in one that
+        // reads them from the state.
+        bool direct_steps = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
         // For reading generated code. `names`: a module names its functions
         // after the guest address they start at ("j_<address>", an odd
@@ -118,7 +156,8 @@ namespace eka2l1::arm::wasmjit {
         // instead of a number, and a block's code starts with its address
         // as a constant that is dropped. `keep_modules`: the modules' bytes
         // are kept (kept_regions(), kept_module()), the newest 64 MB of
-        // them, until the next flush.
+        // them, until the next flush. A function that was thrown away
+        // meanwhile because its code changed stays on the list.
         bool names = false;
         bool keep_modules = false;
     };
@@ -126,6 +165,10 @@ namespace eka2l1::arm::wasmjit {
     // The values the next compiled region uses. Changing them is for tests and
     // measurements.
     settings &tune();
+
+    /// settings::direct_steps as the functions that run now were compiled
+    /// with it: it is taken over from tune() when a generation begins.
+    bool direct_steps_in_use();
 
     /// Has everything compiled thrown away at the processor's next time
     /// slice, with the interpreter's translations, so that what runs from
@@ -180,8 +223,31 @@ namespace eka2l1::arm::wasmjit {
     std::size_t kept_module(std::uint32_t module, std::uint8_t *out, std::size_t most);
 
     // Entries of exit_counts(): the interpreter's decoder indices, then these.
-    constexpr std::size_t EXIT_SLOTS = 320;
+    constexpr std::size_t EXIT_SLOTS = 328;
     const std::uint32_t *exit_counts();
+
+    // Slots of exit_counts() beyond the decoder's indices.
+    enum : std::uint32_t {
+        EXIT_THUMB_BRANCH = 300, // + 0..4: B, Bcc, BL prefix, BL suffix, BLX suffix
+        EXIT_UNDECODED = 310, // a hook, unreadable code, or an undefined instruction
+        EXIT_FAULT = 311, // a memory access the TLB could not serve
+        EXIT_PAGE_CROSS = 312, // a block transfer over a page boundary
+
+        // Not exits: what compiled code did, for deciding what to make cheaper.
+        MIX_ACCESS = 313, // single loads and stores executed
+        MIX_ACCESS_AGAIN = 314, // of them: through a base register an earlier access of the block went through
+        MIX_TRANSFER = 315, // block transfers executed
+        MIX_BLOCK = 316, // blocks entered
+        MIX_FLAGS = 317, // times C and V were worked out because a block ended
+        MIX_GROUPED = 318, // single loads and stores that took their page from their group
+        MIX_GROUP = 319, // access groups looked up
+        MIX_GROUP_MISS = 320, // loads and stores of a group that had to find their page themselves
+        MIX_BACK = 321, // branches to an earlier block of the same function (round its loop)
+        MIX_SELF = 322, // of them: a block to itself
+        MIX_OUT_KNOWN = 323, // times a function was left for an address known when it was compiled
+        MIX_OUT_COMPUTED = 324, // and for one that was not (a return, a jump through a register)
+        MIX_STANDIN = 325 // stand-ins called from compiled code
+    };
 
     struct state;
 

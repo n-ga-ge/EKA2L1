@@ -61,6 +61,13 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t linked;
     };
 
+    // The block map's index for a block: generated code works it out as the
+    // runtime does (runtime.cpp, state::map).
+    constexpr std::uint32_t MAP_ASID_MIX = 0x9E3779B1U;
+    constexpr std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid, const std::uint32_t bits) {
+        return ((key >> 1) ^ (key >> (bits + 1)) ^ (asid * MAP_ASID_MIX)) & ((1U << bits) - 1);
+    }
+
     struct region {
         module_function function;
 
@@ -95,21 +102,6 @@ namespace eka2l1::arm::wasmjit {
     // In arm_dyncom_interpreter.cpp: whether the interpreter puts its bulk
     // loop step in front of a Thumb block that starts at `pc`.
     bool interpreter_accelerates(ARMul_State *cpu, std::uint32_t pc);
-
-    // Slots of exit_counts() beyond the decoder's indices.
-    enum : std::uint32_t {
-        EXIT_THUMB_BRANCH = 300, // + 0..4: B, Bcc, BL prefix, BL suffix, BLX suffix
-        EXIT_UNDECODED = 310, // a hook, unreadable code, or an undefined instruction
-        EXIT_FAULT = 311, // a memory access the TLB could not serve
-        EXIT_PAGE_CROSS = 312, // a block transfer over a page boundary
-
-        // Not exits: what compiled code did, for deciding what to make cheaper.
-        MIX_ACCESS = 313, // single loads and stores executed
-        MIX_ACCESS_AGAIN = 314, // of them: through a base register an earlier access of the block went through
-        MIX_TRANSFER = 315, // block transfers executed
-        MIX_BLOCK = 316, // blocks entered
-        MIX_FLAGS = 317 // times C and V were worked out because a block ended
-    };
 }
 
 #endif

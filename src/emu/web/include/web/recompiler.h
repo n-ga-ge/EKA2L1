@@ -30,7 +30,21 @@ namespace eka2l1::web {
     // "directState" (false or 0: the
     // state is addressed through a local), "pageTable" (false or
     // 0: a load or store looks its page up in the interpreter's TLB, not in
-    // the recompiler's own page table), "again" (true: throw away
+    // the recompiler's own page table), "accessGroups" (false or 0: every
+    // load and store looks its page up for itself; otherwise those of a
+    // block that go through one base register with offsets within
+    // "groupSpan" bytes of each other, 256 by default, look it up once,
+    // when there are at least "groupLeast" of them, 3 by default),
+    // "alignedTest" (false or 0: an access of two or four bytes always makes
+    // the two tests, page known and access inside it, not one test first
+    // that an aligned access passes), "branchHints" (false or 0: no
+    // "metadata.code.branch_hint" section, which says which branches are
+    // rare), "directSteps" (false or 0: a function reads the room the slice
+    // has left and the flags from the state where it starts and writes the
+    // flags there before it goes on in the next one, instead of taking and
+    // handing them on as arguments; it takes effect with the next "again"
+    // or flush, since all functions that go on in one another must agree),
+    // "again" (true: throw away
     // what is compiled, so that everything is compiled anew under the limits
     // just set) and "countExits"; with
     // countExits on, GET ...?exits=1 adds "exits": how often compiled code
@@ -43,8 +57,16 @@ namespace eka2l1::web {
     // address as a dropped constant) and "keep" (true: the modules' bytes
     // are kept, the newest 64 MB, until everything is thrown away). With
     // "keep", GET ...?regions=1 adds "regions": one entry per kept function
-    // (module, index in it, key, asid, instructions, blocks, bytes), and
-    // GET ...?module=N answers that module's bytes (application/wasm).
+    // (module, index in it, key, asid, instructions, blocks, bytes; a
+    // function thrown away since because its code changed is still listed,
+    // so an address may be there twice: the later entry is the one that
+    // runs), and GET ...?module=N answers that module's bytes
+    // (application/wasm).
+    //
+    // The answer of this route (not the speed section of /v1/web/diag) also
+    // has "switches": the code generator's switches as they are set, and
+    // "directStepsInUse", which is "directSteps" as the functions that run
+    // now were compiled with it.
     //
     // The recompiler is on from the start. The switch takes effect when the
     // emulated processor starts its next time slice; guest code that is not compiled, and all of it while the switch
