@@ -1440,7 +1440,11 @@ namespace eka2l1::hle {
             return false;
         }
 
-        epoc_import_func func = res->second;
+        // By reference: the table only changes when the kernel version is
+        // set, and a copy (the function object and the name, which is too
+        // long to be kept inside a string) was an allocation on every call
+        // of a game that makes a million of them a second.
+        const epoc_import_func &func = res->second;
 
         if (kern_->get_config()->log_svc) {
             LOG_TRACE(KERNEL, "Calling SVC 0x{:x} {}", svcnum, func.name);

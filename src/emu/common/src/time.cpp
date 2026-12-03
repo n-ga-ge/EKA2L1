@@ -41,9 +41,24 @@
 #include <unistd.h>
 #endif
 
+#if EKA2L1_PLATFORM(WEB)
+#include <emscripten/html5.h>
+#endif
+
 namespace eka2l1::common {
     std::uint64_t get_current_utc_time_in_microseconds_since_epoch() {
+#if EKA2L1_PLATFORM(WEB)
+        // What system_clock gives in a browser, read without the detour:
+        // the page's Date.now(), whole milliseconds. The standard library
+        // gets there through WASI's clock_time_get (a 64-bit integer made
+        // from a BigInt, the heap's views looked at again), which is most
+        // of a microsecond, and the guest's clock is read through here: a
+        // game that asks for the time 900,000 times a second spent an
+        // eighth of its thread's work on it.
+        return static_cast<std::uint64_t>(emscripten_date_now()) * 1000ULL;
+#else
         return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+#endif
     }
 
     std::uint64_t get_current_utc_time_in_microseconds_since_0ad() {
