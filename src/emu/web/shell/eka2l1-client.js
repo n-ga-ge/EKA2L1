@@ -39,6 +39,8 @@ const WASM_PAGE = 64 * 1024;
 const INITIAL_MEMORY = 160 * 1024 * 1024;
 const DEFAULT_MEMORY_MB = 1024;
 const MAX_MEMORY_MB = 2048;
+// How old the heap's handed-out figure may be when stats() gives it (below).
+const HEAP_USED_MAX_AGE_MS = 30000;
 
 function makeMemory(megabytes) {
   const wanted = Math.min(Math.max(megabytes || DEFAULT_MEMORY_MB, DEFAULT_MEMORY_MB), MAX_MEMORY_MB);
@@ -62,6 +64,8 @@ const HERE = new URL('./', import.meta.url).href;
 export class Eka2l1 {
   constructor() {
     this.module = null;
+    this.heapUsedMB = NaN; // see stats()
+    this.heapUsedAt = NaN;
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Set();
@@ -315,12 +319,24 @@ export class Eka2l1 {
 
   // Counters for performance readouts: frames presented, time the graphics
   // thread spent drawing, and the size of the wasm heap.
-  stats() {
+  //
+  // How much of the heap is handed out is not asked for every time. The
+  // allocator walks its whole heap for the answer with its lock held (1 ms
+  // with an N-Gage game, 3.4 ms with an N-Gage 2.0 phone's gigabyte, on a
+  // fast laptop), and every thread of the emulator that allocates or frees
+  // meanwhile waits for it. The diagnostics call this once a second: they
+  // get a figure at most `usedMaxAgeMs` old.
+  stats(usedMaxAgeMs = HEAP_USED_MAX_AGE_MS) {
+    const now = performance.now();
+    if (!(now - this.heapUsedAt < usedMaxAgeMs)) {
+      this.heapUsedMB = this.module._eka2l1_web_heap_used() / 1048576;
+      this.heapUsedAt = now;
+    }
     return {
       frames: this.module._eka2l1_web_frames(),
       graphicsBusyMs: this.module._eka2l1_web_graphics_busy_us() / 1000,
       heapMB: this.module.wasmMemory.buffer.byteLength / 1048576,
-      heapUsedMB: this.module._eka2l1_web_heap_used() / 1048576,
+      heapUsedMB: this.heapUsedMB,
     };
   }
 
