@@ -61,13 +61,6 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t linked;
     };
 
-    // The block map's index for a block: generated code works it out as the
-    // runtime does (runtime.cpp, state::map).
-    constexpr std::uint32_t MAP_ASID_MIX = 0x9E3779B1U;
-    constexpr std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid, const std::uint32_t bits) {
-        return ((key >> 1) ^ (key >> (bits + 1)) ^ (asid * MAP_ASID_MIX)) & ((1U << bits) - 1);
-    }
-
     struct region {
         module_function function;
 

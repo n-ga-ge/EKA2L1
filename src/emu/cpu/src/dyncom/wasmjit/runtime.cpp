@@ -150,6 +150,7 @@ namespace eka2l1::arm::wasmjit {
         }
         constexpr std::uint32_t MAP_BITS = 14;
         constexpr std::uint32_t MAP_SIZE = 1U << MAP_BITS;
+        constexpr std::uint32_t MAP_ASID_MIX = 0x9E3779B1U;
         constexpr std::uint32_t PAGE_ASK = 1; // a word of the page table that says "ask the helper"
         constexpr std::size_t PAGES_SET_MOST = 1U << 16;
         constexpr std::uint32_t MAP_EMPTY = 0xFFFFFFFFU; // no key: bit 1 is never set with bit 0
@@ -209,7 +210,7 @@ namespace eka2l1::arm::wasmjit {
         }
 
         std::uint32_t map_slot(const std::uint32_t key, const std::uint32_t asid) {
-            return wasmjit::map_slot(key, asid, MAP_BITS);
+            return ((key >> 1) ^ (key >> (MAP_BITS + 1)) ^ (asid * MAP_ASID_MIX)) & (MAP_SIZE - 1);
         }
 
         void learn_page(ARMul_State *cpu, std::uint32_t address);
@@ -862,8 +863,8 @@ namespace eka2l1::arm::wasmjit {
             if (cpu->Mode != USER32MODE || (cpu->Cpsr & EBIT) || !cpu->NirqSig) {
                 return ~0U;
             }
-            // A function is compiled for one address space and goes on in
-            // functions of that one.
+            // Functions go on in one another by the address space run()
+            // gave them, which is the one the call began in.
             if (cpu->instruction_cache_asid != asid) {
                 return ~0U;
             }

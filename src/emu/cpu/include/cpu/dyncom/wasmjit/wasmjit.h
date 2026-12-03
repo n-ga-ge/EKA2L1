@@ -144,7 +144,7 @@ namespace eka2l1::arm::wasmjit {
         // arguments of the tail call. The flags and the program counter then
         // reach the state only where compiled code is left for good, and a
         // way out to an address known when the function was compiled comes
-        // with the block map's entry for it already worked out. Fixed for
+        // with the block's key already made. Fixed for
         // all functions of one generation of translations (runtime.cpp): a
         // function that passes its flags on must not go on in one that
         // reads them from the state.

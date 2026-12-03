@@ -510,8 +510,8 @@ namespace eka2l1::arm::wasmjit {
             L_REM, // instructions the slice still has room for
             L_REM0, // what that was when the function was entered
             L_V, // the value a store writes
-            L_LK, // settings::direct_steps: the block map's entry for the address the function is left for, when that was known; else 0
-            L_KEY, // and that address as a block's key
+            L_LK, // settings::direct_steps: 0, or 1 when the function is left for an address known when it was compiled
+            L_KEY, // and then that address as a block's key
             L_G0, // and the next: the host address of an access group's lowest byte, or 0
             L_I32_END = L_G0 + GROUPS_MOST,
             L_L0 = L_I32_END, // i64
@@ -1575,9 +1575,9 @@ namespace eka2l1::arm::wasmjit {
             if (it == block_of_key_.end()) {
                 count_exit(MIX_OUT_KNOWN);
                 if (limits_.direct_steps && limits_.link && at_.map) {
-                    // Where the block map has this block, if it has it:
-                    // worked out here, once, instead of on every way out.
-                    c.i32c(at_.map + 16 * map_slot(key, cpu_->instruction_cache_asid, at_.map_bits));
+                    // The block's key is known here: the way out need not
+                    // make it from the program counter and the Thumb flag.
+                    c.i32c(1);
                     c.set(L_LK);
                     c.i32c(key);
                     c.set(L_KEY);
@@ -3925,7 +3925,6 @@ namespace eka2l1::arm::wasmjit {
                 post.i32_store(at_.linked);
             };
             if (linking && direct) {
-                const u32 asid = cpu_->instruction_cache_asid;
                 post.get(L_REM);
                 post.i32c(0);
                 post.o(op::I32_GT_S);
@@ -3942,47 +3941,49 @@ namespace eka2l1::arm::wasmjit {
                 post.o(op::I32_EQZ);
                 post.if_hint(true);
                 {
-                    // The block map's entry: known since the function was
-                    // compiled (goto_key), or worked out now, as
-                    // map_slot() does it; this function runs in one
-                    // address space only, the one it was compiled in.
+                    // The block's key: known since the function was compiled
+                    // (goto_key), or made now.
                     post.get(L_LK);
                     post.o(op::I32_EQZ);
                     post.if_();
                     push_key();
-                    post.tee(L_KEY);
+                    post.set(L_KEY);
+                    post.end();
+                    // Its entry in the block map, as map_slot() finds it.
+                    // The address space is the one the runtime says the
+                    // processor looks blocks up in now, not one this
+                    // function was compiled with: a function may be kept
+                    // for every address space that maps its code alike.
+                    post.get(L_KEY);
                     post.i32c(1);
                     post.o(op::I32_SHR_U);
                     post.get(L_KEY);
                     post.i32c(at_.map_bits + 1);
                     post.o(op::I32_SHR_U);
                     post.o(op::I32_XOR);
-                    post.i32c(asid * MAP_ASID_MIX);
+                    post.i32c(0);
+                    post.i32_load(at_.asid_mix);
                     post.o(op::I32_XOR);
                     post.i32c((1U << at_.map_bits) - 1);
                     post.o(op::I32_AND);
                     post.i32c(4);
                     post.o(op::I32_SHL);
-                    post.i32c(at_.map);
-                    post.o(op::I32_ADD);
-                    post.set(L_LK);
-                    post.end();
-
-                    post.get(L_LK);
-                    post.i32_load(0);
+                    post.tee(L_P);
+                    post.i32_load(at_.map);
                     post.get(L_KEY);
                     post.o(op::I32_EQ);
                     post.if_();
-                    post.get(L_LK);
-                    post.i32_load(4);
-                    post.i32c(asid);
+                    post.get(L_P);
+                    post.i32_load(at_.map + 4);
+                    post.i32c(0);
+                    post.i32_load(at_.asid);
                     post.o(op::I32_EQ);
                     post.if_();
                     {
                         count_step();
                         post.get(L_T0);
-                        post.get(L_LK);
-                        post.i32_load(12);
+                        post.get(L_P);
+                        post.i32_load(at_.map + 12);
                         post.get(L_REM);
                         // The flags: N in bit 31, C in bit 0, V in bit 1.
                         if (loaded & (F_N | F_C | F_V)) {
@@ -3999,8 +4000,8 @@ namespace eka2l1::arm::wasmjit {
                             post.get(L_PF);
                         }
                         push_z();
-                        post.get(L_LK);
-                        post.i32_load(8);
+                        post.get(L_P);
+                        post.i32_load(at_.map + 8);
                         post.return_call_indirect(REGION_TYPE);
                     }
                     post.end();
