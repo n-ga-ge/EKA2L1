@@ -209,7 +209,9 @@ namespace eka2l1::arm::standin {
     }
 
     std::uint32_t run(const int index, ARMul_State *cpu, const std::uint32_t pc) {
-        if (!switched_on.load(std::memory_order_relaxed)) {
+        // While the stores are watched (arm::core::watch_stores) the
+        // routine's own code runs: a stand-in's stores are not seen.
+        if (!switched_on.load(std::memory_order_relaxed) || cpu->store_watch) {
             return 0;
         }
 

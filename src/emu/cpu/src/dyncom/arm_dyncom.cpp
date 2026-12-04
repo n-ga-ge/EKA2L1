@@ -39,7 +39,8 @@ namespace eka2l1::arm {
         : monitor_(monitor)
         , state_(nullptr)
         , ticks_executed_(0)
-        , mem_cache_(page_bits) {
+        , mem_cache_(page_bits)
+        , watch_cache_(page_bits) {
         state_ = std::make_unique<ARMul_State>(this, USER32MODE);
 #if EKA2L1_PLATFORM(WEB)
         // The clock's cost is measured now, not in the guest's first call.
@@ -68,10 +69,34 @@ namespace eka2l1::arm {
 #if EKA2L1_DYNCOM_WASMJIT
         wasmjit::slice_begin(state_.get());
 #endif
+        // The store watch begins and ends here, between two runs, where no
+        // code is under way. A watched run is the interpreter's alone (the
+        // recompiler is off for it, as it is for a single step, and so are
+        // the stand-ins: standin::run), short, and has the empty cache, so
+        // that each of its accesses comes by ARMul_State's slow path, which
+        // serves it from the real cache as the inline accessors would. The
+        // cache is put back before anything else can look at it: the
+        // recompiler keeps addresses in the real one.
+        if (watch_wanted_ != state_->store_watch) {
+            state_->store_watch = watch_wanted_;
+            state_->ForgetWatchedStores();
+        }
+        const bool watched = state_->store_watch;
+        if (watched) {
+            static constexpr std::uint32_t WATCHED_RUN_MOST = 1 << 15;
+            state_->NumInstrsToExecute = (std::min)(instruction_count, WATCHED_RUN_MOST);
+            state_->mem_cache_ = &watch_cache_;
+#if EKA2L1_DYNCOM_WASMJIT
+            state_->jit = nullptr;
+#endif
+        }
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
 #endif
         InterpreterMainLoop(state_.get(), ticks_executed_);
+        if (watched) {
+            state_->mem_cache_ = &mem_cache_;
+        }
 #if EKA2L1_DYNCOM_WASMJIT
         wasmjit::slice_end(state_.get());
 #endif
@@ -98,6 +123,10 @@ namespace eka2l1::arm {
         // A single step is the interpreter's.
         state_->jit = nullptr;
 #endif
+        // ... and is not watched: what it stores is not known.
+        if (state_->store_watch) {
+            state_->store_watch_lost = true;
+        }
 #if EKA2L1_PLATFORM(WEB)
         webdiag::speed.interpreting.store(1, std::memory_order_relaxed);
 #endif
@@ -165,6 +194,35 @@ namespace eka2l1::arm {
 
     bool dyncom_core::is_thumb_mode() {
         return get_cpsr() & 0x20;
+    }
+
+    bool dyncom_core::watch_stores(const bool on) {
+        watch_wanted_ = on;
+        return true;
+    }
+
+    bool dyncom_core::watching_stores() {
+        return state_->store_watch;
+    }
+
+    void dyncom_core::note_store(const std::uint32_t address, const std::uint32_t size) {
+        if (state_->store_watch) {
+            state_->NoteWatchedStore(address, size);
+        }
+    }
+
+    bool dyncom_core::stores_changed(const bool again, changed_word *first) {
+        std::uint32_t found[3] = { 0, 0, 0 };
+        const bool changed = state_->WatchedStoresChanged(first ? found : nullptr);
+        if (first) {
+            first->address = found[0];
+            first->was = found[1];
+            first->now = found[2];
+        }
+        if (again) {
+            state_->ForgetWatchedStores();
+        }
+        return changed;
     }
 
     void dyncom_core::save_context(thread_context &ctx) {

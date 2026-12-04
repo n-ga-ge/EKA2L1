@@ -658,6 +658,56 @@ namespace eka2l1 {
         get_cpu()->stop();
     }
 
+#if EKA2L1_PLATFORM(WEB)
+    void kernel_system::prove_spinning_thread() {
+        if (!thr_sch_->alone(crr_thread())) {
+            webdiag::spin.not_alone();
+            return;
+        }
+
+        webdiag::spin.proof_asked();
+        prepare_reschedule();
+    }
+
+    void kernel_system::rest_spinning_thread(const webdiag::spin_clock clock) {
+        if (!thr_sch_->alone(crr_thread())) {
+            webdiag::spin.not_alone();
+            return;
+        }
+
+        // How far the page's clock has to go until the answer changes.
+        const std::uint64_t now = timing_->microseconds();
+        std::uint64_t period = 0;
+
+        switch (clock) {
+        case webdiag::spin_clock_time:
+            // On EKA1 the time of day moves with the tick (universal_time()).
+            period = is_eka1() ? (common::microsecs_per_sec / epoc::TICK_TIMER_HZ) : 0;
+            break;
+
+        case webdiag::spin_clock_tick:
+            period = common::microsecs_per_sec / epoc::TICK_TIMER_HZ;
+            break;
+
+        case webdiag::spin_clock_ntick:
+            period = common::microsecs_per_sec / epoc::NANOKERNEL_HZ;
+            break;
+
+        default:
+            period = common::microsecs_per_sec / epoc::HIGH_RES_TIMER_HZ;
+            break;
+        }
+
+        const std::uint64_t at = (clock == webdiag::spin_clock_time) ? (base_time_ + now) : now;
+        const std::uint64_t to_change = period ? (period - (at % period)) : 0;
+
+        if (webdiag::spin.plan(to_change)) {
+            webdiag::spin.ask();
+            prepare_reschedule();
+        }
+    }
+#endif
+
     void kernel_system::call_ipc_send_callbacks(const std::string &server_name, const int ord, const ipc_arg &args,
         address reqsts_addr, kernel::thread *callee) {
         for (auto &ipc_send_callback_func : ipc_send_callbacks_) {

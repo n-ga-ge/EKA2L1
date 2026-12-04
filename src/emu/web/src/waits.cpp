@@ -20,10 +20,55 @@
 //                            composed it, when it is at the guest's own size
 //                            (on: upstream's behaviour; off, which is how it
 //                            starts: never)
+//         { "spin": bool }   whether a guest thread that only reads the
+//                            clock in a loop rests until the clock moves
+//                            (on), or spins as it always did (off);
+//                            common/webdiag/spin.h has the rule
 //
 // Both requests answer
 //
-//   wake, late, readback   the switches
+//   wake, late, readback, spin   the switches
+//   spinning       the loops on the clock and the rests
+//                  (common/webdiag/spin.h): `rests` and `restMs` (rests
+//                  taken and their time, which is also in the idle time of
+//                  GET /v1/web/diag), `ended` (why each ended: `time`, it
+//                  was time; `touched`, another thread used the kernel
+//                  meanwhile; `skipped`, one had before the sleep began),
+//                  `late` (rests after which the clock had already stepped)
+//                  and `lateMostMs` (the longest a rest ran past its step),
+//                  `distrusts` (times the host woke the thread too late too
+//                  often and the rests were given up for a while) and
+//                  `distrusted` (now), `stepsSeen` (steps of the page's
+//                  clock seen as they happened), `guardMs` (how long before
+//                  a step a rest ends now), `proofs` (the proofs that a
+//                  loop changes nothing: `begun`, `proven`, the `readings`
+//                  the proven ones took, and those not completed by reason:
+//                  `stored`, a store changed memory; `noReturn`, the
+//                  processor's state did not come round; `touched`, another
+//                  thread used the kernel; `clockMoved`; `leftLoop`; and
+//                  `lastStored`, of the last proof that failed as `stored`:
+//                  the `address` of the first word left changed (0: not
+//                  known), what it held (`was`) and holds (`now`), and the
+//                  `reader`, the return address of the clock's caller; and
+//                  `lastNoReturn`, of the last that failed as `noReturn`:
+//                  at its last reading, `where` the state first differed
+//                  from the one kept (0 to 15 a register, 16 the flags, 17
+//                  to 80 a floating-point register, 81 their status, 82
+//                  the thread's word), what was there `now` and what was
+//                  `kept`, the `readings` and time `slices` it had taken,
+//                  and the `reader`),
+//                  `notAlone` and `stepUnknown` (proofs and rests not taken
+//                  because another thread was ready, or the clock's step was
+//                  not known), `oddStep` (the clock once moved by something
+//                  else than whole milliseconds), `notLoop` (readings that
+//                  could be no turn of a waiting loop, by reason:
+//                  `otherCall` came in between, `sliceNotReadings`: the time
+//                  slice before was not all readings, `otherThreadOrClock`),
+//                  `readingSlices` (time slices with readings and no other
+//                  call: `count`, their `readings` and `instructions`), and
+//                  for each clock (`time`, `tick`, `ntick`, `fast`) the
+//                  `readings` that could be a turn of a waiting loop and the
+//                  guest's time that went into such loops (`loopMs`)
 //   commands       for each kind of command that returns something
 //                  (newBitmap, newTexture, newBuffer, newOther, readBitmap,
 //                  readFramebuffer): `count`, and `waitMs`, the time the
@@ -52,6 +97,7 @@
 
 #include <web/waits.h>
 
+#include <common/webdiag/spin.h>
 #include <common/webdiag/waits.h>
 
 #include <atomic>
@@ -69,6 +115,7 @@ namespace eka2l1::web {
             { "wake", webdiag::waits.wake },
             { "late", webdiag::waits.late },
             { "readback", webdiag::waits.readback },
+            { "spin", webdiag::spin.on },
         };
 
         double number(const std::atomic<std::uint64_t> &value) {
@@ -107,10 +154,72 @@ namespace eka2l1::web {
                 });
             };
 
+            const webdiag::spin_state &spin = webdiag::spin;
+            control::json::object spin_ended;
+            for (std::size_t i = 0; i < webdiag::SPIN_END_COUNT; i++) {
+                spin_ended.emplace(webdiag::SPIN_END_NAMES[i], number(spin.ended[i]));
+            }
+            control::json::object spin_proofs{
+                { "begun", number(spin.proofs) },
+                { "proven", number(spin.proven_count) },
+                { "readings", number(spin.proof_readings_sum) },
+            };
+            for (std::size_t i = 0; i < webdiag::SPIN_FAIL_COUNT; i++) {
+                spin_proofs.emplace(webdiag::SPIN_FAIL_NAMES[i], number(spin.failed[i]));
+            }
+            spin_proofs.emplace("lastNoReturn", control::json({
+                { "where", static_cast<double>(spin.no_return_where.load(std::memory_order_relaxed)) },
+                { "now", static_cast<double>(spin.no_return_now.load(std::memory_order_relaxed)) },
+                { "kept", static_cast<double>(spin.no_return_kept.load(std::memory_order_relaxed)) },
+                { "readings", static_cast<double>(spin.no_return_readings.load(std::memory_order_relaxed)) },
+                { "slices", static_cast<double>(spin.no_return_slices.load(std::memory_order_relaxed)) },
+                { "reader", static_cast<double>(spin.no_return_reader.load(std::memory_order_relaxed)) },
+            }));
+            spin_proofs.emplace("lastStored", control::json({
+                { "address", static_cast<double>(spin.stored_address.load(std::memory_order_relaxed)) },
+                { "was", static_cast<double>(spin.stored_was.load(std::memory_order_relaxed)) },
+                { "now", static_cast<double>(spin.stored_now.load(std::memory_order_relaxed)) },
+                { "reader", static_cast<double>(spin.stored_reader.load(std::memory_order_relaxed)) },
+            }));
+            control::json::object spin_clocks;
+            for (std::size_t i = 0; i < webdiag::SPIN_CLOCK_COUNT; i++) {
+                spin_clocks.emplace(webdiag::SPIN_CLOCK_NAMES[i], control::json({
+                    { "readings", number(spin.readings[i]) },
+                    { "loopMs", number(spin.spun_us[i]) / 1000.0 },
+                }));
+            }
+
             return control::json({
                 { "wake", waits.wake.load(std::memory_order_relaxed) },
                 { "late", waits.late.load(std::memory_order_relaxed) },
                 { "readback", waits.readback.load(std::memory_order_relaxed) },
+                { "spin", spin.on.load(std::memory_order_relaxed) },
+                { "spinning", control::json({
+                    { "rests", number(spin.rests) },
+                    { "restMs", number(spin.rested_us) / 1000.0 },
+                    { "ended", control::json(std::move(spin_ended)) },
+                    { "late", number(spin.late) },
+                    { "lateMostMs", number(spin.late_us_most) / 1000.0 },
+                    { "distrusts", number(spin.distrusts) },
+                    { "distrusted", spin.distrusted.load(std::memory_order_relaxed) },
+                    { "stepsSeen", number(spin.steps_seen) },
+                    { "guardMs", spin.guard_us.load(std::memory_order_relaxed) / 1000.0 },
+                    { "proofs", control::json(std::move(spin_proofs)) },
+                    { "notAlone", number(spin.alone_no) },
+                    { "stepUnknown", number(spin.step_unknown) },
+                    { "oddStep", spin.step_odd.load(std::memory_order_relaxed) },
+                    { "notLoop", control::json({
+                        { "otherCall", number(spin.not_quiet) },
+                        { "sliceNotReadings", number(spin.not_tight) },
+                        { "otherThreadOrClock", number(spin.not_same) },
+                    }) },
+                    { "readingSlices", control::json({
+                        { "count", number(spin.reading_slices) },
+                        { "readings", number(spin.reading_slice_readings) },
+                        { "instructions", number(spin.reading_slice_instructions) },
+                    }) },
+                    { "clocks", control::json(std::move(spin_clocks)) },
+                }) },
                 { "commands", control::json(std::move(commands)) },
                 { "commandsElsewhere", control::json(std::move(elsewhere)) },
                 { "wakes", control::json({
@@ -166,7 +275,7 @@ namespace eka2l1::web {
         }
 
         if (!fine) {
-            res = control::response::error(400, "bad_request", "the body must be an object of booleans named wake, late, readback");
+            res = control::response::error(400, "bad_request", "the body must be an object of booleans named wake, late, readback, spin");
             return true;
         }
 
