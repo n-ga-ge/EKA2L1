@@ -88,6 +88,11 @@ namespace eka2l1::arm::wasmjit {
     bool compile_region(ARMul_State *cpu, std::uint32_t key, const layout &where, const settings &limits,
         const std::function<bool(std::uint32_t)> &compiled, region &out);
 
+    // In runtime.cpp, for settings::count_blocks: the address of a counter
+    // of its own for a block that is being compiled, or 0 when there is no
+    // room for another.
+    std::uint32_t block_run_counter(std::uint32_t key, std::uint32_t region, std::uint32_t insts);
+
     // Whether the interpreter's decoder still numbers instructions the way
     // this recompiler assumes.
     bool decoder_matches();

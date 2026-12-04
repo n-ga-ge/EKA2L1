@@ -163,17 +163,46 @@ namespace eka2l1::arm::wasmjit {
         // function that passes its flags on must not go on in one that
         // reads them from the state.
         bool direct_steps = true;
+        // Two experiments of the fifth round that gained nothing a session
+        // could resolve, kept as settings for tests like `registers` 3
+        // (off; the differential test runs them). `late_stores`: where the
+        // registers are kept in the state (`registers` 2), a register that
+        // instructions working on registers alone write goes to the state
+        // once, in front of the next instruction that may leave the block
+        // or ends it, instead of at every write. `self_loops` (needs
+        // late_stores): a block whose last instruction branches to its
+        // first is a loop of its own in the function; the registers it
+        // names are loaded in front of the loop and stay in locals while
+        // it goes round, without the function's jump table.
+        bool late_stores = false;
+        bool self_loops = false;
+        // A stand-in (cpu/dyncom/standin.h) that was called from inside the
+        // function goes on at its caller's next instruction inside the
+        // function, where it otherwise leaves it and comes back through
+        // the block map. Needs direct_steps (without it the flags are not
+        // in the function's locals after the stand-in) and the registers
+        // in the state (`registers` 2).
+        bool standin_returns = true;
+        // Compiled code calls the stand-in of a routine that is marked as
+        // short too (standin::routine::short_one), as it did until the
+        // fifth round, instead of running the routine's own code.
+        bool short_standins = false;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
         // For reading generated code. `names`: a module names its functions
         // after the guest address they start at ("j_<address>", an odd
         // address for Thumb code), which a host's profiler then shows
         // instead of a number, and a block's code starts with its address
-        // as a constant that is dropped. `keep_modules`: the modules' bytes
+        // stored to a word nobody reads (the store is still there in the
+        // host's machine code, which a constant that is dropped is not).
+        // `keep_modules`: the modules' bytes
         // are kept (kept_regions(), kept_module()), the newest 64 MB of
         // them, until the next flush. A function that was thrown away
         // meanwhile because its code changed stays on the list.
         bool names = false;
         bool keep_modules = false;
+        // Every block counts how often it ran (block_runs()), for finding
+        // the hot blocks of a hot function.
+        bool count_blocks = false;
         // Guest code of this many bytes and fewer that changes or goes (an
         // IMB_Range, a code chunk that is destroyed) takes the translations
         // made from those bytes with it and leaves the rest; a larger range
@@ -272,7 +301,7 @@ namespace eka2l1::arm::wasmjit {
     std::size_t kept_module(std::uint32_t module, std::uint8_t *out, std::size_t most);
 
     // Entries of exit_counts(): the interpreter's decoder indices, then these.
-    constexpr std::size_t EXIT_SLOTS = 328;
+    constexpr std::size_t EXIT_SLOTS = 330;
     const std::uint32_t *exit_counts();
 
     // Slots of exit_counts() beyond the decoder's indices.
@@ -295,8 +324,23 @@ namespace eka2l1::arm::wasmjit {
         MIX_SELF = 322, // of them: a block to itself
         MIX_OUT_KNOWN = 323, // times a function was left for an address known when it was compiled
         MIX_OUT_COMPUTED = 324, // and for one that was not (a return, a jump through a register)
-        MIX_STANDIN = 325 // stand-ins called from compiled code
+        MIX_STANDIN = 325, // stand-ins called from compiled code
+        MIX_MARK = 326, // not a count: the word settings::names stores a block's key to
+        MIX_STANDIN_BACK = 327, // stand-ins after which compiled code went on at the caller inside the function
+        MIX_LOOP = 328 // of MIX_SELF: turns of a block's own loop (settings::self_loops)
     };
+
+    // settings::count_blocks: the blocks that ran, those with the most
+    // instructions executed first (runs times length), and with `zero` the
+    // counts start again. May be called from any thread while the code
+    // runs: a count may be a few runs behind.
+    struct block_run {
+        std::uint32_t key; // the block's address, bit 0 set for Thumb
+        std::uint32_t region; // the function it is in, by the key of its first block
+        std::uint32_t insts;
+        std::uint32_t runs;
+    };
+    std::size_t block_runs(block_run *out, std::size_t most, bool zero);
 
     struct state;
 
