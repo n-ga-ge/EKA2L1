@@ -23,6 +23,7 @@
 #include <functional>
 #include <vector>
 #include <memory>
+#include <utility>
 
 #include <common/types.h>
 
@@ -222,6 +223,16 @@ namespace eka2l1::arm {
         // it away on every context switch. No-op for backends that don't care.
         virtual void set_asid(const std::uint32_t asid) {
             (void)asid;
+        }
+
+        /**
+         * Tells the core which guest addresses every address space maps
+         * alike (each range from its first address to its last), so that a
+         * backend which keeps translations per address space can share those
+         * of code that lies there. No-op for backends that do not.
+         */
+        virtual void set_shared_ranges(const std::vector<std::pair<address, address>> &ranges) {
+            (void)ranges;
         }
 
         virtual bool should_clear_old_memory_map() const {

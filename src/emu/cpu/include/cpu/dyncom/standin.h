@@ -118,4 +118,12 @@ namespace eka2l1::arm::standin {
 
     /// FNV-1a, 64 bits.
     std::uint64_t hash_bytes(const std::uint8_t *bytes, std::size_t length);
+
+#if defined(EKA2L1_DYNCOM_DIFFTEST)
+    /// For the recompiler's differential test, which has no firmware to find
+    /// a routine of the table in: one more routine, the test's own (its
+    /// index is count()), or none again with null. It is looked for by its
+    /// address.
+    void set_test_routine(const routine *made_up);
+#endif
 }

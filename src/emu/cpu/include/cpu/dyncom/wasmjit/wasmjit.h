@@ -53,7 +53,21 @@ namespace eka2l1::arm::wasmjit {
     constexpr std::uint32_t HEADER_NEVER = 0xFFFFFFFFU; // nothing here can be compiled
 
     struct settings {
-        std::uint32_t threshold = 60; // entries of a block before its region is compiled
+        // Entries of a block before its region is compiled. A region costs
+        // half a millisecond to make and saves some 90 ns each time one of
+        // its blocks runs, so code that runs a few hundred times never pays
+        // for it, and a phone's start is mostly such code: at 60, which this
+        // was until December 2026, an N-Gage 2.0 game's start compiled
+        // 3,300 regions and took longer than with the recompiler off.
+        std::uint32_t threshold = 2000;
+        // The same for a block in a page whose code was changed (an
+        // IMB_Range of up to 64 KB, which forgets the blocks of its pages
+        // and of the page before): a game that writes code for itself and
+        // says so hundreds of times a second (Crash Nitro Kart) has those
+        // blocks translated again each time, so they never come to
+        // `threshold`, and 7% of its instructions stayed interpreted. Such
+        // a block starts this far from `threshold` when it is translated.
+        std::uint32_t rewritten_threshold = 60;
         std::uint32_t max_region_insts = 600;
         std::uint32_t max_region_blocks = 96;
         std::uint32_t max_block_insts = 96;
@@ -111,12 +125,92 @@ namespace eka2l1::arm::wasmjit {
         bool split_transfers = true;
         // LDREX and STREX are compiled, as calls of the exclusive monitor.
         bool exclusive = true;
+        // Loads and stores of one block that go through one register's
+        // value with offsets close together (a function's variables in its
+        // stack frame, an object's fields) find their page once: in front
+        // of the first of them the page of the lowest address is looked up
+        // and checked to hold them all, and each access is then one load or
+        // store. Where that check fails (the page is not known yet, or they
+        // lie in two pages) each looks its page up as without this.
+        // `group_span`: the most bytes such a group may cover; the wider,
+        // the more often it lies in two pages. `group_least`: the fewest
+        // accesses that make a group (the lookup in front costs about what
+        // one access and a half cost alone).
+        bool access_groups = true;
+        std::uint32_t group_span = 256;
+        std::uint32_t group_least = 3;
+        // A load or store of two or four bytes first asks one thing: are
+        // the low bits of the page's word and of the address all clear? An
+        // address that is a multiple of the access's size cannot run into
+        // the next page, so that one test stands for "the page is known"
+        // and "the access stays in it". An address that is not aligned
+        // goes on to the two tests as before.
+        bool aligned_test = true;
+        // A module says which of its branches are rarely taken (the custom
+        // section "metadata.code.branch_hint" of the branch hinting
+        // proposal): the ways out to the interpreter, a page that has to be
+        // asked for, a slice that is over. A host that knows the section
+        // moves that code out of the way and keeps the common way's values
+        // in registers across it; one that does not ignores the section.
+        bool branch_hints = true;
+        // A function hands the next one what it would otherwise read back
+        // from the state: the room the slice has left and the flags, as
+        // arguments of the tail call. The flags and the program counter then
+        // reach the state only where compiled code is left for good, and a
+        // way out to an address known when the function was compiled comes
+        // with the block's key already made. Fixed for
+        // all functions of one generation of translations (runtime.cpp): a
+        // function that passes its flags on must not go on in one that
+        // reads them from the state.
+        bool direct_steps = true;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
+        // For reading generated code. `names`: a module names its functions
+        // after the guest address they start at ("j_<address>", an odd
+        // address for Thumb code), which a host's profiler then shows
+        // instead of a number, and a block's code starts with its address
+        // as a constant that is dropped. `keep_modules`: the modules' bytes
+        // are kept (kept_regions(), kept_module()), the newest 64 MB of
+        // them, until the next flush. A function that was thrown away
+        // meanwhile because its code changed stays on the list.
+        bool names = false;
+        bool keep_modules = false;
+        // Guest code of this many bytes and fewer that changes or goes (an
+        // IMB_Range, a code chunk that is destroyed) takes the translations
+        // made from those bytes with it and leaves the rest; a larger range
+        // takes everything. Everything goes by the page or by the block,
+        // whichever is fewer, so the size costs nothing: the limit is for
+        // tests of the old behaviour (64 KB, under which the end of any
+        // process threw away the code of all the others). What a process
+        // that ended ran outside its code chunk now stays until the
+        // interpreter's translation cache is full: its blocks, and the
+        // functions of code it wrote for itself. An address space's number
+        // is not given out again in the memory model that has shared
+        // ranges, so nothing can come to run them.
+        std::uint32_t forget_most = 0xFFFFFFFFU;
+        // A function made only of code that every address space maps alike
+        // (ARMul_State::shared_code: the ROM and the programs and libraries
+        // loaded into memory) serves every process, not only the one it was
+        // compiled in. Off, every process has its code compiled for itself.
+        bool share = true;
+        // A block the interpreter translates is given the compiled code its
+        // address already has, at once instead of when it has been entered
+        // often enough to ask (another process's code that is this one's
+        // too, or a block inside a region that is entered from elsewhere).
+        bool adopt = true;
+        // When the interpreter's translation cache is full and starts again,
+        // the compiled functions stay: the guest's code did not change, and
+        // a block that is translated again finds its function (hot(), or
+        // at once with settings::adopt).
+        bool keep_compiled = true;
     };
 
     // The values the next compiled region uses. Changing them is for tests and
     // measurements.
     settings &tune();
+
+    /// settings::direct_steps as the functions that run now were compiled
+    /// with it: it is taken over from tune() when a generation begins.
+    bool direct_steps_in_use();
 
     /// Has everything compiled thrown away at the processor's next time
     /// slice, with the interpreter's translations, so that what runs from
@@ -149,6 +243,13 @@ namespace eka2l1::arm::wasmjit {
         std::uint64_t flushes = 0;
         std::uint64_t live = 0; // functions in the table now
         std::uint64_t forgotten = 0; // functions thrown away because the code they came from changed
+        std::uint64_t shared = 0; // of `regions`: made of code every process maps alike, and kept once for all of them
+        std::uint64_t adopted = 0; // blocks given compiled code as the interpreter translated them
+        std::uint64_t kept = 0; // times the interpreter's translations started again and the functions stayed
+        std::uint64_t eager = 0; // blocks translated in a page of rewritten code, which ask sooner (settings::rewritten_threshold)
+        // For the differential test, which must have come this way:
+        std::uint64_t aliased = 0; // blocks of the common space entered under a process's own
+        std::uint64_t unhooked = 0; // interpreter blocks that were kept and taken off a function that went
         std::uint64_t calls = 0; // entries from the interpreter
         std::uint64_t chained = 0; // steps from one compiled function straight to the next
         std::uint64_t insts = 0; // guest instructions run in compiled code
@@ -156,9 +257,46 @@ namespace eka2l1::arm::wasmjit {
 
     counters totals();
 
+    // What was compiled while settings::keep_modules was on, for reading it.
+    // May be called from any thread.
+    struct kept_region {
+        std::uint32_t module; // the number kept_module() takes
+        std::uint32_t index; // of its function in that module, imports not counted
+        std::uint32_t key; // the guest address it starts at, bit 0 set for Thumb
+        std::uint32_t asid;
+        std::uint32_t insts;
+        std::uint32_t blocks;
+        std::uint32_t bytes; // of its body
+    };
+    std::size_t kept_regions(kept_region *out, std::size_t most);
+    std::size_t kept_module(std::uint32_t module, std::uint8_t *out, std::size_t most);
+
     // Entries of exit_counts(): the interpreter's decoder indices, then these.
-    constexpr std::size_t EXIT_SLOTS = 320;
+    constexpr std::size_t EXIT_SLOTS = 328;
     const std::uint32_t *exit_counts();
+
+    // Slots of exit_counts() beyond the decoder's indices.
+    enum : std::uint32_t {
+        EXIT_THUMB_BRANCH = 300, // + 0..4: B, Bcc, BL prefix, BL suffix, BLX suffix
+        EXIT_UNDECODED = 310, // a hook, unreadable code, or an undefined instruction
+        EXIT_FAULT = 311, // a memory access the TLB could not serve
+        EXIT_PAGE_CROSS = 312, // a block transfer over a page boundary
+
+        // Not exits: what compiled code did, for deciding what to make cheaper.
+        MIX_ACCESS = 313, // single loads and stores executed
+        MIX_ACCESS_AGAIN = 314, // of them: through a base register an earlier access of the block went through
+        MIX_TRANSFER = 315, // block transfers executed
+        MIX_BLOCK = 316, // blocks entered
+        MIX_FLAGS = 317, // times C and V were worked out because a block ended
+        MIX_GROUPED = 318, // single loads and stores that took their page from their group
+        MIX_GROUP = 319, // access groups looked up
+        MIX_GROUP_MISS = 320, // loads and stores of a group that had to find their page themselves
+        MIX_BACK = 321, // branches to an earlier block of the same function (round its loop)
+        MIX_SELF = 322, // of them: a block to itself
+        MIX_OUT_KNOWN = 323, // times a function was left for an address known when it was compiled
+        MIX_OUT_COMPUTED = 324, // and for one that was not (a return, a jump through a register)
+        MIX_STANDIN = 325 // stand-ins called from compiled code
+    };
 
     struct state;
 
@@ -168,12 +306,13 @@ namespace eka2l1::arm::wasmjit {
     // function made from an instruction there goes, the rest stays, and the
     // generation the interpreter is about to move on by one is taken as
     // seen. Called before the interpreter forgets its blocks in those pages
-    // and moves its generation on. False when it could not (called from
+    // and the page before (which this relies on: the blocks it takes off a
+    // function that goes are those of other pages) and moves its generation on. False when it could not (called from
     // another thread than the one that compiled, or with every function about
     // to be thrown away already): the next generation then throws all of them
     // away, and the caller must forget every block as well, or the blocks it
     // keeps go on pointing at functions that are gone.
-    bool forget_code(ARMul_State *cpu, std::uint32_t address, std::uint32_t size);
+    bool forget_code(ARMul_State *cpu, std::uint32_t address, std::uint64_t size);
 
     // The interpreter's data TLB changed: a page was put in, one was taken
     // out, or all were. The recompiler keeps a table of its own of the pages
@@ -185,8 +324,19 @@ namespace eka2l1::arm::wasmjit {
     void slice_end(ARMul_State *cpu);
     void destroy(ARMul_State *cpu);
 
+    // The interpreter threw its translated blocks away for room, not because
+    // guest code changed, and moved its generation on by one: called right
+    // after. The compiled functions stay when they were in step with the
+    // generation before (settings::keep_compiled).
+    void translations_restarted(ARMul_State *cpu);
+
     bool hot(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs);
     void warm(ARMul_State *cpu, block_header *h);
+
+    // Called when the interpreter has translated the block at Reg[15], with
+    // the recompiler on: when compiled code exists for that address already,
+    // the block's header is pointed at it (settings::adopt).
+    void translated(ARMul_State *cpu, std::size_t ptr);
     bool run(ARMul_State *cpu, block_header *h, std::uint32_t &num_instrs);
 
     extern std::uint32_t g_threshold;

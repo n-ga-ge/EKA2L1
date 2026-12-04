@@ -349,3 +349,24 @@ test('the client keeps the last different log lines, a repeated one once with it
   assert.equal(emu.logTail.length, 100);
   assert.equal(emu.logTail[0].line, 'line 100');
 });
+
+test('the client asks the allocator for the handed-out heap only now and then', async () => {
+  const { Eka2l1 } = await import('../shell/eka2l1-client.js');
+  const emu = new Eka2l1();
+  let walks = 0;
+  emu.module = {
+    _eka2l1_web_frames: () => 7,
+    _eka2l1_web_graphics_busy_us: () => 2000,
+    _eka2l1_web_heap_used: () => { walks++; return walks * 1048576; },
+    wasmMemory: { buffer: { byteLength: 64 * 1048576 } },
+  };
+  // The first call asks; the calls of the next seconds get the same figure
+  // and everything else fresh.
+  assert.deepEqual(emu.stats(), { frames: 7, graphicsBusyMs: 2, heapMB: 64, heapUsedMB: 1 });
+  assert.equal(emu.stats().heapUsedMB, 1);
+  assert.equal(emu.stats().heapUsedMB, 1);
+  assert.equal(walks, 1);
+  // A caller that needs it fresh says so.
+  assert.equal(emu.stats(0).heapUsedMB, 2);
+  assert.equal(walks, 2);
+});

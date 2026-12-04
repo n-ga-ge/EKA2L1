@@ -399,6 +399,18 @@ public:
     void note_block(const std::uint64_t key, const std::uint32_t pc) {
         blocks_by_page[pc >> 12].push_back(key);
     }
+
+    // Guest addresses that every address space maps alike, as the memory
+    // model said (arm::core::set_shared_ranges): up to two ranges, each from
+    // its first address to its last. What the recompiler makes from code
+    // that lies wholly in one of them is the same for every process.
+    std::uint32_t shared_first[2] = { 1, 1 };
+    std::uint32_t shared_last[2] = { 0, 0 };
+
+    bool shared_code(const std::uint32_t first, const std::uint32_t last) const {
+        return first <= last
+            && ((first >= shared_first[0] && last <= shared_last[0]) || (first >= shared_first[1] && last <= shared_last[1]));
+    }
 #endif
 
     // Every translated block is forgotten and the translation buffer starts

@@ -72,6 +72,7 @@ namespace eka2l1::arm::wasmjit {
         std::vector<entry> entries;
         std::uint32_t entry_blk = 0;
         std::uint32_t insts = 0;
+        std::uint32_t blocks = 0;
         // The 4 KB pages of guest code it was made from, and the stretches
         // of it (first byte, byte after), merged.
         std::vector<std::uint32_t> pages;
@@ -94,21 +95,6 @@ namespace eka2l1::arm::wasmjit {
     // In arm_dyncom_interpreter.cpp: whether the interpreter puts its bulk
     // loop step in front of a Thumb block that starts at `pc`.
     bool interpreter_accelerates(ARMul_State *cpu, std::uint32_t pc);
-
-    // Slots of exit_counts() beyond the decoder's indices.
-    enum : std::uint32_t {
-        EXIT_THUMB_BRANCH = 300, // + 0..4: B, Bcc, BL prefix, BL suffix, BLX suffix
-        EXIT_UNDECODED = 310, // a hook, unreadable code, or an undefined instruction
-        EXIT_FAULT = 311, // a memory access the TLB could not serve
-        EXIT_PAGE_CROSS = 312, // a block transfer over a page boundary
-
-        // Not exits: what compiled code did, for deciding what to make cheaper.
-        MIX_ACCESS = 313, // single loads and stores executed
-        MIX_ACCESS_AGAIN = 314, // of them: through a base register an earlier access of the block went through
-        MIX_TRANSFER = 315, // block transfers executed
-        MIX_BLOCK = 316, // blocks entered
-        MIX_FLAGS = 317 // times C and V were worked out because a block ended
-    };
 }
 
 #endif

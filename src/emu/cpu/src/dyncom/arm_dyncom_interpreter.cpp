@@ -338,19 +338,13 @@ static bool emit_hook_if_wanted(ARMul_State *cpu, const std::uint32_t addr) {
 }
 
 // For the first address of a block only: a routine is entered by a branch, so
-// its first instruction always starts one. A routine with a hook anywhere in
-// the code its stand-in replaces is left to its own code, or the hook would
-// never be reached.
+// its first instruction always starts one. Whether a hook lies in the code the
+// stand-in replaces is asked at every call (standin::run), not here: hooks
+// come and go while the block stays.
 static int emit_standin_if_known(ARMul_State *cpu, const std::uint32_t addr) {
     const int standin = eka2l1::arm::standin::find(cpu, addr);
     if (standin < 0) {
         return -1;
-    }
-
-    for (const std::uint32_t hooked : cpu->hook_addrs) {
-        if (eka2l1::arm::standin::covers(standin, addr & ~1U, hooked)) {
-            return -1;
-        }
     }
 
     emit_hook_inst(cpu, addr, standin);
@@ -2868,6 +2862,9 @@ DISPATCH : {
             constexpr std::size_t TRANS_CACHE_FLUSH_RESERVE = 2 * 1024 * 1024;
             if (cpu->trans_cache_buf_top + TRANS_CACHE_FLUSH_RESERVE > TRANS_CACHE_SIZE) {
                 cpu->forget_all_blocks();
+#if EKA2L1_DYNCOM_WASMJIT
+                eka2l1::arm::wasmjit::translations_restarted(cpu);
+#endif
 #if EKA2L1_PLATFORM(WEB)
                 eka2l1::webdiag::speed.cache_flushes.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -2880,6 +2877,13 @@ DISPATCH : {
                 if (InterpreterTranslateSingle(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
                     goto END;
             }
+#if EKA2L1_DYNCOM_WASMJIT
+            // A block whose address has compiled code already runs it from
+            // its first entry (another process's code that is this one's too).
+            if (cpu->jit) {
+                eka2l1::arm::wasmjit::translated(cpu, ptr);
+            }
+#endif
 #if EKA2L1_PLATFORM(WEB)
             eka2l1::webdiag::speed.cache_blocks.fetch_add(1, std::memory_order_relaxed);
 #endif

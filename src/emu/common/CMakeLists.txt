@@ -58,6 +58,7 @@ add_library(common
         include/common/time.h
         include/common/types.h
         include/common/unicode.h
+        include/common/unzip.h
         include/common/url.h
         include/common/upnp.h
         include/common/region.h
@@ -65,6 +66,7 @@ add_library(common
         include/common/watcher.h
         include/common/wildcard.h
         src/archive.cpp
+        src/unzip.cpp
         src/atomic.cpp
         src/arghandler.cpp
         src/armemitter.cpp

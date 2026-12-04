@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eka2l1::arm::wasmjit {
@@ -87,6 +88,11 @@ namespace eka2l1::arm::wasmjit {
     public:
         int depth = 0;
 
+        // Branch hints, when `hinting`: where in `d` an `if` begins that is
+        // known to be likely (1) or unlikely (0) to be entered, in order.
+        bool hinting = false;
+        std::vector<std::pair<std::uint32_t, std::uint8_t>> hints;
+
         // Control
         int block(const std::uint8_t type = T_VOID) {
             u8(0x02);
@@ -102,6 +108,13 @@ namespace eka2l1::arm::wasmjit {
             u8(0x04);
             u8(type);
             return depth++;
+        }
+        // An `if` whose body is rarely or mostly entered.
+        int if_hint(const bool likely, const std::uint8_t type = T_VOID) {
+            if (hinting) {
+                hints.emplace_back(static_cast<std::uint32_t>(d.size()), static_cast<std::uint8_t>(likely ? 1 : 0));
+            }
+            return if_(type);
         }
         void else_() {
             u8(0x05);
@@ -253,20 +266,33 @@ namespace eka2l1::arm::wasmjit {
         std::uint32_t i32_locals = 0;
         std::uint32_t i64_locals = 0;
         byte_writer body; // without the final `end`
+        std::string name; // for the module's name section, when it has one
+        // Branch hints: an offset into `body` and 1 (likely) or 0, in order.
+        std::vector<std::pair<std::uint32_t, std::uint8_t>> hints;
+
+        void append(const code_writer &w) {
+            const std::uint32_t base = static_cast<std::uint32_t>(body.d.size());
+            for (const auto &hint : w.hints) {
+                hints.emplace_back(base + hint.first, hint.second);
+            }
+            body.append(w);
+        }
     };
 
-    // A module of functions of the type (i32, i32) -> i32. It imports a
-    // memory as "e"."m" and six functions: "e"."h0", "e"."h2" and "e"."h4"
-    // of that same type, "e"."h1", "e"."h3" and "e"."h5" of the type
-    // (i32, i32, i32) -> i32;
+    // A module of functions of five i32 parameters and an i32 result
+    // (REGION_TYPE). It imports a memory as "e"."m" and six functions:
+    // "e"."h0", "e"."h2" and "e"."h4" of the type (i32, i32) -> i32,
+    // "e"."h1", "e"."h3" and "e"."h5" of the type (i32, i32, i32) -> i32;
     // with `table`, also the
     // table its functions are called through, as "e"."t" (for tail calls
     // from one of them to another). Its own functions are exported as "f0",
     // "f1", ... Function index space: h0 to h5, then the functions.
     constexpr std::uint32_t MODULE_IMPORTS = 6;
+    constexpr std::uint32_t REGION_TYPE = 2; // the type's index in the module
+    constexpr std::uint32_t REGION_PARAMS = 5;
 
     inline std::vector<std::uint8_t> build_module(const std::vector<module_function> &funcs, const bool shared_memory,
-        const bool table = false) {
+        const bool table = false, const bool names = false) {
         const std::uint32_t import_count = MODULE_IMPORTS;
 
         byte_writer out;
@@ -276,8 +302,8 @@ namespace eka2l1::arm::wasmjit {
 
         {
             byte_writer s; // types
-            s.uleb(2);
-            for (const std::uint32_t params : { 2U, 3U }) {
+            s.uleb(3);
+            for (const std::uint32_t params : { 2U, 3U, REGION_PARAMS }) {
                 s.u8(0x60);
                 s.uleb(params);
                 for (std::uint32_t i = 0; i < params; i++) {
@@ -324,7 +350,7 @@ namespace eka2l1::arm::wasmjit {
             byte_writer s; // functions
             s.uleb(static_cast<std::uint32_t>(funcs.size()));
             for (std::size_t i = 0; i < funcs.size(); i++) {
-                s.uleb(0);
+                s.uleb(REGION_TYPE);
             }
             out.section(3, s);
         }
@@ -338,27 +364,72 @@ namespace eka2l1::arm::wasmjit {
             }
             out.section(7, s);
         }
+        // The bodies first: a branch hint names its branch by the offset
+        // from where the function's locals are declared.
+        std::vector<byte_writer> bodies;
+        std::vector<std::uint32_t> code_starts;
+        std::uint32_t hinted = 0;
+        for (const module_function &f : funcs) {
+            byte_writer body;
+            const std::uint32_t groups = (f.i32_locals ? 1 : 0) + (f.i64_locals ? 1 : 0);
+            body.uleb(groups);
+            if (f.i32_locals) {
+                body.uleb(f.i32_locals);
+                body.u8(T_I32);
+            }
+            if (f.i64_locals) {
+                body.uleb(f.i64_locals);
+                body.u8(T_I64);
+            }
+            code_starts.push_back(static_cast<std::uint32_t>(body.d.size()));
+            body.append(f.body);
+            body.u8(0x0B);
+            bodies.push_back(std::move(body));
+            hinted += f.hints.empty() ? 0 : 1;
+        }
+        if (hinted) {
+            // The custom section "metadata.code.branch_hint", in front of
+            // the code: per function its hints, each the branch's offset,
+            // the size of the hint (one byte) and the hint.
+            byte_writer s;
+            s.name("metadata.code.branch_hint");
+            s.uleb(hinted);
+            for (std::size_t i = 0; i < funcs.size(); i++) {
+                if (funcs[i].hints.empty()) {
+                    continue;
+                }
+                s.uleb(import_count + static_cast<std::uint32_t>(i));
+                s.uleb(static_cast<std::uint32_t>(funcs[i].hints.size()));
+                for (const auto &hint : funcs[i].hints) {
+                    s.uleb(code_starts[i] + hint.first);
+                    s.uleb(1);
+                    s.u8(hint.second);
+                }
+            }
+            out.section(0, s);
+        }
         {
             byte_writer s; // code
             s.uleb(static_cast<std::uint32_t>(funcs.size()));
-            for (const module_function &f : funcs) {
-                byte_writer body;
-                const std::uint32_t groups = (f.i32_locals ? 1 : 0) + (f.i64_locals ? 1 : 0);
-                body.uleb(groups);
-                if (f.i32_locals) {
-                    body.uleb(f.i32_locals);
-                    body.u8(T_I32);
-                }
-                if (f.i64_locals) {
-                    body.uleb(f.i64_locals);
-                    body.u8(T_I64);
-                }
-                body.append(f.body);
-                body.u8(0x0B);
+            for (const byte_writer &body : bodies) {
                 s.uleb(static_cast<std::uint32_t>(body.d.size()));
                 s.append(body);
             }
             out.section(10, s);
+        }
+        if (names) {
+            // The custom section "name", function names only: what a host's
+            // profiler and a disassembler show for each function.
+            byte_writer list;
+            list.uleb(static_cast<std::uint32_t>(funcs.size()));
+            for (std::size_t i = 0; i < funcs.size(); i++) {
+                list.uleb(import_count + static_cast<std::uint32_t>(i));
+                list.name(funcs[i].name.empty() ? "j" + std::to_string(i) : funcs[i].name);
+            }
+            byte_writer s;
+            s.name("name");
+            s.section(1, list);
+            out.section(0, s);
         }
 
         return out.d;

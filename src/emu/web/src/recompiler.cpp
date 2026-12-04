@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 namespace eka2l1::web {
     control::json recompiler_state() {
@@ -32,6 +33,10 @@ namespace eka2l1::web {
             { "deferred", number(c.deferred) },
             { "flushes", number(c.flushes) },
             { "forgotten", number(c.forgotten) },
+            { "shared", number(c.shared) },
+            { "adopted", number(c.adopted) },
+            { "kept", number(c.kept) },
+            { "eager", number(c.eager) },
             { "entries", number(c.calls) },
             { "chained", number(c.chained) },
             { "instructions", number(c.insts) },
@@ -62,6 +67,7 @@ namespace eka2l1::web {
                     }
                 };
                 take("threshold", tune.threshold, 1, 1000000);
+                take("rewrittenThreshold", tune.rewritten_threshold, 1, 1000000);
                 take("regionInstructions", tune.max_region_insts, 1, 20000);
                 take("regionBlocks", tune.max_region_blocks, 1, 2000);
                 take("windowUs", tune.window_us, 0, 1000000);
@@ -100,10 +106,40 @@ namespace eka2l1::web {
                 } else if (body["directState"].is_number()) {
                     tune.direct_state = body["directState"].number() != 0;
                 }
+                take("groupSpan", tune.group_span, 8, 2048);
+                take("groupLeast", tune.group_least, 2, 64);
+                for (const auto &[name, value] : { std::pair<const char *, bool *>{ "names", &tune.names },
+                         std::pair<const char *, bool *>{ "keep", &tune.keep_modules },
+                         std::pair<const char *, bool *>{ "accessGroups", &tune.access_groups },
+                         std::pair<const char *, bool *>{ "alignedTest", &tune.aligned_test },
+                         std::pair<const char *, bool *>{ "branchHints", &tune.branch_hints },
+                         std::pair<const char *, bool *>{ "directSteps", &tune.direct_steps } }) {
+                    if (body[name].is_boolean()) {
+                        *value = body[name].boolean();
+                    } else if (body[name].is_number()) {
+                        *value = body[name].number() != 0;
+                    }
+                }
                 if (body["pageTable"].is_boolean()) {
                     tune.page_table = body["pageTable"].boolean();
                 } else if (body["pageTable"].is_number()) {
                     tune.page_table = body["pageTable"].number() != 0;
+                }
+                take("forgetMost", tune.forget_most, 0, 4294967295.0);
+                if (body["share"].is_boolean()) {
+                    tune.share = body["share"].boolean();
+                } else if (body["share"].is_number()) {
+                    tune.share = body["share"].number() != 0;
+                }
+                if (body["keepCompiled"].is_boolean()) {
+                    tune.keep_compiled = body["keepCompiled"].boolean();
+                } else if (body["keepCompiled"].is_number()) {
+                    tune.keep_compiled = body["keepCompiled"].number() != 0;
+                }
+                if (body["adopt"].is_boolean()) {
+                    tune.adopt = body["adopt"].boolean();
+                } else if (body["adopt"].is_number()) {
+                    tune.adopt = body["adopt"].number() != 0;
                 }
                 // "again": true has everything compiled anew under the limits
                 // as they are now, so that two settings can be compared
@@ -120,7 +156,60 @@ namespace eka2l1::web {
             return true;
         }
 
+        if (!req.param("module").empty()) {
+            // One kept module, as the host got it ("keep").
+            std::uint32_t id = 0;
+            try {
+                id = static_cast<std::uint32_t>(std::stoul(req.param("module")));
+            } catch (const std::exception &) {
+                res = control::response::error(400, "bad_request", "\"module\" must be a number");
+                return true;
+            }
+            std::string bytes(arm::wasmjit::kept_module(id, nullptr, 0), '\0');
+            if (bytes.empty() || arm::wasmjit::kept_module(id, reinterpret_cast<std::uint8_t *>(bytes.data()), bytes.size()) != bytes.size()) {
+                res = control::response::error(404, "not_found", "no such module is kept");
+                return true;
+            }
+            res = control::response{ 200, "application/wasm", std::move(bytes), {} };
+            return true;
+        }
+
         control::json state = recompiler_state();
+        {
+            // The switches of the code generator as they are set, and the
+            // one that only takes effect with a new generation as the
+            // functions that run now have it.
+            const arm::wasmjit::settings &tune = arm::wasmjit::tune();
+            state["switches"] = control::json({
+                { "accessGroups", tune.access_groups },
+                { "groupSpan", static_cast<double>(tune.group_span) },
+                { "groupLeast", static_cast<double>(tune.group_least) },
+                { "alignedTest", tune.aligned_test },
+                { "branchHints", tune.branch_hints },
+                { "directSteps", tune.direct_steps },
+                { "directStepsInUse", arm::wasmjit::direct_steps_in_use() },
+                { "names", tune.names },
+                { "keep", tune.keep_modules },
+            });
+        }
+        if (req.param("regions") == "1") {
+            // What is kept ("keep"): a function each, by module.
+            std::vector<arm::wasmjit::kept_region> list(arm::wasmjit::kept_regions(nullptr, 0) + 64);
+            list.resize(std::min(list.size(), arm::wasmjit::kept_regions(list.data(), list.size())));
+            control::json::array regions;
+            for (const arm::wasmjit::kept_region &r : list) {
+                regions.push_back(control::json({
+                    { "module", static_cast<double>(r.module) },
+                    { "index", static_cast<double>(r.index) },
+                    { "key", control::hex(r.key) },
+                    { "asid", static_cast<double>(r.asid) },
+                    { "instructions", static_cast<double>(r.insts) },
+                    { "blocks", static_cast<double>(r.blocks) },
+                    { "bytes", static_cast<double>(r.bytes) },
+                }));
+            }
+            state["regions"] = control::json(std::move(regions));
+        }
         if (req.param("exits") == "1") {
             // What sent compiled code back to the interpreter, by the
             // interpreter's instruction index (and compiler.h's extra ones),
