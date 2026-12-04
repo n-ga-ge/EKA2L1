@@ -135,9 +135,9 @@ namespace eka2l1::web {
         double standin_instructions = 0;
         for (std::size_t n = 0; n < arm::standin::count(); n++) {
             const arm::standin::counters &counted = arm::standin::counters_at(n);
-            standin_calls += number(counted.calls);
-            standin_declined += number(counted.declined);
-            standin_instructions += number(counted.instructions);
+            standin_calls += static_cast<double>(counted.calls.load());
+            standin_declined += static_cast<double>(counted.declined.load());
+            standin_instructions += static_cast<double>(counted.instructions.load());
         }
 
         control::json::object speed{

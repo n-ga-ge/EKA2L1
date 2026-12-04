@@ -82,17 +82,47 @@ namespace eka2l1::arm::standin {
 
         /// An offset of 0 ends the list.
         link links[MAX_LINKS];
+
+        /// A routine so short that the recompiler's code for it is quicker
+        /// than a call of its stand-in from that code (the call is some
+        /// fifteen nanoseconds; the routine a dozen or two instructions):
+        /// compiled code runs the routine itself, and the stand-in is the
+        /// interpreter's alone (wasmjit::settings::short_standins).
+        bool short_one = false;
+    };
+
+    /// A count that the thread that runs the guest adds to and others read
+    /// now and then (the diagnostics): a plain word, which a reader may see a
+    /// count behind. Not a std::atomic: its store is a locked instruction in
+    /// a WebAssembly build with threads, and two of them a call were a fair
+    /// part of what a stand-in for a short routine costs.
+    struct tally {
+        std::uint64_t value = 0;
+
+        std::uint64_t load(std::memory_order = std::memory_order_relaxed) const {
+            return value;
+        }
+
+        void store(const std::uint64_t to, std::memory_order = std::memory_order_relaxed) {
+            value = to;
+        }
+
+        std::uint64_t fetch_add(const std::uint64_t by, std::memory_order = std::memory_order_relaxed) {
+            const std::uint64_t was = value;
+            value = was + by;
+            return was;
+        }
     };
 
     struct counters {
         /// Blocks translated that start with the routine.
-        std::atomic<std::uint64_t> found{ 0 };
+        tally found{};
 
         /// Calls the stand-in did, calls it left to the guest's code, and the
         /// guest instructions the calls it did stood in for.
-        std::atomic<std::uint64_t> calls{ 0 };
-        std::atomic<std::uint64_t> declined{ 0 };
-        std::atomic<std::uint64_t> instructions{ 0 };
+        tally calls{};
+        tally declined{};
+        tally instructions{};
     };
 
     std::size_t count();
