@@ -28,6 +28,7 @@
 #include <common/random.h>
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/exits.h>
+#include <common/webdiag/spin.h>
 #endif
 
 #include <kernel/common.h>
@@ -1416,6 +1417,34 @@ namespace eka2l1::hle {
         }
     }
 
+#if EKA2L1_PLATFORM(WEB)
+    // The system calls a thread may make in a loop on the clock without the
+    // loop counting as work (webdiag/spin.h): the clocks themselves, and
+    // those that only hand the thread its own data. Looked up by name once
+    // for each number.
+    static std::uint8_t spin_kinds[2][256]; // 0: not looked at yet, 1: quiet, 2: any other
+
+    static bool spin_quiet(const std::uint32_t number, const std::string &name) {
+        if (number & ~0x008000FFU) {
+            return false;
+        }
+
+        std::uint8_t &kind = spin_kinds[(number >> 23) & 1][number & 0xFF];
+        if (!kind) {
+            static constexpr std::string_view QUIET[] = { "time_now", "tick_count", "ntick_count", "fast_counter", "utc_offset",
+                "dll_tls", "dll_tls_v91" };
+            kind = 2;
+            for (const std::string_view quiet : QUIET) {
+                if (name == quiet) {
+                    kind = 1;
+                }
+            }
+        }
+
+        return kind == 1;
+    }
+#endif
+
     bool lib_manager::call_svc(sid svcnum) {
         // Lock the kernel so SVC call can operate in safety
         kern_->lock();
@@ -1449,6 +1478,13 @@ namespace eka2l1::hle {
         if (kern_->get_config()->log_svc) {
             LOG_TRACE(KERNEL, "Calling SVC 0x{:x} {}", svcnum, func.name);
         }
+
+#if EKA2L1_PLATFORM(WEB)
+        if (!spin_quiet(svcnum, func.name) && webdiag::spin.other_call()) {
+            // A proof that the thread only waits was under way: over.
+            kern_->prepare_reschedule();
+        }
+#endif
 
         func.func(kern_, kern_->crr_process(), kern_->get_cpu());
 
@@ -1673,6 +1709,10 @@ namespace eka2l1::hle {
 
     lib_manager::~lib_manager() {
         svc_funcs_.clear();
+#if EKA2L1_PLATFORM(WEB)
+        // Another phone numbers its calls differently.
+        std::fill(&spin_kinds[0][0], &spin_kinds[0][0] + sizeof(spin_kinds), std::uint8_t{ 0 });
+#endif
     }
 
     system *lib_manager::get_sys() {

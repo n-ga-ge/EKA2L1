@@ -85,6 +85,9 @@ namespace eka2l1 {
 
             void stop_idling();
 
+            /// Whether `thr` is the only thread that is ready to run.
+            bool alone(const kernel::thread *thr) const;
+
             void queue_thread_ready(kernel::thread *thr);
             void dequeue_thread_from_ready(kernel::thread *thr);
 

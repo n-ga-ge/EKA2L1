@@ -33,6 +33,7 @@
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/slow.h>
 #include <common/webdiag/speed.h>
+#include <common/webdiag/spin.h>
 #endif
 #include <common/random.h>
 
@@ -819,6 +820,15 @@ namespace eka2l1 {
 #if EKA2L1_PLATFORM(WEB)
             webdiag::speed.ran(cpu->get_num_instruction_executed());
             webdiag::slow.ran();
+            // A thread that only reads the clock in a loop rests until the
+            // clock moves (webdiag/spin.h). No lock of the kernel is held.
+            webdiag::spin.slice_ran(cpu->get_num_instruction_executed());
+            // Before a rest it is proven that the loop changes nothing: the
+            // processor watches its stores for a turn of it.
+            if (const bool watch = webdiag::spin.wants_watch(); watch != cpu->watching_stores()) {
+                cpu->watch_stores(watch);
+            }
+            webdiag::spin.rest();
 #endif
         }
 

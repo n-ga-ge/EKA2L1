@@ -32,6 +32,12 @@ namespace eka2l1::arm {
         std::unique_ptr<ARMul_State> state_;
         r12l1::tlb mem_cache_;
 
+        // The store watch (watch_stores): a cache that stays empty, which a
+        // watched run uses in place of the one above so that every access
+        // takes the slow path, where a store is looked at.
+        r12l1::tlb watch_cache_;
+        bool watch_wanted_ = false;
+
         std::uint32_t ticks_executed_;
 
         std::mutex hooks_lock_;
@@ -95,6 +101,11 @@ namespace eka2l1::arm {
         uint32_t get_lr() override;
         void set_cpsr(uint32_t val) override;
         void set_fpscr(uint32_t val) override;
+
+        bool watch_stores(const bool on) override;
+        bool watching_stores() override;
+        bool stores_changed(const bool again, changed_word *first = nullptr) override;
+        void note_store(const std::uint32_t address, const std::uint32_t size) override;
 
         void save_context(thread_context &ctx) override;
         void load_context(const thread_context &ctx) override;

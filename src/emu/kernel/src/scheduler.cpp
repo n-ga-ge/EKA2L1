@@ -27,6 +27,7 @@
 
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/speed.h>
+#include <common/webdiag/spin.h>
 #endif
 
 #include <functional>
@@ -73,6 +74,24 @@ namespace eka2l1::kernel {
         if (kern->should_core_idle_when_inactive()) {
             idle_event.set();
         }
+#if EKA2L1_PLATFORM(WEB)
+        webdiag::spin.wake();
+#endif
+    }
+
+    bool thread_scheduler::alone(const kernel::thread *thr) const {
+        // One priority has ready threads, and at it there is one, this one.
+        // (A thread that runs stays in its queue.)
+        if (!thr || ((ready_mask[0] != 0) == (ready_mask[1] != 0))) {
+            return false;
+        }
+
+        const std::uint32_t mask = ready_mask[0] ? ready_mask[0] : ready_mask[1];
+        if (mask & (mask - 1)) {
+            return false;
+        }
+
+        return (readys[thr->real_priority] == thr) && (thr->scheduler_link.next == thr);
     }
 
     void thread_scheduler::switch_context(kernel::thread *oldt, kernel::thread *newt) {

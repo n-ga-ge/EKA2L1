@@ -48,8 +48,13 @@
 #include <common/algorithm.h>
 #include <common/container.h>
 #include <common/hash.h>
+#include <common/platform.h>
 #include <common/types.h>
 #include <common/wildcard.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/spin.h>
+#endif
 
 #include <kernel/ipc.h>
 #include <mem/ptr.h>
@@ -879,8 +884,32 @@ namespace eka2l1 {
 
         // Unlock the kernel
         void unlock() {
+#if EKA2L1_PLATFORM(WEB)
+            // Whatever another thread did under the lock: a guest thread
+            // that rests in its loop on the clock may go and look, and
+            // what was proven of the loop is proven no more
+            // (webdiag/spin.h). Said before the lock is released, so that
+            // the guest's thread cannot take the lock and miss it.
+            if (webdiag::spin.alert.load(std::memory_order_relaxed)) {
+                webdiag::spin.touch();
+            }
+#endif
             kern_lock_.unlock();
         }
+
+#if EKA2L1_PLATFORM(WEB)
+        /// The current thread seems to read a clock in a loop and nothing
+        /// else (webdiag/spin.h): when it is the only thread ready to run,
+        /// the processor is stopped and watches its stores from its next
+        /// run, which is the proof. Called with the lock held.
+        void prove_spinning_thread();
+
+        /// The current thread reads `clock` in a loop that was proven to
+        /// change nothing: when it is the only thread ready to run, the
+        /// processor is stopped and the thread that runs the guest rests
+        /// until the answer is about to change. Called with the lock held.
+        void rest_spinning_thread(const webdiag::spin_clock clock);
+#endif
 
         void stop_cores_idling();
         bool should_core_idle_when_inactive();

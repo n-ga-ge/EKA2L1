@@ -11,10 +11,10 @@ namespace eka2l1::web {
     // instrument: nothing in the page sets a switch.
     //
     //   GET /v1/web/waits     the switches and the counters
-    //   PATCH /v1/web/waits   { "wake": bool, "late": bool, "readback": bool },
-    //                         any of them. What the cures replaced is wake
-    //                         and late false, readback true. Answers as GET
-    //                         does
+    //   PATCH /v1/web/waits   { "wake": bool, "late": bool, "readback": bool,
+    //                         "spin": bool }, any of them. What the cures
+    //                         replaced is wake, late and spin false, readback
+    //                         true. Answers as GET does
     //
     // See waits.cpp for the answer's fields.
 

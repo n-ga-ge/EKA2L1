@@ -374,6 +374,37 @@ public:
     // definition. Set by dyncom_core right after construction.
     eka2l1::arm::r12l1::tlb *mem_cache_ = nullptr;
 
+    // The store watch (arm::core::watch_stores): while it is on, the run
+    // under way has an empty cache above, so every access takes the slow
+    // path, which looks into the real cache itself and so does what the
+    // inline accessors would have done; and a store there has the words it
+    // writes to kept as they were before the first store to them. Whether memory has changed is then a
+    // comparison of those words with what they hold now: a loop that uses
+    // its stack writes a slot many times and leaves it as it found it.
+    // Switched by dyncom_core between two runs.
+    struct watched_word {
+        std::uint32_t address = 0;
+        std::uint32_t was = 0;
+        bool kept = false;
+    };
+
+    static constexpr std::uint32_t WATCHED_WORDS = 512; ///< A power of two; a turn of a loop that writes to more is no short loop.
+
+    bool store_watch = false;
+    bool store_watch_lost = false; ///< A word could not be kept (too many, or not readable): what changed is not known.
+    std::uint32_t store_watch_count = 0;
+    std::uint16_t store_watch_used[WATCHED_WORDS];
+    watched_word store_watch_words[WATCHED_WORDS];
+
+    /// A store of `size` bytes at `address` is about to be made.
+    void NoteWatchedStore(std::uint32_t address, std::uint32_t size);
+    bool PeekWord(std::uint32_t address, std::uint32_t &value) const;
+    /// Whether a word written to since ForgetWatchedStores() holds something
+    /// else than it did; `first`, when given, gets the address of the first
+    /// such word, what it held and what it holds.
+    bool WatchedStoresChanged(std::uint32_t *first = nullptr) const;
+    void ForgetWatchedStores();
+
     char trans_cache_buf[TRANS_CACHE_SIZE];
     size_t trans_cache_buf_top = 0;
 

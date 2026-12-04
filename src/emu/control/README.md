@@ -216,9 +216,15 @@ it comes between one and two refreshes after the one before) instead of the
 web build's, by which only an update that is ahead of the screen sleeps.
 `{ "readback": true }`: the screen is read back into the guest's frame
 buffer after each composition while it is at the guest's own size, as
-upstream does for EKA1 and the web build does not. `wake` and `late` start
+upstream does for EKA1 and the web build does not. `{ "spin": false }`: a
+guest thread that waits by reading the clock in a loop spins, as it does on
+a phone, instead of resting until the clock moves
+(`common/webdiag/spin.h` has the rule: only a thread that is alone, whose
+loop changes nothing it keeps and makes no other call, and only until just
+before the clock's next step). `wake`, `late` and `spin` start
 on and `readback` off, and nothing in the page sets them. Both requests
-answer `{ "wake", "late", "readback", "commands" and "commandsElsewhere": {
+answer `{ "wake", "late", "readback", "spin", "spinning" (the rests and the
+loops: `src/emu/web/src/waits.cpp` lists its fields), "commands" and "commandsElsewhere": {
 "newBitmap" | "newTexture" | "newBuffer" | "newOther" | "readBitmap" |
 "readFramebuffer": { "count", "waitMs" } } (the commands waited for by the
 guest's thread, and by every other thread), "wakes": { "asked", "runs",

@@ -90,6 +90,8 @@
 #include <common/webdiag/speed.h>
 #include <cpu/dyncom/armstate.h>
 #include <cpu/dyncom/standin.h>
+#include <kernel/kernel.h>
+#include <kernel/libmanager.h>
 #include <services/window/screen.h>
 #include <services/window/window.h>
 
@@ -98,8 +100,8 @@ namespace eka2l1::web {
         // The system calls made most since the start, by number (a kind
         // shared by two numbers shows the last one): which call to make
         // cheaper when `own` is large and `calls` many.
-        control::json busiest_calls() {
-            constexpr std::size_t SHOWN = 6;
+        control::json busiest_calls(emulator &state) {
+            constexpr std::size_t SHOWN = 8;
             std::vector<std::pair<std::uint64_t, std::uint32_t>> seen;
             for (const webdiag::speed_call_kind &kind : webdiag::speed_calls.kinds) {
                 const std::uint64_t count = kind.count.load(std::memory_order_relaxed);
@@ -108,9 +110,21 @@ namespace eka2l1::web {
                 }
             }
             std::sort(seen.begin(), seen.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            // Their names, when the emulator can be looked into: a number
+            // means another call on another phone.
+            const system_access access{ state };
+            hle::lib_manager *libs = (access && access.sys->get_kernel_system()) ? access.sys->get_kernel_system()->get_lib_manager() : nullptr;
+
             control::json::array list;
             for (std::size_t i = 0; i < seen.size() && i < SHOWN; i++) {
-                list.push_back(control::json({ { "number", static_cast<double>(seen[i].second) }, { "count", static_cast<double>(seen[i].first) } }));
+                control::json::object call{ { "number", static_cast<double>(seen[i].second) }, { "count", static_cast<double>(seen[i].first) } };
+                if (libs) {
+                    const auto found = libs->svc_funcs_.find(seen[i].second);
+                    if (found != libs->svc_funcs_.end()) {
+                        call.emplace("name", found->second.name);
+                    }
+                }
+                list.push_back(control::json(std::move(call)));
             }
             return control::json(std::move(list));
         }
@@ -152,7 +166,7 @@ namespace eka2l1::web {
             // Less what reading the clock took (webdiag::speed::call_clock_ns).
             { "callUs", std::max(0.0, number(counters.call_us) - number(counters.call_clock_ns) / 1000.0) },
             { "clockNs", static_cast<double>(webdiag::speed_clock_cost_ns()) },
-            { "busiestCalls", busiest_calls() },
+            { "busiestCalls", busiest_calls(state) },
             { "slowFactor", webdiag::slow.factor.load(std::memory_order_relaxed) / 1000.0 },
             { "timers", control::json({ { "fired", number(counters.timers_fired) },
                             { "lateUs", number(counters.timers_late_us) },
