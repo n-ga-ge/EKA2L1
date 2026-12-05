@@ -199,6 +199,16 @@ namespace eka2l1::arm::wasmjit {
         std::size_t g_kept_bytes = 0;
         std::uint32_t g_kept_next = 0;
 
+        // settings::count_blocks: a counter for every block compiled while
+        // it was on, which that block's code adds to, and whose block it
+        // is. The counters never move once they are there (compiled code
+        // has their addresses) and are not handed out twice: a function
+        // may outlive a flush.
+        constexpr std::size_t BLOCK_RUNS_MOST = 1U << 19;
+        std::mutex g_block_runs_lock;
+        std::vector<std::uint32_t> g_block_runs;
+        std::vector<block_run> g_block_runs_of;
+
         void keep_module(const std::vector<std::uint8_t> &bytes, std::vector<kept_region> regions) {
             const std::lock_guard<std::mutex> guard(g_kept_lock);
             const std::uint32_t id = g_kept_next++;
@@ -642,6 +652,40 @@ namespace eka2l1::arm::wasmjit {
 
     const std::uint32_t *exit_counts() {
         return g_exit_counts;
+    }
+
+    std::uint32_t block_run_counter(const std::uint32_t key, const std::uint32_t region, const std::uint32_t insts) {
+        const std::lock_guard<std::mutex> guard(g_block_runs_lock);
+        if (g_block_runs.empty()) {
+            g_block_runs.resize(BLOCK_RUNS_MOST);
+            g_block_runs_of.reserve(BLOCK_RUNS_MOST);
+        }
+        if (g_block_runs_of.size() >= BLOCK_RUNS_MOST) {
+            return 0;
+        }
+        g_block_runs_of.push_back({ key, region, insts, 0 });
+        return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&g_block_runs[g_block_runs_of.size() - 1]));
+    }
+
+    std::size_t block_runs(block_run *out, const std::size_t most, const bool zero) {
+        const std::lock_guard<std::mutex> guard(g_block_runs_lock);
+        std::vector<block_run> ran;
+        for (std::size_t i = 0; i < g_block_runs_of.size(); i++) {
+            if (const std::uint32_t runs = g_block_runs[i]) {
+                ran.push_back(g_block_runs_of[i]);
+                ran.back().runs = runs;
+            }
+        }
+        std::sort(ran.begin(), ran.end(), [](const block_run &a, const block_run &b) {
+            return static_cast<std::uint64_t>(a.runs) * a.insts > static_cast<std::uint64_t>(b.runs) * b.insts;
+        });
+        for (std::size_t i = 0; out && i < ran.size() && i < most; i++) {
+            out[i] = ran[i];
+        }
+        if (zero) {
+            std::fill(g_block_runs.begin(), g_block_runs.end(), 0U);
+        }
+        return ran.size();
     }
 
     std::size_t kept_regions(kept_region *out, const std::size_t most) {

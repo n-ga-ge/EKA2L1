@@ -110,9 +110,14 @@ namespace eka2l1::web {
                 take("groupLeast", tune.group_least, 2, 64);
                 for (const auto &[name, value] : { std::pair<const char *, bool *>{ "names", &tune.names },
                          std::pair<const char *, bool *>{ "keep", &tune.keep_modules },
+                         std::pair<const char *, bool *>{ "countBlocks", &tune.count_blocks },
                          std::pair<const char *, bool *>{ "accessGroups", &tune.access_groups },
                          std::pair<const char *, bool *>{ "alignedTest", &tune.aligned_test },
                          std::pair<const char *, bool *>{ "branchHints", &tune.branch_hints },
+                         std::pair<const char *, bool *>{ "standinReturns", &tune.standin_returns },
+                         std::pair<const char *, bool *>{ "shortStandins", &tune.short_standins },
+                         std::pair<const char *, bool *>{ "lateStores", &tune.late_stores },
+                         std::pair<const char *, bool *>{ "selfLoops", &tune.self_loops },
                          std::pair<const char *, bool *>{ "directSteps", &tune.direct_steps } }) {
                     if (body[name].is_boolean()) {
                         *value = body[name].boolean();
@@ -188,8 +193,13 @@ namespace eka2l1::web {
                 { "branchHints", tune.branch_hints },
                 { "directSteps", tune.direct_steps },
                 { "directStepsInUse", arm::wasmjit::direct_steps_in_use() },
+                { "standinReturns", tune.standin_returns },
+                { "shortStandins", tune.short_standins },
+                { "lateStores", tune.late_stores },
+                { "selfLoops", tune.self_loops },
                 { "names", tune.names },
                 { "keep", tune.keep_modules },
+                { "countBlocks", tune.count_blocks },
             });
         }
         if (req.param("regions") == "1") {
@@ -209,6 +219,33 @@ namespace eka2l1::web {
                 }));
             }
             state["regions"] = control::json(std::move(regions));
+        }
+        if (!req.param("blocks").empty()) {
+            // The blocks that ran most ("countBlocks"), by instructions
+            // executed: ?blocks=N for the first N, &zero=1 to start the
+            // counts again after reading them.
+            std::size_t most = 0;
+            try {
+                most = static_cast<std::size_t>(std::stoul(req.param("blocks")));
+            } catch (const std::exception &) {
+                res = control::response::error(400, "bad_request", "\"blocks\" must be a number");
+                return true;
+            }
+            most = std::min<std::size_t>(most, 20000);
+            std::vector<arm::wasmjit::block_run> list(most);
+            const std::size_t ran = arm::wasmjit::block_runs(list.data(), list.size(), req.param("zero") == "1");
+            list.resize(std::min(list.size(), ran));
+            control::json::array blocks;
+            for (const arm::wasmjit::block_run &b : list) {
+                blocks.push_back(control::json({
+                    { "key", control::hex(b.key) },
+                    { "region", control::hex(b.region) },
+                    { "instructions", static_cast<double>(b.insts) },
+                    { "runs", static_cast<double>(b.runs) },
+                }));
+            }
+            state["blocks"] = control::json(std::move(blocks));
+            state["blocksRan"] = static_cast<double>(ran);
         }
         if (req.param("exits") == "1") {
             // What sent compiled code back to the interpreter, by the

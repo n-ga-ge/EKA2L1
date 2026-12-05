@@ -5086,6 +5086,10 @@ STREX_INST : {
         generic_arm_inst *inst_cream = (generic_arm_inst *)inst_base->component;
         unsigned int write_addr = cpu->Reg[inst_cream->Rn];
 
+        // The monitor stores by itself: a watch of the stores is told here.
+        if (cpu->store_watch) {
+            cpu->NoteWatchedStore(write_addr, 4);
+        }
         RD = (cpu->exmonitor()->exclusive_write32(cpu->parent(), write_addr, RM) ? 0 : 1);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -5098,6 +5102,10 @@ STREXB_INST : {
         generic_arm_inst *inst_cream = (generic_arm_inst *)inst_base->component;
         unsigned int write_addr = cpu->Reg[inst_cream->Rn];
 
+        // The monitor stores by itself: a watch of the stores is told here.
+        if (cpu->store_watch) {
+            cpu->NoteWatchedStore(write_addr, 1);
+        }
         RD = (cpu->exmonitor()->exclusive_write8(cpu->parent(), write_addr, RM) ? 0 : 1);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -5119,6 +5127,10 @@ STREXD_INST : {
         else
             value = (((std::uint64_t)rt2 << 32) | rt);
 
+        // The monitor stores by itself: a watch of the stores is told here.
+        if (cpu->store_watch) {
+            cpu->NoteWatchedStore(write_addr, 8);
+        }
         RD = (cpu->exmonitor()->exclusive_write64(cpu->parent(), write_addr, RM) ? 0 : 1);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -5131,6 +5143,10 @@ STREXH_INST : {
         generic_arm_inst *inst_cream = (generic_arm_inst *)inst_base->component;
         unsigned int write_addr = cpu->Reg[inst_cream->Rn];
 
+        // The monitor stores by itself: a watch of the stores is told here.
+        if (cpu->store_watch) {
+            cpu->NoteWatchedStore(write_addr, 2);
+        }
         RD = (cpu->exmonitor()->exclusive_write16(cpu->parent(), write_addr, RM) ? 0 : 1);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();

@@ -356,6 +356,26 @@ namespace eka2l1::arm::wasmjit {
             return f;
         }
 
+        // Whether an instruction's code never leaves the block where it is:
+        // one that works on registers and flags alone and does not end the
+        // block. (When the recompiler turns out to have no code for one,
+        // the block ends in front of it like in front of any other.)
+        bool stays_inside(const dinst &d) {
+            if (d.ends) {
+                return false;
+            }
+            switch (d.idx) {
+            case IDX_CLZ:
+            case IDX_SXTB:
+            case IDX_SXTH:
+            case IDX_UXTB:
+            case IDX_UXTH:
+                return true;
+            default:
+                return is_dp_rd(d.idx) || is_compare(d.idx) || is_multiply(d.idx);
+            }
+        }
+
         // The registers an instruction may write, as a mask. One this does
         // not know writes any of them.
         u32 writes_of(const dinst &d) {
@@ -604,6 +624,7 @@ namespace eka2l1::arm::wasmjit {
                 u32 regs_read;
                 u32 blk_loaded;
                 u32 blk_def;
+                u32 blk_dirty;
                 std::uint8_t fl_used;
                 std::uint8_t fl_set;
                 int in_cond;
@@ -634,6 +655,7 @@ namespace eka2l1::arm::wasmjit {
             u32 mode_ = 2; // where the registers are (settings::registers), for this region
             int exit_label_ = 0;
             int head_label_ = 0;
+            u32 region_key_ = 0; // the key the region was asked for
             int cur_block_ = 0;
 
             flag_state fs_;
@@ -644,6 +666,10 @@ namespace eka2l1::arm::wasmjit {
             bool has_standin_ = false; // a stand-in is called: it wants every register in the state
             u32 blk_def_ = 0; // registers the block has written on every path so far
             u32 blk_loaded_ = 0; // registers the block has loaded from the state (settings::registers 2)
+            bool late_ = false; // settings::late_stores, for this region
+            u32 blk_dirty_ = 0; // registers whose local is newer than the state (late_)
+            int self_label_ = -1; // the running block's own loop (settings::self_loops), or -1
+            u32 self_regs_ = 0; // and the registers that loop has in their locals all the time
             std::uint8_t fl_used_ = 0;
             std::uint8_t fl_set_ = 0;
             int in_cond_ = 0;
@@ -666,6 +692,9 @@ namespace eka2l1::arm::wasmjit {
             void push_state(code_writer &w) const;
             void get_reg(int r, const dinst &d, bool word_aligned = false);
             void set_reg(int r);
+            void flush_regs(bool keep);
+            bool self_loop(const block &b, u32 &touched, u32 &written);
+            void gen_block_code(block &b);
             void store_tflag_const(u32 v);
             void store_tflag_bit0(u32 local);
 
@@ -1270,16 +1299,42 @@ namespace eka2l1::arm::wasmjit {
         // Pops the value into the register's local. The state gets it when
         // the function is left.
         void compiler::set_reg(const int r) {
+            const u32 bit = 1U << r;
             c.set(L_R0 + r);
-            if (mode_ != 1) {
+            // settings::late_stores: the state gets it where the block is
+            // left, if the local is good on every way there: a write that
+            // always happens, or one on a condition to a register the block
+            // has in its local anyway (then the local is right whether the
+            // instruction ran or not). In a loop of its own only for the
+            // registers the loop has loaded in front of it.
+            const bool late = late_ && (!in_cond_ || ((blk_def_ | blk_loaded_) & bit)) && (self_label_ < 0 || (self_regs_ & bit));
+            if (late) {
+                blk_dirty_ |= bit;
+            } else if (mode_ != 1) {
                 push_state(c);
                 c.get(L_R0 + r);
                 c.i32_store(4 * r);
             }
-            regs_written_ |= 1U << r;
-            acc_bases_ &= ~(1U << r);
+            regs_written_ |= bit;
+            acc_bases_ &= ~bit;
             if (!in_cond_) {
-                blk_def_ |= 1U << r;
+                blk_def_ |= bit;
+            }
+        }
+
+        // settings::late_stores: the registers whose locals are newer than
+        // the state go there. `keep`: on a way out beside the block's
+        // straight path, which goes on with them still owed.
+        void compiler::flush_regs(const bool keep) {
+            for (int r = 0; r < 15; r++) {
+                if (blk_dirty_ & (1U << r)) {
+                    push_state(c);
+                    c.get(L_R0 + r);
+                    c.i32_store(4 * r);
+                }
+            }
+            if (!keep) {
+                blk_dirty_ = 0;
             }
         }
 
@@ -1543,6 +1598,7 @@ namespace eka2l1::arm::wasmjit {
             const flag_state saved = fs_;
             mat();
             fs_ = saved;
+            flush_regs(true);
 
             count_exit(slot);
             add_n(k);
@@ -1555,6 +1611,7 @@ namespace eka2l1::arm::wasmjit {
         void compiler::exit_dyn(const int executed) {
             count_exit(MIX_OUT_COMPUTED);
             mat();
+            flush_regs(in_cond_ > 0);
             add_n(executed);
             c.br_label(exit_label_);
         }
@@ -1562,6 +1619,15 @@ namespace eka2l1::arm::wasmjit {
         // On to the block with this key, inside the region when it is there.
         void compiler::goto_key(const u32 key, const int executed) {
             mat();
+            // A block with a loop of its own goes round it with its
+            // registers in their locals; every other way on wants them in
+            // the state. (Inside a conditional instruction the other way
+            // out still owes them.)
+            const auto own = block_of_key_.find(key);
+            const bool round = self_label_ >= 0 && own != block_of_key_.end() && own->second == cur_block_;
+            if (!round) {
+                flush_regs(in_cond_ > 0);
+            }
             add_n(executed);
 
             // The state's Thumb flag is that of the running block at all
@@ -1601,6 +1667,9 @@ namespace eka2l1::arm::wasmjit {
             c.i64_load(at_.num_to_execute - at_.reg);
             c.o(op::I64_EQZ);
             c.if_hint(false);
+            if (round) {
+                flush_regs(true);
+            }
             c.i32c(key & ~1U);
             c.set(L_XPC);
             c.br_label(exit_label_);
@@ -1609,6 +1678,11 @@ namespace eka2l1::arm::wasmjit {
             count_exit(MIX_BACK);
             if (to == cur_block_) {
                 count_exit(MIX_SELF);
+                if (round) {
+                    count_exit(MIX_LOOP);
+                    c.br_label(self_label_);
+                    return;
+                }
             }
             c.i32c(static_cast<u32>(to));
             c.set(L_BLK);
@@ -1645,6 +1719,7 @@ namespace eka2l1::arm::wasmjit {
             }
 
             mat();
+            flush_regs(in_cond_ > 0);
             int compared = 0;
             for (const call_site &site : calls_) {
                 // A jump that keeps the instruction set can only go back to a
@@ -1695,6 +1770,7 @@ namespace eka2l1::arm::wasmjit {
             }
 
             mat();
+            flush_regs(in_cond_ > 0);
             c.get(value_local);
             c.i32c(guess);
             c.o(op::I32_EQ);
@@ -1708,7 +1784,7 @@ namespace eka2l1::arm::wasmjit {
         // ---------------------------------------------------------------
 
         compiler::snapshot compiler::save() const {
-            return { c.d.size(), c.hints.size(), c.depth, fs_, regs_read_, blk_loaded_, blk_def_, fl_used_, fl_set_, in_cond_ };
+            return { c.d.size(), c.hints.size(), c.depth, fs_, regs_read_, blk_loaded_, blk_def_, blk_dirty_, fl_used_, fl_set_, in_cond_ };
         }
 
         void compiler::restore(const snapshot &s) {
@@ -1719,6 +1795,7 @@ namespace eka2l1::arm::wasmjit {
             regs_read_ = s.regs_read;
             blk_loaded_ = s.blk_loaded;
             blk_def_ = s.blk_def;
+            blk_dirty_ = s.blk_dirty;
             fl_used_ = s.fl_used;
             fl_set_ = s.fl_set;
             in_cond_ = s.in_cond;
@@ -3188,8 +3265,14 @@ namespace eka2l1::arm::wasmjit {
                 }
                 push_cond(cond);
                 mat();
+                if (self_label_ < 0) {
+                    // Both ways on want the registers in the state.
+                    flush_regs(false);
+                }
                 c.if_();
+                in_cond_++;
                 goto_pc((d.pc + 4 + t_bcond_imm(d.w)) & ~1U, k + 1);
+                in_cond_--;
                 c.end();
                 fs_.cmp = false;
                 return R_END_FALLS;
@@ -3264,6 +3347,12 @@ namespace eka2l1::arm::wasmjit {
                     // does reading the status register.
                     mat();
                 }
+                if (d.ends && self_label_ < 0) {
+                    // And on where the registers are: in the state, for
+                    // the branch and for what follows it. (A block with a
+                    // loop of its own stores them where it leaves the loop.)
+                    flush_regs(false);
+                }
                 c.if_();
                 in_cond_++;
             }
@@ -3310,6 +3399,7 @@ namespace eka2l1::arm::wasmjit {
             const u32 number = d.w & 0xFFFFFF;
 
             mat();
+            flush_regs(false);
             add_n(k + 1);
             fl_used_ |= F_N | F_Z | F_C | F_V;
             push_state(c);
@@ -3415,6 +3505,7 @@ namespace eka2l1::arm::wasmjit {
             const flag_state saved = fs_;
             mat();
             fs_ = saved;
+            flush_regs(true);
             fl_used_ |= F_N | F_Z | F_C | F_V;
             push_state(c);
             c.get(L_FN);
@@ -3458,6 +3549,10 @@ namespace eka2l1::arm::wasmjit {
             cpu_->TFlag = thumb_ ? 1 : 0;
             const int found = standin::find(cpu_, pc);
             cpu_->TFlag = was;
+            if (found >= 0 && !limits_.short_standins && standin::routine_at(static_cast<std::size_t>(found)).short_one) {
+                // The routine compiled is quicker than a call of its stand-in.
+                return -1;
+            }
             return found;
         }
 
@@ -3569,8 +3664,116 @@ namespace eka2l1::arm::wasmjit {
             push_state(c);
             c.i32_load(4 * 15);
             c.set(L_XPC);
+
+            if (limits_.direct_steps && limits_.standin_returns && mode_ == 2) {
+                // The routine has returned to whoever called it. Where that
+                // was a call from inside this function, go on there instead
+                // of leaving the function to come back through the block
+                // map: the flags are in their locals again, the room left
+                // is counted, and every block loads the registers it reads
+                // from the state (settings::registers 2). As for a return
+                // the function compiles itself (goto_return), three callers
+                // at most are compared.
+                const u32 here = key_of(b.pc, thumb_);
+                int compared = 0;
+                for (const call_site &site : calls_) {
+                    if (site.target != here || !block_of_key_.count(site.back) || compared >= 3) {
+                        continue;
+                    }
+                    bool again = false;
+                    for (const call_site &before : calls_) {
+                        if (&before == &site) {
+                            break;
+                        }
+                        again = again || (before.target == here && before.back == site.back);
+                    }
+                    if (again) {
+                        continue;
+                    }
+
+                    c.get(L_XPC);
+                    push_state(c);
+                    c.i32_load(at_.tflag - at_.reg);
+                    c.o(op::I32_OR);
+                    c.i32c(site.back);
+                    c.o(op::I32_EQ);
+                    c.if_();
+                    count_exit(MIX_STANDIN_BACK);
+                    // (Nothing of the block's length to give back: it is
+                    // taken off the room only behind the stand-in.)
+                    goto_key(site.back, static_cast<int>(b.count));
+                    c.end();
+                    compared++;
+                }
+
+                // A stand-in for a loop leaves at the instruction after
+                // the loop's block, which is this function's too more
+                // often than not.
+                const u32 after = b.count ? key_of(insts_[b.first + b.count - 1].pc + insts_[b.first + b.count - 1].size, thumb_) : 0;
+                if (!compared && b.count && block_of_key_.count(after)) {
+                    c.get(L_XPC);
+                    push_state(c);
+                    c.i32_load(at_.tflag - at_.reg);
+                    c.o(op::I32_OR);
+                    c.i32c(after);
+                    c.o(op::I32_EQ);
+                    c.if_();
+                    count_exit(MIX_STANDIN_BACK);
+                    goto_key(after, static_cast<int>(b.count));
+                    c.end();
+                }
+            }
+
             c.br_label(link_label_);
             c.end();
+        }
+
+        // Whether the block gets a loop of its own (settings::self_loops):
+        // its last instruction branches to its first, it is made of
+        // instructions that neither call out nor have a stand-in, and the
+        // registers are in the state with late stores. `touched`: every
+        // register an instruction of it may name (more rather than fewer:
+        // a register that is not used costs nothing), `written`: those it
+        // may write.
+        bool compiler::self_loop(const block &b, u32 &touched, u32 &written) {
+            if (!limits_.self_loops || !late_ || !b.count || standin_at(b.pc) >= 0) {
+                return false;
+            }
+            const dinst &last = insts_[b.first + b.count - 1];
+            const flow to = classify(last, b.count > 1 ? &insts_[b.first + b.count - 2] : nullptr);
+            if (!to.ends || !to.has_target || to.call || to.target != key_of(b.pc, b.thumb)) {
+                return false;
+            }
+            touched = 0;
+            written = 0;
+            for (std::size_t k = 0; k < b.count; k++) {
+                const dinst &d = insts_[b.first + k];
+                switch (d.idx) {
+                case IDX_NONE:
+                case IDX_SWI:
+                case IDX_LDREX:
+                case IDX_LDREXB:
+                case IDX_LDREXH:
+                case IDX_STREX:
+                case IDX_STREXB:
+                case IDX_STREXH:
+                    return false;
+                default:
+                    break;
+                }
+                const u32 w = d.w;
+                written |= writes_of(d);
+                touched |= writes_of(d);
+                if (d.idx < IDX_T_B) {
+                    touched |= (1U << ((w >> 16) & 15)) | (1U << ((w >> 12) & 15)) | (1U << ((w >> 8) & 15)) | (1U << (w & 15));
+                    if (d.idx == IDX_LDM || d.idx == IDX_STM) {
+                        touched |= w & 0xFFFF;
+                    }
+                }
+            }
+            touched &= 0x7FFF;
+            written &= 0x7FFF;
+            return true;
         }
 
         void compiler::gen_block(const int index) {
@@ -3581,13 +3784,51 @@ namespace eka2l1::arm::wasmjit {
             fs_ = flag_state();
             blk_def_ = 0;
             blk_loaded_ = 0;
+            blk_dirty_ = 0;
             in_cond_ = 0;
             acc_bases_ = 0;
+            self_label_ = -1;
+            self_regs_ = 0;
             plan_groups(b);
+
+            u32 touched = 0;
+            u32 written = 0;
+            if (self_loop(b, touched, written)) {
+                // A loop of its own: the registers it names are loaded in
+                // front of it and stay in their locals while it goes
+                // round; the ones it writes go to the state on every way
+                // out of it, the rare ones too, and on none round it. The
+                // block's own checks (room in the slice, a request to stop)
+                // are made on every turn as before.
+                for (int r = 0; r < 15; r++) {
+                    if (touched & (1U << r)) {
+                        push_state(c);
+                        c.i32_load(4 * r);
+                        c.set(L_R0 + r);
+                    }
+                }
+                blk_loaded_ = touched;
+                blk_dirty_ = written;
+                self_regs_ = touched;
+                self_label_ = c.loop();
+                gen_block_code(b);
+                c.end();
+                self_label_ = -1;
+                self_regs_ = 0;
+                return;
+            }
+            gen_block_code(b);
+        }
+
+        void compiler::gen_block_code(block &b) {
             if (limits_.names) {
-                // A mark for whoever reads the code: where this block is from.
+                // A mark for whoever reads the code: where this block is
+                // from. A store to a word nobody reads, because the host's
+                // compiler keeps that and a reader of its machine code
+                // finds the blocks by it.
+                c.i32c(0);
                 c.i32c(key_of(b.pc, b.thumb));
-                c.drop();
+                c.i32_store(at_.exit_counts + 4 * MIX_MARK);
             }
             count_exit(MIX_BLOCK);
 
@@ -3608,11 +3849,24 @@ namespace eka2l1::arm::wasmjit {
             c.i32c(0);
             c.o(op::I32_LT_S);
             c.if_hint(false);
+            flush_regs(true); // nothing, but in a loop of the block's own
             add_n(0);
             c.i32c(b.pc);
             c.set(L_XPC);
             c.br_label(exit_label_);
             c.end();
+
+            if (limits_.count_blocks) {
+                // How often the block ran (settings::count_blocks).
+                if (const u32 counter = block_run_counter(key_of(b.pc, b.thumb), region_key_, static_cast<u32>(b.count))) {
+                    c.i32c(0);
+                    c.i32c(0);
+                    c.i32_load(counter);
+                    c.i32c(1);
+                    c.o(op::I32_ADD);
+                    c.i32_store(counter);
+                }
+            }
 
             for (std::size_t k = 0; k < b.count; k++) {
                 const dinst &d = insts_[b.first + k];
@@ -3622,6 +3876,18 @@ namespace eka2l1::arm::wasmjit {
                     if (g.first == static_cast<int>(k)) {
                         gen_group(g, d);
                     }
+                }
+
+                if (late_ && blk_dirty_ && !stays_inside(d)) {
+                    // An instruction that may leave the block in its middle
+                    // (a load or a store that the interpreter has to take,
+                    // a call out) or that ends it: what the instructions
+                    // before it wrote goes to the state first, so that no
+                    // rare way out has to carry it there. (Kept alive for
+                    // the rare ways out, the host's compiler puts the
+                    // values in its stack frame: a store each all the same,
+                    // and a load more. Sega Rally ran 11% slower so.)
+                    flush_regs(false);
                 }
 
                 const snapshot before = save();
@@ -3653,6 +3919,7 @@ namespace eka2l1::arm::wasmjit {
             // system call, a hooked address) is refused before any work is
             // done: after a flush many of them get hot in the same frame.
             thumb_ = entry_key & 1;
+            region_key_ = entry_key;
             dinst first;
             decode(entry_key & ~1U, first);
             if (!has_code_for(first.idx) && standin_at(entry_key & ~1U) < 0) {
@@ -3686,6 +3953,8 @@ namespace eka2l1::arm::wasmjit {
                     }
                 }
             }
+
+            late_ = limits_.late_stores && mode_ == 2;
 
             // The blocks' code, with the dispatcher in front.
             c.hinting = limits_.branch_hints;

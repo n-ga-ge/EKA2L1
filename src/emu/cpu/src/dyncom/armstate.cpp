@@ -9,6 +9,7 @@
 
 #if EKA2L1_PLATFORM(WEB)
 #include <common/webdiag/speed.h>
+#include <common/webdiag/spin.h>
 #endif
 
 #include <cpu/dyncom/arm_dyncom.h>
@@ -191,6 +192,10 @@ void ARMul_State::ResetMPCoreCP15Registers() {
 void ARMul_State::RaiseException(const int type, const std::uint32_t data) {
 #if EKA2L1_PLATFORM(WEB)
     const eka2l1::webdiag::speed_call_scope timed;
+    // No loop that only waits on the clock comes here (webdiag/spin.h).
+    if (eka2l1::webdiag::spin.other_call()) {
+        core->stop();
+    }
 #endif
     core->exception_handler(static_cast<eka2l1::arm::exception_type>(type), data);
 }
@@ -203,6 +208,10 @@ void ARMul_State::RaiseHook(const std::uint32_t addr) {
         // two readings of the clock cost more than most hooks do. The kinds
         // are told apart by the hooked address, in a table of their own.
         const eka2l1::webdiag::speed_system_call_scope timed(addr, eka2l1::webdiag::speed_hooks);
+        // Nor here: a hook may do anything.
+        if (eka2l1::webdiag::spin.other_call()) {
+            core->stop();
+        }
 #endif
         core->hook_handler(addr);
     }
@@ -215,7 +224,20 @@ void ARMul_State::RaiseSystemCall(std::uint32_t val) {
     core->system_call_handler(val);
 }
 
+// While the stores are watched (armstate.h) every access comes here, the
+// cache the inline accessors look into being empty. An access the real cache
+// serves is made as the inline accessor makes it, so that a watched run reads
+// and writes exactly what an unwatched one does; one it does not serve goes
+// the slow way, as it always did.
+#define SERVE_WATCHED_READ(type)                                                             \
+    if (store_watch) {                                                                       \
+        if (const type *ptr = reinterpret_cast<const type *>(core->mem_cache()->lookup(address))) { \
+            return *ptr;                                                                     \
+        }                                                                                    \
+    }
+
 std::uint8_t ARMul_State::ReadMemory8Slow(std::uint32_t address) const {
+    SERVE_WATCHED_READ(std::uint8_t)
     std::uint8_t value = 0;
     bool result = core->read_8bit(address, &value);
 
@@ -233,6 +255,7 @@ std::uint8_t ARMul_State::ReadMemory8Slow(std::uint32_t address) const {
 }
 
 std::uint16_t ARMul_State::ReadMemory16Slow(std::uint32_t address) const {
+    SERVE_WATCHED_READ(std::uint16_t)
     std::uint16_t value = 0;
     bool result = core->read_16bit(address, &value);
 
@@ -253,6 +276,7 @@ std::uint16_t ARMul_State::ReadMemory16Slow(std::uint32_t address) const {
 }
 
 std::uint32_t ARMul_State::ReadMemory32Slow(std::uint32_t address) const {
+    SERVE_WATCHED_READ(std::uint32_t)
     std::uint32_t value = 0;
     bool result = core->read_32bit(address, &value);
 
@@ -299,6 +323,7 @@ std::uint32_t ARMul_State::ReadCode(std::uint32_t address) const {
 }
 
 std::uint64_t ARMul_State::ReadMemory64Slow(std::uint32_t address) const {
+    SERVE_WATCHED_READ(std::uint64_t)
     std::uint64_t value = 0;
     bool result = core->read_64bit(address, &value);
 
@@ -318,7 +343,108 @@ std::uint64_t ARMul_State::ReadMemory64Slow(std::uint32_t address) const {
     return value;
 }
 
+// What a word of memory holds. When the cache does not have its page the
+// memory system is asked, which puts the page into the cache; the place in
+// the cache is then put back as it was. A watched run must leave the cache as
+// an unwatched one does, or a later access could go another way: a store to
+// a page that may only be read is refused when the cache does not have the
+// page, and made when it does. (Compiled code has a page table of its own,
+// so the stack of a loop that always ran compiled is often not in the cache.)
+bool ARMul_State::PeekWord(const std::uint32_t address, std::uint32_t &value) const {
+    eka2l1::arm::r12l1::tlb *cache = core->mem_cache();
+    if (const std::uint32_t *ptr = reinterpret_cast<const std::uint32_t *>(cache->lookup(address))) {
+        value = *ptr;
+        return true;
+    }
+
+    eka2l1::arm::r12l1::tlb_entry &place = cache->entries[(address >> cache->page_bits) & eka2l1::arm::r12l1::TLB_ENTRY_MASK];
+    const eka2l1::arm::r12l1::tlb_entry before = place;
+    const bool read = core->read_32bit(address, &value);
+    place = before;
+    return read;
+}
+
+// The store watch (armstate.h): the words a store touches are kept as they
+// are before it, once each.
+void ARMul_State::NoteWatchedStore(const std::uint32_t address, const std::uint32_t size) {
+    // A store that runs over the end of a page goes on in the host's next
+    // bytes when the cache serves it, which need not be the guest's next
+    // page: where it lands is not known here.
+    const std::uint32_t page_mask = static_cast<std::uint32_t>(core->mem_cache()->page_mask);
+    if ((address & page_mask) + size > page_mask + 1) {
+        store_watch_lost = true;
+        return;
+    }
+
+    const std::uint64_t end = static_cast<std::uint64_t>(address) + size;
+    for (std::uint64_t at = address & ~3U; at < end; at += 4) {
+        const std::uint32_t word = static_cast<std::uint32_t>(at);
+        std::uint32_t slot = (word >> 2) & (WATCHED_WORDS - 1);
+        bool known = false;
+        while (store_watch_words[slot].kept) {
+            if (store_watch_words[slot].address == word) {
+                known = true;
+                break;
+            }
+            slot = (slot + 1) & (WATCHED_WORDS - 1);
+        }
+        if (known) {
+            continue;
+        }
+
+        std::uint32_t was = 0;
+        // Half full is full: the search above must find a free place soon.
+        if ((store_watch_count >= WATCHED_WORDS / 2) || !PeekWord(word, was)) {
+            store_watch_lost = true;
+            return;
+        }
+        store_watch_words[slot].address = word;
+        store_watch_words[slot].was = was;
+        store_watch_words[slot].kept = true;
+        store_watch_used[store_watch_count++] = static_cast<std::uint16_t>(slot);
+    }
+}
+
+bool ARMul_State::WatchedStoresChanged(std::uint32_t *first) const {
+    if (store_watch_lost) {
+        return true;
+    }
+    for (std::uint32_t i = 0; i < store_watch_count; i++) {
+        const watched_word &word = store_watch_words[store_watch_used[i]];
+        std::uint32_t now = 0;
+        if (!PeekWord(word.address, now) || (now != word.was)) {
+            if (first) {
+                first[0] = word.address;
+                first[1] = word.was;
+                first[2] = now;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void ARMul_State::ForgetWatchedStores() {
+    for (std::uint32_t i = 0; i < store_watch_count; i++) {
+        store_watch_words[store_watch_used[i]].kept = false;
+    }
+    store_watch_count = 0;
+    store_watch_lost = false;
+}
+
+// A watched store: noted, and made as the inline accessor makes it when the
+// real cache serves it (see SERVE_WATCHED_READ).
+#define NOTE_WATCHED_STORE(bits)                                                                      \
+    if (store_watch) {                                                                                \
+        NoteWatchedStore(address, (bits) / 8);                                                        \
+        if (std::uint##bits##_t *ptr = reinterpret_cast<std::uint##bits##_t *>(core->mem_cache()->lookup(address))) { \
+            *ptr = data;                                                                              \
+            return;                                                                                   \
+        }                                                                                             \
+    }
+
 void ARMul_State::WriteMemory8Slow(std::uint32_t address, std::uint8_t data) {
+    NOTE_WATCHED_STORE(8)
     bool result = core->write_8bit(address, &data);
 
     if (!result) {
@@ -333,6 +459,7 @@ void ARMul_State::WriteMemory8Slow(std::uint32_t address, std::uint8_t data) {
 }
 
 void ARMul_State::WriteMemory16Slow(std::uint32_t address, std::uint16_t data) {
+    NOTE_WATCHED_STORE(16)
     bool result = core->write_16bit(address, &data);
 
     if (!result) {
@@ -347,6 +474,7 @@ void ARMul_State::WriteMemory16Slow(std::uint32_t address, std::uint16_t data) {
 }
 
 void ARMul_State::WriteMemory32Slow(std::uint32_t address, std::uint32_t data) {
+    NOTE_WATCHED_STORE(32)
     bool result = core->write_32bit(address, &data);
 
     if (!result) {
@@ -361,6 +489,7 @@ void ARMul_State::WriteMemory32Slow(std::uint32_t address, std::uint32_t data) {
 }
 
 void ARMul_State::WriteMemory64Slow(std::uint32_t address, std::uint64_t data) {
+    NOTE_WATCHED_STORE(64)
     bool result = core->write_64bit(address, &data);
 
     if (!result) {

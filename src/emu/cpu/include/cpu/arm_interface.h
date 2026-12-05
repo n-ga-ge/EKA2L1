@@ -133,6 +133,48 @@ namespace eka2l1::arm {
         /**
          *  Stores register value and some pointer of the CPU.
         */
+        /// From its next run on, the core runs its code so that every store
+        /// can be looked at (interpreted, nothing compiled, no host code
+        /// standing in for the guest's), or goes back to running it as
+        /// usual. The browser build proves with it that a loop changes
+        /// nothing before it lets the loop rest (common/webdiag/spin.h).
+        /// False: this core cannot watch.
+        virtual bool watch_stores(const bool on) {
+            (void)on;
+            return false;
+        }
+
+        /// Whether the core is watching its stores in the run under way.
+        virtual bool watching_stores() {
+            return false;
+        }
+
+        /// The emulator itself is about to store `size` bytes at `address`
+        /// for the guest (a system call's answer): a watching core takes
+        /// note as it does of the guest's own stores.
+        virtual void note_store(const std::uint32_t address, const std::uint32_t size) {
+            (void)address;
+            (void)size;
+        }
+
+        /// A word of memory that a watched run left changed.
+        struct changed_word {
+            std::uint32_t address = 0;
+            std::uint32_t was = 0;
+            std::uint32_t now = 0;
+        };
+
+        /// Whether memory the core stored to while it watched holds something
+        /// else now than it did before the first of those stores, counted
+        /// from when the watch began or this was last asked with `again`.
+        /// `first`, when given, is told the first such word (address 0 when
+        /// what changed is not known). A core that cannot watch says yes.
+        virtual bool stores_changed(const bool again, changed_word *first = nullptr) {
+            (void)again;
+            (void)first;
+            return true;
+        }
+
         struct thread_context {
             std::array<std::uint32_t, 16> cpu_registers;
             std::uint32_t cpsr;

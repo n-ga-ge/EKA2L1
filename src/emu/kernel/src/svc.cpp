@@ -44,6 +44,7 @@
 #include <common/platform.h>
 
 #if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/spin.h>
 #include <common/webdiag/waits.h>
 #endif
 
@@ -55,6 +56,62 @@
 
 #include <ctime>
 #include <utils/err.h>
+
+#if EKA2L1_PLATFORM(WEB)
+namespace eka2l1::epoc {
+    /// One reading of a clock by the running thread, told to the rule that
+    /// rests a thread which only reads the clock in a loop (webdiag/spin.h),
+    /// and what the rule then asks for: a proof that the loop changes
+    /// nothing, for which the processor watches its stores, or the rest.
+    /// `answer` is what the guest is given, counted in units of `unit_us`
+    /// microseconds.
+    static void spin_reading(kernel_system *kern, const webdiag::spin_clock clock, const std::uint64_t answer, const std::uint64_t unit_us) {
+        arm::core *cpu = kern->get_cpu();
+
+        const webdiag::spin_step step = webdiag::spin.reading(
+            clock, kern->crr_thread(), answer, unit_us,
+            [cpu] { return cpu->watching_stores(); },
+            [cpu](const bool again, std::uint32_t *where) {
+                arm::core::changed_word first;
+                const bool changed = cpu->stores_changed(again, where ? &first : nullptr);
+                if (changed && where) {
+                    where[0] = first.address;
+                    where[1] = first.was;
+                    where[2] = first.now;
+                }
+                return changed;
+            },
+            [cpu](webdiag::spin_context &state) {
+                arm::core::thread_context context;
+                cpu->save_context(context);
+                state.registers = context.cpu_registers;
+                state.flags = context.cpsr;
+                state.floating = context.fpu_registers;
+                state.floating_status = context.fpscr;
+                state.thread_word = context.uprw;
+            });
+
+        switch (step) {
+        case webdiag::spin_step_prove:
+            kern->prove_spinning_thread();
+            break;
+
+        case webdiag::spin_step_rest:
+            kern->rest_spinning_thread(clock);
+            break;
+
+        default:
+            break;
+        }
+
+        // A proof that is over, however it ended: the processor stops, so
+        // that it runs as usual again.
+        if (cpu->watching_stores() && !webdiag::spin.wants_watch()) {
+            kern->prepare_reschedule();
+        }
+    }
+}
+#endif
 
 namespace eka2l1::epoc {
     static security_policy server_exclamation_point_name_policy({ cap_prot_serv });
@@ -777,6 +834,16 @@ namespace eka2l1::epoc {
         std::uint64_t *time = time_ptr.get(pr);
         std::int32_t *offset = utc_offset_ptr.get(kern->crr_process());
 
+#if EKA2L1_PLATFORM(WEB)
+        // While a loop on the clock is proven to change nothing, what this
+        // call stores for the guest is watched like the guest's own stores
+        // (webdiag/spin.h): the two answers land on its stack.
+        if (arm::core *cpu = kern->get_cpu(); cpu->watching_stores()) {
+            cpu->note_store(time_ptr.ptr_address(), sizeof(std::uint64_t));
+            cpu->note_store(utc_offset_ptr.ptr_address(), sizeof(std::int32_t));
+        }
+#endif
+
         // The time is since EPOC, we need to convert it to first of AD
         *time = kern->universal_time();
         *offset = kern->utc_offset();
@@ -786,6 +853,12 @@ namespace eka2l1::epoc {
             if (pr->get_time_delay())
                 kern->crr_thread()->sleep(pr->get_time_delay());
         }
+
+#if EKA2L1_PLATFORM(WEB)
+        // On EKA1 the time moves with the tick (kernel_system::universal_time()).
+        const std::uint64_t time_unit = kern->is_eka1() ? (common::microsecs_per_sec / epoc::TICK_TIMER_HZ) : 1;
+        spin_reading(kern, webdiag::spin_clock_time, *time / time_unit, time_unit);
+#endif
 
         return epoc::error_none;
     }
@@ -3104,14 +3177,22 @@ namespace eka2l1::epoc {
         const std::uint64_t DEFAULT_FAST_COUNTER_PERIOD = (common::microsecs_per_sec / epoc::HIGH_RES_TIMER_HZ);
 
         ntimer *timing = kern->get_ntimer();
-        return static_cast<std::uint32_t>(timing->microseconds() / DEFAULT_FAST_COUNTER_PERIOD);
+        const std::uint32_t count = static_cast<std::uint32_t>(timing->microseconds() / DEFAULT_FAST_COUNTER_PERIOD);
+#if EKA2L1_PLATFORM(WEB)
+        spin_reading(kern, webdiag::spin_clock_fast, count, DEFAULT_FAST_COUNTER_PERIOD);
+#endif
+        return count;
     }
 
     BRIDGE_FUNC(std::uint32_t, ntick_count) {
         const std::uint64_t DEFAULT_NTICK_PERIOD = (common::microsecs_per_sec / epoc::NANOKERNEL_HZ);
 
         ntimer *timing = kern->get_ntimer();
-        return static_cast<std::uint32_t>(timing->microseconds() / DEFAULT_NTICK_PERIOD);
+        const std::uint32_t count = static_cast<std::uint32_t>(timing->microseconds() / DEFAULT_NTICK_PERIOD);
+#if EKA2L1_PLATFORM(WEB)
+        spin_reading(kern, webdiag::spin_clock_ntick, count, DEFAULT_NTICK_PERIOD);
+#endif
+        return count;
     }
 
     BRIDGE_FUNC(std::uint32_t, tick_count) {
@@ -3120,7 +3201,11 @@ namespace eka2l1::epoc {
         ntimer *timing = kern->get_ntimer();
         const std::uint32_t count = static_cast<std::uint32_t>(timing->microseconds() / DEFAULT_TICK_PERIOD);
         const kernel::process *process = kern->crr_process();
-        return process ? (count & process->get_tick_count_mask()) : count;
+        const std::uint32_t answer = process ? (count & process->get_tick_count_mask()) : count;
+#if EKA2L1_PLATFORM(WEB)
+        spin_reading(kern, webdiag::spin_clock_tick, answer, DEFAULT_TICK_PERIOD);
+#endif
+        return answer;
     }
 
     /**********************/

@@ -247,6 +247,221 @@ namespace eka2l1::arm::standin {
         }
 
         // ---------------------------------------------------------------
+        // The signed division of the ARM compiler's runtime library, which
+        // every `/` and `%` of a program built with that compiler calls: on
+        // a phone of S60 3rd Edition (N-Gage 2.0) that is every game. The
+        // Nokia 5320's firmware has three copies of it, alike but for one
+        // branch, and a program may carry one of its own, so the routine is
+        // found by its code wherever it is.
+        // ---------------------------------------------------------------
+
+        /// r0 / r1: the quotient in r0, the remainder in r1 with the sign of
+        /// the dividend.
+        ///
+        /// The routine divides the two magnitudes by shifting and
+        /// subtracting, a quotient bit a step. Operands that are both
+        /// positive take a short way for quotients under 2, under 16 and
+        /// under 256, which leaves r3 alone and returns with the flags of the
+        /// last trial subtraction. Everything else (an operand negative, or a
+        /// larger quotient) takes the long way: the divisor is shifted up six
+        /// bits at a time, at most four times, until the quotient fits; then
+        /// come rounds of six steps, one more than the shifts, with the
+        /// divisor shifted back between them. That way ends by setting the
+        /// signs from r3, in which the two operands' signs were kept (zero
+        /// when both were positive), so it returns r3 as all ones or zero,
+        /// with the sign and zero flags of that and the dividend's sign in
+        /// the carry; the overflow flag is the last trial subtraction's.
+        ///
+        /// Either way r2 is left with the quotient's magnitude less its
+        /// lowest bit, and r12 with what the last step compared: half of what
+        /// was left of the dividend before the last two steps, less the
+        /// divisor. A division by zero is the routine's own business.
+        std::uint32_t rvct_idivmod(ARMul_State *cpu, std::uint32_t) {
+            const std::uint32_t n = cpu->Reg[0];
+            const std::uint32_t d = cpu->Reg[1];
+
+            if (d == 0) {
+                return 0;
+            }
+
+            const bool with_signs = ((n | d) & 0x80000000U) != 0;
+            const bool n_negative = (n & 0x80000000U) != 0;
+            const bool d_negative = (d & 0x80000000U) != 0;
+            const std::uint32_t dividend = n_negative ? (0 - n) : n;
+            const std::uint32_t divisor = d_negative ? (0 - d) : d;
+            const std::uint32_t quotient = dividend / divisor;
+            const std::uint32_t remainder = dividend % divisor;
+
+            // What was left of the dividend before the last two steps, and
+            // before the last one.
+            const std::uint32_t before_two = dividend - divisor * (quotient & ~3U);
+            const std::uint32_t before_one = dividend - divisor * (quotient & ~1U);
+
+            std::uint32_t count = 0;
+            bool long_way = true;
+
+            if (!with_signs) {
+                if ((dividend >> 1) < divisor) {
+                    count = 9;
+                    long_way = false;
+                } else if ((dividend >> 4) < divisor) {
+                    count = 20;
+                    long_way = false;
+                } else if ((dividend >> 8) < divisor) {
+                    count = 34;
+                    long_way = false;
+                } else {
+                    count = 11;
+                }
+            } else if ((dividend >> 4) < divisor) {
+                // The long way's end with two steps of a round and no shift.
+                count = 25;
+            } else if ((dividend >> 8) < divisor) {
+                // And with one whole round.
+                count = 39;
+            } else {
+                count = 10;
+            }
+
+            if (count == 10 || count == 11) {
+                // The shifts: four instructions for each of the first two,
+                // eight for the third and the fourth together. No shift
+                // overflows: the divisor was at most the dividend's top 24
+                // bits each time one was made.
+                std::uint32_t shifts = 1;
+                const std::uint32_t top = dividend >> 8;
+                if (top < (divisor << 6)) {
+                    count += 4;
+                } else if (top < (divisor << 12)) {
+                    shifts = 2;
+                    count += 8;
+                } else {
+                    shifts = (top < (divisor << 18)) ? 3 : 4;
+                    count += 16;
+                }
+
+                // A round is 19 instructions, going round again one more,
+                // and the end ten.
+                count += (shifts + 1) * 19 + shifts + 10;
+            }
+
+            cpu->Reg[2] = quotient >> 1;
+            cpu->Reg[12] = (before_two >> 1) - divisor;
+
+            // The last trial subtraction: all four flags on the short way,
+            // the overflow flag on the long one.
+            subs(cpu, before_one, divisor);
+
+            if (long_way) {
+                const bool differ = with_signs && (n_negative != d_negative);
+                cpu->Reg[3] = differ ? 0xFFFFFFFFU : 0;
+                set_nz(cpu, cpu->Reg[3]);
+                cpu->CFlag = (with_signs && n_negative) ? 1 : 0;
+                cpu->Reg[0] = differ ? (0 - quotient) : quotient;
+                cpu->Reg[1] = (with_signs && n_negative) ? (0 - remainder) : remainder;
+            } else {
+                cpu->Reg[0] = quotient;
+                cpu->Reg[1] = remainder;
+            }
+
+            branch_exchange(cpu, cpu->Reg[14]);
+            return count;
+        }
+
+        // ---------------------------------------------------------------
+        // The N-Gage 2.0 runtime's back buffer (ngibackbuffer.dll, which
+        // comes with the N-Gage application and is loaded into every game):
+        // a game that draws 16-bit pixels has them turned into the screen's
+        // 32-bit ones here, a line at a time, on every frame. The library is
+        // loaded wherever there is room, so the loop is found by its code.
+        // ---------------------------------------------------------------
+
+        /// The loop over a line: r0 the 16-bit pixels, read a word (two
+        /// pixels) at a time, r1 the pixels left, two fewer every turn, r2
+        /// where the 32-bit pixels go. A turn is 20 instructions; it leaves
+        /// r3 at the second pixel it wrote, and in r12 and lr parts of that
+        /// pixel as it was being put together. The loop ends when the count
+        /// reaches zero, with the flags of that subtraction, so a count that
+        /// is odd or zero is not one this does; nor are words that are not
+        /// at multiples of four, or lines that lie over each other.
+        std::uint32_t ngi_line_565_to_888(ARMul_State *cpu, const std::uint32_t pc) {
+            const std::uint32_t source = cpu->Reg[0];
+            const std::uint32_t pixels = cpu->Reg[1];
+            const std::uint32_t target = cpu->Reg[2];
+            const std::uint32_t turns = pixels / 2;
+
+            if ((pixels == 0) || (pixels & 1) || (pixels > 0x100000) || ((source | target) & 3)
+                || overlap(source, 4 * turns, target, 8 * turns)
+                || !range_ok(cpu, source, 4 * turns, false) || !range_ok(cpu, target, 8 * turns, true)) {
+                return 0;
+            }
+
+            const std::uint32_t page = static_cast<std::uint32_t>(cpu->mem_cache_->page_mask) + 1;
+            std::uint32_t last = 0;
+            std::uint32_t turns_done = turns;
+
+            for (std::uint32_t done = 0; done < turns;) {
+                const std::uint32_t from = source + 4 * done;
+                const std::uint32_t to = target + 8 * done;
+
+                if (page - (to & (page - 1)) < 8) {
+                    // A turn whose two pixels lie in two pages.
+                    const std::uint8_t *in = readable(cpu, from, 4);
+                    std::uint8_t *first = writable(cpu, to, 4);
+                    std::uint8_t *second = writable(cpu, to + 4, 4);
+
+                    if (!in || !first || !second) {
+                        turns_done = done;
+                        break;
+                    }
+
+                    last = get<std::uint32_t>(in);
+                    put<std::uint32_t>(first, ((last & 0xF800U) << 8) | ((last & 0x7E0U) << 5) | ((last & 0x1FU) << 3));
+                    put<std::uint32_t>(second, ((last >> 27) << 19) | ((last & 0x07E00000U) >> 11) | ((last & 0x001F0000U) >> 13));
+                    done++;
+                    continue;
+                }
+
+                // As many turns as stay inside the page on either side.
+                const std::uint32_t run = std::min({ turns - done, (page - (from & (page - 1))) / 4, (page - (to & (page - 1))) / 8 });
+                const std::uint8_t *in = readable(cpu, from, 4 * run);
+                std::uint8_t *out = writable(cpu, to, 8 * run);
+
+                if (!in || !out) {
+                    // Cannot be: range_ok() had every page. What is done
+                    // stays done, and the loop's own code does the rest.
+                    turns_done = done;
+                    break;
+                }
+
+                for (std::uint32_t n = 0; n < run; n++) {
+                    last = get<std::uint32_t>(in + 4 * n);
+                    put<std::uint32_t>(out + 8 * n, ((last & 0xF800U) << 8) | ((last & 0x7E0U) << 5) | ((last & 0x1FU) << 3));
+                    put<std::uint32_t>(out + 8 * n + 4, ((last >> 27) << 19) | ((last & 0x07E00000U) >> 11) | ((last & 0x001F0000U) >> 13));
+                }
+
+                done += run;
+            }
+
+            if (turns_done == 0) {
+                return 0;
+            }
+
+            // The state after that many turns: at the loop's end when they
+            // were all of them, at its first instruction otherwise.
+            const std::uint32_t left = pixels - 2 * turns_done;
+            cpu->Reg[0] = source + 4 * turns_done;
+            cpu->Reg[1] = left;
+            cpu->Reg[2] = target + 8 * turns_done;
+            cpu->Reg[3] = target + 8 * turns_done - 4;
+            cpu->Reg[12] = ((last >> 27) << 19) | ((last & 0x07E00000U) >> 11);
+            cpu->Reg[14] = last & 0x07E00000U;
+            subs(cpu, left + 2, 2);
+            cpu->Reg[15] = left ? pc : (pc + 80);
+            return 20 * turns_done;
+        }
+
+        // ---------------------------------------------------------------
         // TBitmapUtil of the firmware's FBSCLI.DLL: a game that draws into a
         // bitmap one pixel at a time calls these two for every pixel.
         //
@@ -664,6 +879,7 @@ namespace eka2l1::arm::standin {
 
     // The addresses are those of the one N-Gage firmware (NGAGE.ROM); another
     // firmware has other code there and the hashes keep the stand-ins off it.
+    // A routine without an address is found by its first word and its hashes.
     extern const routine ROUTINES[] = {
         { "euser: signed division", 0x503A2F6C, 0, false, euser_sdiv,
             { { 0, 0x2C, 0xA7E50AAB177912AAULL }, { 0x80, 0x1E8, 0x5A34CF400A0916B2ULL } }, {} },
@@ -673,10 +889,17 @@ namespace eka2l1::arm::standin {
             { { 0, 0x10, 0xD6977E18BF6CCC49ULL }, { 0x10, 0x1E8, 0x5A34CF400A0916B2ULL } }, {} },
         { "euser: unsigned division with remainder", 0x503A2FEC, 0, false, euser_udivmod,
             { { 0, 0x1E8, 0x5A34CF400A0916B2ULL } }, {} },
+        // Wherever it is: up to the branch for a division by zero, which
+        // differs from copy to copy, and from behind it to the end.
+        { "arm runtime: signed division with remainder", 0, 0xE190C001, false, rvct_idivmod,
+            { { 0, 0xE8, 0x88384FAEAD0336ADULL }, { 0xEC, 0x78, 0x04EE77DD2F89F170ULL } }, {} },
+        { "ngibackbuffer: a line of 16-bit pixels to 32 bits", 0, 0xE5903000, false, ngi_line_565_to_888,
+            { { 0, 80, 0x0F5F320BA776E6C6ULL } }, {} },
+        // Nineteen and twelve instructions: compiled code runs them itself.
         { "fbscli: TBitmapUtil::SetPixel", 0x5055D2B0, 0, true, fbscli_set_pixel,
-            { { 0, 0x26, 0x7084CE292AEFAF17ULL } }, {} },
+            { { 0, 0x26, 0x7084CE292AEFAF17ULL } }, {}, true },
         { "fbscli: TBitmapUtil::IncXPos", 0x5055D3BC, 0, true, fbscli_inc_x_pos,
-            { { 0, 0x24, 0x22959EDB8508B7FDULL } }, {} },
+            { { 0, 0x24, 0x22959EDB8508B7FDULL } }, {}, true },
         // With the thunk it calls, the word that thunk jumps through, and the
         // signed remainder that word names.
         { "fntstr: glyph cache search", 0x50554360, 0, true, fntstr_find_glyph,

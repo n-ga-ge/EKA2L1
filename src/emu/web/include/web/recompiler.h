@@ -45,6 +45,19 @@ namespace eka2l1::web {
     // flags there before it goes on in the next one, instead of taking and
     // handing them on as arguments; it takes effect with the next "again"
     // or flush, since all functions that go on in one another must agree),
+    // "standinReturns" (false or 0: after a stand-in that was called from
+    // inside a function, compiled code leaves the function and comes back
+    // through the block map instead of going on at the caller),
+    // "shortStandins" (true or 1: compiled code calls the stand-in of a
+    // routine marked as short too, as it did before, instead of running
+    // the routine's own code),
+    // "lateStores" and "selfLoops" (true or 1; two experiments that gained
+    // nothing and are off: a register that instructions working on
+    // registers alone write goes to the state once, in front of the next
+    // instruction that may leave the block, instead of at every write;
+    // and, with that, a block that branches to itself is a loop of its
+    // own with its registers in locals, instead of going round the
+    // function's jump table),
     // "forgetMost" (bytes: a range of
     // guest code that changes or goes takes only its own translations with
     // it up to this size, and everything above; 65536 was the rule until
@@ -62,9 +75,15 @@ namespace eka2l1::web {
     // For reading what was compiled (the arcade repository's
     // tools/re/jitcode.py): "names" (true: a module names each function
     // after the guest address it starts at, "j_<address>", which a
-    // browser's profiler then shows, and a block's code begins with its
-    // address as a dropped constant) and "keep" (true: the modules' bytes
-    // are kept, the newest 64 MB, until everything is thrown away). With
+    // browser's profiler then shows, and a block's code begins with a store
+    // of its address to a word nobody reads, which the browser's machine
+    // code keeps), "keep" (true: the modules' bytes
+    // are kept, the newest 64 MB, until everything is thrown away) and
+    // "countBlocks" (true: a block compiled from now on counts how often it
+    // runs; GET ...?blocks=N adds "blocks", the N blocks with the most
+    // instructions executed (key, region: the function it is in,
+    // instructions, runs) and "blocksRan", how many ran at all; &zero=1
+    // starts the counts again after the answer). With
     // "keep", GET ...?regions=1 adds "regions": one entry per kept function
     // (module, index in it, key, asid, instructions, blocks, bytes; a
     // function thrown away since because its code changed is still listed,
