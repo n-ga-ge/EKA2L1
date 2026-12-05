@@ -48,6 +48,15 @@ namespace eka2l1::web {
     // "standinReturns" (false or 0: after a stand-in that was called from
     // inside a function, compiled code leaves the function and comes back
     // through the block map instead of going on at the caller),
+    // "selectConditions" (false or 0: a conditional instruction that works
+    // on registers alone is a branch over its code, not a select between
+    // its result and the register's own value),
+    // "shortShifts" (true or 1; an experiment that gained nothing and is
+    // off: a shift by a register whose carry nobody asks for is done in 32
+    // bits with a select, not through 64 bits),
+    // "writtenOut" (false or 0: compiled code calls the stand-in of the ARM
+    // runtime's division instead of doing the division with code of the
+    // function's own),
     // "shortStandins" (true or 1: compiled code calls the stand-in of a
     // routine marked as short too, as it did before, instead of running
     // the routine's own code),

@@ -532,6 +532,7 @@ namespace eka2l1::arm::wasmjit {
             L_V, // the value a store writes
             L_LK, // settings::direct_steps: 0, or 1 when the function is left for an address known when it was compiled
             L_KEY, // and then that address as a block's key
+            L_CND, // settings::select_conditions: whether a conditional instruction's condition holds
             L_G0, // and the next: the host address of an access group's lowest byte, or 0
             L_I32_END = L_G0 + GROUPS_MOST,
             L_L0 = L_I32_END, // i64
@@ -668,6 +669,7 @@ namespace eka2l1::arm::wasmjit {
             u32 blk_loaded_ = 0; // registers the block has loaded from the state (settings::registers 2)
             bool late_ = false; // settings::late_stores, for this region
             u32 blk_dirty_ = 0; // registers whose local is newer than the state (late_)
+            int select_local_ = -1; // the local a register write is to depend on (settings::select_conditions), or -1
             int self_label_ = -1; // the running block's own loop (settings::self_loops), or -1
             u32 self_regs_ = 0; // and the registers that loop has in their locals all the time
             std::uint8_t fl_used_ = 0;
@@ -738,6 +740,7 @@ namespace eka2l1::arm::wasmjit {
             void push_cpsr();
             int standin_at(u32 pc);
             void gen_standin(const block &b, int standin);
+            void gen_division(const block &b, int standin);
             result gen_system_call(const dinst &d, int k);
             result gen_exclusive(const dinst &d);
             void gen_block(int index);
@@ -1300,6 +1303,14 @@ namespace eka2l1::arm::wasmjit {
         // the function is left.
         void compiler::set_reg(const int r) {
             const u32 bit = 1U << r;
+            if (select_local_ >= 0) {
+                // A conditional instruction without a branch: the new
+                // value where the condition holds, the register's own
+                // otherwise (its local has it: gen_inst saw to that).
+                c.get(L_R0 + r);
+                c.get(static_cast<u32>(select_local_));
+                c.select();
+            }
             c.set(L_R0 + r);
             // settings::late_stores: the state gets it where the block is
             // left, if the local is good on every way there: a write that
@@ -1947,6 +1958,32 @@ namespace eka2l1::arm::wasmjit {
                 sc.k = shifter_carry::LOCAL;
                 sc.v = L_T1;
             };
+
+            if (!want_carry && limits_.short_shifts && type != 3) {
+                // Nobody asks for the carry: no wide intermediate. A left
+                // or a logical right shift by 32 and more is zero, and the
+                // host's own shift takes the count modulo 32; an arithmetic
+                // right shift by 31 and more is the sign all over.
+                get_reg(rm, d);
+                if (type == 2) {
+                    c.get(L_T0);
+                    c.i32c(31);
+                    c.get(L_T0);
+                    c.i32c(31);
+                    c.o(op::I32_LT_U);
+                    c.select();
+                    c.o(op::I32_SHR_S);
+                } else {
+                    c.get(L_T0);
+                    c.o(type == 0 ? op::I32_SHL : op::I32_SHR_U);
+                    c.i32c(0);
+                    c.get(L_T0);
+                    c.i32c(32);
+                    c.o(op::I32_LT_U);
+                    c.select();
+                }
+                return true;
+            }
 
             switch (type) {
             case 0: // LSL: (rm as 64 bits) << min(count, 33); bit 32 is the carry
@@ -3339,6 +3376,23 @@ namespace eka2l1::arm::wasmjit {
             if (carry_into_capture(d)) {
                 mat_c();
             }
+            if (conditional && limits_.select_conditions && is_dp_rd(d.idx) && !sets && !d.ends && ((d.w >> 12) & 15) != 15) {
+                // An instruction that works on registers alone, sets no
+                // flags and does not end the block is done whatever the
+                // condition, and what it writes is chosen by the condition:
+                // a conditional move for the host where a branch would be,
+                // which a game uses exactly where a condition is not to be
+                // foreseen (a pixel that may be transparent, a clamp).
+                const int rd = (d.w >> 12) & 15;
+                push_cond(cond);
+                c.set(L_CND);
+                get_reg(rd, d);
+                c.drop();
+                select_local_ = L_CND;
+                const result done = gen_body(d, k);
+                select_local_ = -1;
+                return done;
+            }
             if (conditional) {
                 push_cond(cond);
                 if (sets || d.ends || d.idx == IDX_MRS) {
@@ -3556,6 +3610,296 @@ namespace eka2l1::arm::wasmjit {
             return found;
         }
 
+        // The ARM runtime's signed division (standin_routines.cpp has what
+        // the routine does and leaves, way by way; this is the same
+        // account as code of the function's own): r0 / r1 with a divide
+        // instruction, the quotient in r0 and the remainder in r1 with their
+        // signs, r2, r3 and r12 and the flags as the routine leaves them,
+        // the instructions of the way it would have taken off the room, and
+        // on at the caller. Only while the stand-ins are switched on and for
+        // a divisor that is not zero; otherwise nothing is touched and the
+        // stand-in's call follows, which leaves the routine to its own code.
+        void compiler::gen_division(const block &b, const int found) {
+            const dinst &first = insts_[b.first];
+            // The unsigned entry takes its operands as they are and has no
+            // way of its own for quotients under 2.
+            const bool with_signs = standin::routine_at(static_cast<std::size_t>(found)).written_out == standin::WRITTEN_OUT_ARM_DIVISION;
+            const u32 n = L_R0 + 0;
+            const u32 d = L_R0 + 1;
+            const auto shr_u = [&](const u32 local, const u32 by) {
+                c.get(local);
+                c.i32c(by);
+                c.o(op::I32_SHR_U);
+            };
+            const auto negated_if = [&](const u32 value, const u32 when) {
+                c.i32c(0);
+                c.get(value);
+                c.o(op::I32_SUB);
+                c.get(value);
+                c.get(when);
+                c.select();
+            };
+
+            // The operands and the return address, for either way on.
+            get_reg(0, first);
+            c.drop();
+            get_reg(1, first);
+            c.drop();
+            get_reg(14, first);
+            c.drop();
+
+            c.i32c(0);
+            c.i32_load8_u(static_cast<u32>(reinterpret_cast<std::uintptr_t>(standin::switch_byte())));
+            c.get(d);
+            c.i32c(0);
+            c.o(op::I32_NE);
+            c.o(op::I32_AND);
+            c.if_hint(true);
+            in_cond_++;
+            count_exit(MIX_WRITTEN_OUT);
+
+            // The signs: the dividend's (L_XPC for now), whether the two
+            // differ (L_FB), whether either is negative (L_FS). And the
+            // magnitudes (L_A, L_P).
+            if (with_signs) {
+                shr_u(n, 31);
+                c.set(L_XPC);
+                c.get(n);
+                c.get(d);
+                c.o(op::I32_XOR);
+                c.i32c(31);
+                c.o(op::I32_SHR_U);
+                c.set(L_FB);
+                c.get(n);
+                c.get(d);
+                c.o(op::I32_OR);
+                c.i32c(31);
+                c.o(op::I32_SHR_U);
+                c.set(L_FS);
+                negated_if(n, L_XPC);
+                c.set(L_A);
+                c.i32c(0);
+                c.get(d);
+                c.o(op::I32_SUB);
+                c.get(d);
+                shr_u(d, 31);
+                c.select();
+                c.set(L_P);
+            } else {
+                c.i32c(0);
+                c.set(L_XPC);
+                c.i32c(0);
+                c.set(L_FB);
+                c.i32c(0);
+                c.set(L_FS);
+                c.get(n);
+                c.set(L_A);
+                c.get(d);
+                c.set(L_P);
+            }
+
+            // Their quotient (L_T0) and remainder (L_T1).
+            c.get(L_A);
+            c.get(L_P);
+            c.o(op::I32_DIV_U);
+            c.set(L_T0);
+            c.get(L_A);
+            c.get(L_P);
+            c.o(op::I32_REM_U);
+            c.set(L_T1);
+
+            // The instructions of the routine's way (L_V), and whether that
+            // is the long way, which ends by setting the signs (L_FS).
+            const auto below = [&](const u32 shift) {
+                shr_u(L_A, shift);
+                c.get(L_P);
+                c.o(op::I32_LT_U);
+            };
+            const auto shifted_below = [&](const u32 by) {
+                shr_u(L_A, 8);
+                c.get(L_P);
+                c.i32c(by);
+                c.o(op::I32_SHL);
+                c.o(op::I32_LT_U);
+            };
+            const auto long_way = [&](const u32 so_far) {
+                // The divisor shifted up six bits at a time until the
+                // quotient fits, then the rounds: 53, 77, 105 or 125 more.
+                shifted_below(6);
+                c.if_(T_I32);
+                c.i32c(so_far + 53);
+                c.else_();
+                shifted_below(12);
+                c.if_(T_I32);
+                c.i32c(so_far + 77);
+                c.else_();
+                c.i32c(so_far + 105);
+                c.i32c(so_far + 125);
+                shifted_below(18);
+                c.select();
+                c.end();
+                c.end();
+            };
+            if (with_signs) {
+                c.get(L_FS);
+                c.if_(T_I32);
+                below(4);
+                c.if_(T_I32);
+                c.i32c(25);
+                c.else_();
+                below(8);
+                c.if_(T_I32);
+                c.i32c(39);
+                c.else_();
+                long_way(10);
+                c.end();
+                c.end();
+                c.else_();
+                below(1);
+                c.if_(T_I32);
+                c.i32c(9);
+                c.else_();
+                below(4);
+                c.if_(T_I32);
+                c.i32c(20);
+                c.else_();
+                below(8);
+                c.if_(T_I32);
+                c.i32c(34);
+                c.else_();
+                c.i32c(1);
+                c.set(L_FS);
+                long_way(11);
+                c.end();
+                c.end();
+                c.end();
+                c.end();
+            } else {
+                below(4);
+                c.if_(T_I32);
+                c.i32c(16);
+                c.else_();
+                below(8);
+                c.if_(T_I32);
+                c.i32c(30);
+                c.else_();
+                c.i32c(1);
+                c.set(L_FS);
+                long_way(7);
+                c.end();
+                c.end();
+            }
+            c.set(L_V);
+
+            c.get(L_REM);
+            c.get(L_V);
+            c.o(op::I32_SUB);
+            c.set(L_REM);
+
+            // The diagnostics count it with the stand-in's calls.
+            const standin::counters &counted = standin::counters_at(static_cast<std::size_t>(found));
+            const u32 calls = static_cast<u32>(reinterpret_cast<std::uintptr_t>(&counted.calls.value));
+            const u32 instructions = static_cast<u32>(reinterpret_cast<std::uintptr_t>(&counted.instructions.value));
+            c.i32c(0);
+            c.i32c(0);
+            c.i64_load(calls);
+            c.i64c(1);
+            c.o(op::I64_ADD);
+            c.i64_store(calls);
+            c.i32c(0);
+            c.i32c(0);
+            c.i64_load(instructions);
+            c.get(L_V);
+            c.o(op::I64_EXTEND_I32_U);
+            c.o(op::I64_ADD);
+            c.i64_store(instructions);
+
+            // r2: the quotient less its lowest bit. r12: half of what was
+            // left before the last two steps, less the divisor.
+            shr_u(L_T0, 1);
+            set_reg(2);
+            c.get(L_A);
+            c.get(L_P);
+            c.get(L_T0);
+            c.i32c(~3U);
+            c.o(op::I32_AND);
+            c.o(op::I32_MUL);
+            c.o(op::I32_SUB);
+            c.i32c(1);
+            c.o(op::I32_SHR_U);
+            c.get(L_P);
+            c.o(op::I32_SUB);
+            set_reg(12);
+
+            // The last trial subtraction: what was left before the last
+            // step (L_FA) less the divisor, in L_FR; its overflow flag.
+            c.get(L_A);
+            c.get(L_P);
+            c.get(L_T0);
+            c.i32c(~1U);
+            c.o(op::I32_AND);
+            c.o(op::I32_MUL);
+            c.o(op::I32_SUB);
+            c.tee(L_FA);
+            c.get(L_P);
+            c.o(op::I32_SUB);
+            c.set(L_FR);
+            c.get(L_FA);
+            c.get(L_P);
+            c.o(op::I32_XOR);
+            c.get(L_FA);
+            c.get(L_FR);
+            c.o(op::I32_XOR);
+            c.o(op::I32_AND);
+            c.i32c(31);
+            c.o(op::I32_SHR_U);
+            c.set(L_FV);
+
+            c.get(L_FS);
+            c.if_();
+            // The long way: r3 all ones where the signs differ, its sign
+            // and zero flags, the dividend's sign in the carry.
+            c.i32c(0);
+            c.get(L_FB);
+            c.o(op::I32_SUB);
+            set_reg(3);
+            set_nz(L_R0 + 3);
+            c.get(L_XPC);
+            c.set(L_FC);
+            negated_if(L_T1, L_XPC);
+            set_reg(1);
+            negated_if(L_T0, L_FB);
+            set_reg(0);
+            c.else_();
+            // The short way: the subtraction's flags, r3 left alone.
+            set_nz(L_FR);
+            c.get(L_FA);
+            c.get(L_P);
+            c.o(op::I32_GE_U);
+            c.set(L_FC);
+            c.get(L_T1);
+            set_reg(1);
+            c.get(L_T0);
+            set_reg(0);
+            c.end();
+            fl_set_ |= F_N | F_Z | F_C | F_V;
+            fs_ = flag_state();
+
+            // Back to whoever called, inside the function where that is.
+            c.get(L_R0 + 14);
+            c.set(L_T0);
+            goto_return(L_T0, true, first, static_cast<int>(b.count));
+            store_tflag_bit0(L_T0);
+            c.get(L_T0);
+            c.i32c(~1U);
+            c.o(op::I32_AND);
+            c.set(L_XPC);
+            exit_dyn(static_cast<int>(b.count));
+            in_cond_--;
+            c.end();
+            fs_ = flag_state();
+        }
+
         // In front of the block's own code: call the stand-in, as the
         // interpreter's synthetic instruction does. It reads and leaves the
         // flags and the program counter in the state, so those go there
@@ -3575,6 +3919,12 @@ namespace eka2l1::arm::wasmjit {
             c.set(L_XPC);
             c.br_label(exit_label_);
             c.end();
+
+            if (limits_.written_out && limits_.direct_steps && mode_ == 2 && b.count && !thumb_
+                && standin::routine_at(static_cast<std::size_t>(found)).written_out != 0
+                && !standin::hooked(found, cpu_, b.pc)) {
+                gen_division(b, found);
+            }
 
             // A stand-in reads and writes the state: every register goes
             // there first (and is therefore loaded at entry, see build()).
