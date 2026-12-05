@@ -572,6 +572,7 @@ namespace eka2l1::webdiag {
             const bool could = in_loop && tight && !other && (reader == thread) && (which == clock);
             const bool was_quiet = in_loop && !other;
             const std::uint64_t before = answer;
+            const std::uint64_t before_us = answer_us;
             // Whether the reading before was made a moment ago, at full
             // speed: only then does a changed answer say when the clock
             // stepped.
@@ -603,6 +604,11 @@ namespace eka2l1::webdiag {
             }
 
             readings[which].store(readings[which].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            if ((which == spin_clock_none) && (answer_us > before_us) && (answer_us - before_us <= 1000000)) {
+                // No answer of a clock says how long such a loop went on:
+                // the kernel's time from one round to the next does.
+                spun_us[which].store(spun_us[which].load(std::memory_order_relaxed) + (answer_us - before_us), std::memory_order_relaxed);
+            }
 
             if (now_answer != before) {
                 // The clock moved: what was proven was proven for the answer
