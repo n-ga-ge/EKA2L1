@@ -670,7 +670,7 @@ namespace eka2l1::arm::wasmjit {
             bool late_ = false; // settings::late_stores, for this region
             u32 blk_dirty_ = 0; // registers whose local is newer than the state (late_)
             int select_local_ = -1; // the local a register write is to depend on (settings::select_conditions), or -1
-            u32 select_conds_ = 0; // the conditions whose instructions the running block does without a branch
+            u32 select_conds_ = 0; // the conditions whose instructions are done without a branch (settings::select_conditions)
             int self_label_ = -1; // the running block's own loop (settings::self_loops), or -1
             u32 self_regs_ = 0; // and the registers that loop has in their locals all the time
             std::uint8_t fl_used_ = 0;
@@ -4153,19 +4153,10 @@ namespace eka2l1::arm::wasmjit {
             // comparison, a flag of a texture that is the same for a whole
             // span (Mega Monsters and Splinter Cell ran 3 and 4% slower
             // with every conditional instruction a select). So: the two
-            // conditions on the carry, or all with settings::select_lone.
-            select_conds_ = 0;
-            if (limits_.select_conditions) {
-                u32 seen = 0;
-                for (std::size_t k = 0; k < b.count; k++) {
-                    const dinst &d = insts_[b.first + k];
-                    const u32 cond = d.w >> 28;
-                    if (d.idx < IDX_T_B && cond < 14 && is_dp_rd(d.idx) && !sets_flags(d) && !d.ends && ((d.w >> 12) & 15) != 15) {
-                        seen |= 1U << cond;
-                    }
-                }
-                select_conds_ = limits_.select_lone ? seen : (seen & ((1U << 2) | (1U << 3)));
-            }
+            // conditions on the carry (HS is 2, LO 3), or all fourteen with
+            // settings::select_lone. Which instructions qualify is
+            // gen_inst's to say.
+            select_conds_ = !limits_.select_conditions ? 0 : limits_.select_lone ? 0x3FFFU : ((1U << 2) | (1U << 3));
 
             u32 touched = 0;
             u32 written = 0;

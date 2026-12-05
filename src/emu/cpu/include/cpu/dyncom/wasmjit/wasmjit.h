@@ -206,9 +206,10 @@ namespace eka2l1::arm::wasmjit {
         // is worked out whatever the condition, and a select keeps the
         // register's own value where the condition does not hold. Those
         // are the steps of a division by shifting and subtracting, which
-        // no branch predictor foresees. `select_lone`: every condition, not
-        // only those two (a setting for tests: slower where conditional
-        // instructions are clamps).
+        // no branch predictor foresees. `select_lone`, with
+        // `select_conditions` on: every condition, not only those two (a
+        // setting for tests: slower where conditional instructions are
+        // clamps). Without `select_conditions` it does nothing.
         bool select_conditions = true;
         bool select_lone = false;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
