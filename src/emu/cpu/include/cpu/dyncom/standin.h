@@ -89,6 +89,18 @@ namespace eka2l1::arm::standin {
         /// compiled code runs the routine itself, and the stand-in is the
         /// interpreter's alone (wasmjit::settings::short_standins).
         bool short_one = false;
+
+        /// A routine the recompiler has written out as code of its own, which
+        /// it puts in place of the call (WRITTEN_OUT_*, or 0 for none): for
+        /// one that is called so often that the call itself is what is left.
+        std::uint8_t written_out = 0;
+    };
+
+    /// routine::written_out. The ARM runtime's signed division is a divide
+    /// instruction and what the routine leaves beside the quotient.
+    enum : std::uint8_t {
+        WRITTEN_OUT_ARM_DIVISION = 1,
+        WRITTEN_OUT_ARM_UDIVISION = 2 // its unsigned entry
     };
 
     /// A count that the thread that runs the guest adds to and others read
@@ -128,6 +140,13 @@ namespace eka2l1::arm::standin {
     std::size_t count();
     const routine &routine_at(std::size_t index);
     counters &counters_at(std::size_t index);
+
+    /// For code that stands in for a routine without calling run(): the byte
+    /// that is not zero while the stand-ins are switched on, and whether a
+    /// hook lies in the code the routine's stand-in replaces (run() declines
+    /// then).
+    const void *switch_byte();
+    bool hooked(int index, const ARMul_State *cpu, std::uint32_t pc);
 
     /// The switch for all of them. Off, a call costs one test and the guest's
     /// code runs. It can be flipped at any time from any thread.
