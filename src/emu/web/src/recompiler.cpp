@@ -119,6 +119,7 @@ namespace eka2l1::web {
                          std::pair<const char *, bool *>{ "writtenOut", &tune.written_out },
                          std::pair<const char *, bool *>{ "shortShifts", &tune.short_shifts },
                          std::pair<const char *, bool *>{ "selectConditions", &tune.select_conditions },
+                         std::pair<const char *, bool *>{ "selectLone", &tune.select_lone },
                          std::pair<const char *, bool *>{ "lateStores", &tune.late_stores },
                          std::pair<const char *, bool *>{ "selfLoops", &tune.self_loops },
                          std::pair<const char *, bool *>{ "directSteps", &tune.direct_steps } }) {
@@ -201,6 +202,7 @@ namespace eka2l1::web {
                 { "writtenOut", tune.written_out },
                 { "shortShifts", tune.short_shifts },
                 { "selectConditions", tune.select_conditions },
+                { "selectLone", tune.select_lone },
                 { "lateStores", tune.late_stores },
                 { "selfLoops", tune.self_loops },
                 { "names", tune.names },

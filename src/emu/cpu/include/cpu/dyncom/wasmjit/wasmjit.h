@@ -201,11 +201,16 @@ namespace eka2l1::arm::wasmjit {
         // instructions) instead of the 64-bit form that keeps the bit that
         // falls out (ten or eleven).
         bool short_shifts = false;
-        // A conditional instruction that works on registers alone and sets
-        // no flags is compiled without a branch: its result is worked out
-        // whatever the condition, and a select keeps the register's own
-        // value where the condition does not hold.
+        // An instruction on the carry (HS or LO) that works on registers
+        // alone and sets no flags is compiled without a branch: its result
+        // is worked out whatever the condition, and a select keeps the
+        // register's own value where the condition does not hold. Those
+        // are the steps of a division by shifting and subtracting, which
+        // no branch predictor foresees. `select_lone`: every condition, not
+        // only those two (a setting for tests: slower where conditional
+        // instructions are clamps).
         bool select_conditions = true;
+        bool select_lone = false;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
         // For reading generated code. `names`: a module names its functions
         // after the guest address they start at ("j_<address>", an odd

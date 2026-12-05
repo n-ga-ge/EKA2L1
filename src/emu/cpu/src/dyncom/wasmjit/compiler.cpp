@@ -670,6 +670,7 @@ namespace eka2l1::arm::wasmjit {
             bool late_ = false; // settings::late_stores, for this region
             u32 blk_dirty_ = 0; // registers whose local is newer than the state (late_)
             int select_local_ = -1; // the local a register write is to depend on (settings::select_conditions), or -1
+            u32 select_conds_ = 0; // the conditions whose instructions the running block does without a branch
             int self_label_ = -1; // the running block's own loop (settings::self_loops), or -1
             u32 self_regs_ = 0; // and the registers that loop has in their locals all the time
             std::uint8_t fl_used_ = 0;
@@ -3376,13 +3377,12 @@ namespace eka2l1::arm::wasmjit {
             if (carry_into_capture(d)) {
                 mat_c();
             }
-            if (conditional && limits_.select_conditions && is_dp_rd(d.idx) && !sets && !d.ends && ((d.w >> 12) & 15) != 15) {
+            if (conditional && (select_conds_ & (1U << cond)) && is_dp_rd(d.idx) && !sets && !d.ends && ((d.w >> 12) & 15) != 15) {
                 // An instruction that works on registers alone, sets no
                 // flags and does not end the block is done whatever the
                 // condition, and what it writes is chosen by the condition:
-                // a conditional move for the host where a branch would be,
-                // which a game uses exactly where a condition is not to be
-                // foreseen (a pixel that may be transparent, a clamp).
+                // a conditional move for the host where a branch would be
+                // (gen_block says for which conditions of a block).
                 const int rd = (d.w >> 12) & 15;
                 push_cond(cond);
                 c.set(L_CND);
@@ -4140,6 +4140,32 @@ namespace eka2l1::arm::wasmjit {
             self_label_ = -1;
             self_regs_ = 0;
             plan_groups(b);
+
+            // settings::select_conditions: which conditional instructions of
+            // the block are done without a branch. A branch the host
+            // foresees costs next to nothing and one it does not costs
+            // fifteen instructions' time; a select costs the same either
+            // way, a little. What cannot be foreseen in the games read is
+            // an instruction on the carry (sublo after adcs, subhs after
+            // rsbs): a step of a division by shifting and subtracting, a
+            // quotient bit each, 8 to 9% of all the instructions MotoGP and
+            // Spider-Man 2 run. What can be is the rest: clamps on a signed
+            // comparison, a flag of a texture that is the same for a whole
+            // span (Mega Monsters and Splinter Cell ran 3 and 4% slower
+            // with every conditional instruction a select). So: the two
+            // conditions on the carry, or all with settings::select_lone.
+            select_conds_ = 0;
+            if (limits_.select_conditions) {
+                u32 seen = 0;
+                for (std::size_t k = 0; k < b.count; k++) {
+                    const dinst &d = insts_[b.first + k];
+                    const u32 cond = d.w >> 28;
+                    if (d.idx < IDX_T_B && cond < 14 && is_dp_rd(d.idx) && !sets_flags(d) && !d.ends && ((d.w >> 12) & 15) != 15) {
+                        seen |= 1U << cond;
+                    }
+                }
+                select_conds_ = limits_.select_lone ? seen : (seen & ((1U << 2) | (1U << 3)));
+            }
 
             u32 touched = 0;
             u32 written = 0;
