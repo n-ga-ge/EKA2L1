@@ -1100,6 +1100,44 @@ namespace eka2l1 {
             return do_mount(drv, media, attrib, physical_path);
         }
 
+#if EKA2L1_PLATFORM(WEB)
+        /// The most a stub holds: a ROM image's header and some to spare.
+        static constexpr std::uint64_t ROM_STUB_MAX = 256;
+        /// The least: the three UIDs and their checksum, which a directory
+        /// listing by UID reads from the file on the drive.
+        static constexpr std::uint64_t ROM_STUB_MIN = 16;
+
+        /// Is the file on the drive only the beginning of the ROM's own file?
+        ///
+        /// A phone's device archive has every file of the ROM image a second
+        /// time, on drive Z: 2,850 programs of the Nokia 5320, 69 MB, each
+        /// byte for byte what the image holds at the program's address, and
+        /// read from the image when it is opened (rom_file). The site's
+        /// archive keeps only the first bytes of such a file (the image
+        /// header: tools/devices/pack.py in the site's repository), so that
+        /// the file is there for a directory listing and its UIDs can be
+        /// read. Its size then differs from the ROM entry's, which by the
+        /// rule below would make it "another version of the program, from
+        /// the ROFS" and get it loaded in place of the ROM's: a stub is told
+        /// from that by being short and being the ROM's own first bytes.
+        bool is_rom_stub(file *on_drive, const loader::rom_entry &entry) const {
+            const std::uint64_t size = on_drive->size();
+            if ((size < ROM_STUB_MIN) || (size > ROM_STUB_MAX) || (size >= entry.size)) {
+                return false;
+            }
+
+            const std::uint8_t *in_rom = ptr<std::uint8_t>(entry.address_lin).get(mem);
+            std::uint8_t head[ROM_STUB_MAX];
+
+            const bool same = in_rom && (on_drive->read_file(head, 1, static_cast<std::uint32_t>(size)) == size)
+                && (memcmp(head, in_rom, static_cast<std::size_t>(size)) == 0);
+
+            // Whoever gets the file next reads it from its beginning.
+            on_drive->seek(0, file_seek_mode::beg);
+            return same;
+        }
+#endif
+
         abstract_file_system_err_code is_entry_in_rom(const std::u16string &path) override {
             // Don't bother getting an entry if it's not even available on host
             if (!exists(path)) {
@@ -1138,7 +1176,11 @@ namespace eka2l1 {
             auto ff = physical_file_system::open_file(new_path, mode);
 
             // Dont change order!
-            if (!entry || (ff && (mode & PREFER_PHYSICAL) && (ff->size() != entry->size))) {
+            if (!entry || (ff && (mode & PREFER_PHYSICAL) && (ff->size() != entry->size)
+#if EKA2L1_PLATFORM(WEB)
+                    && !is_rom_stub(ff.get(), *entry)
+#endif
+                )) {
                 return ff;
             }
 
