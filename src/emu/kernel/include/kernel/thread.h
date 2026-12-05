@@ -355,6 +355,11 @@ namespace eka2l1 {
             void signal_request(int count = 1);
             std::int32_t request_count();
 
+            /// The thread's newest trap frame (0: none).
+            address trap_frame_top() const {
+                return trap_stack;
+            }
+
             void set_priority(const thread_priority new_pri);
 
             bool sleep(std::uint32_t ussecs);

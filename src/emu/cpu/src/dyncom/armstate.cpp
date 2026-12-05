@@ -193,7 +193,7 @@ void ARMul_State::RaiseException(const int type, const std::uint32_t data) {
 #if EKA2L1_PLATFORM(WEB)
     const eka2l1::webdiag::speed_call_scope timed;
     // No loop that only waits on the clock comes here (webdiag/spin.h).
-    if (eka2l1::webdiag::spin.other_call()) {
+    if (eka2l1::webdiag::spin.other_call(eka2l1::webdiag::SPIN_LEFT_BY_EXCEPTION | (static_cast<std::uint32_t>(type) & 0xFFFF))) {
         core->stop();
     }
 #endif
@@ -209,7 +209,7 @@ void ARMul_State::RaiseHook(const std::uint32_t addr) {
         // are told apart by the hooked address, in a table of their own.
         const eka2l1::webdiag::speed_system_call_scope timed(addr, eka2l1::webdiag::speed_hooks);
         // Nor here: a hook may do anything.
-        if (eka2l1::webdiag::spin.other_call()) {
+        if (eka2l1::webdiag::spin.other_call(eka2l1::webdiag::SPIN_LEFT_BY_HOOK)) {
             core->stop();
         }
 #endif

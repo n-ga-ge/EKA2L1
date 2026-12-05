@@ -1418,21 +1418,49 @@ namespace eka2l1::hle {
     }
 
 #if EKA2L1_PLATFORM(WEB)
-    // The system calls a thread may make in a loop on the clock without the
-    // loop counting as work (webdiag/spin.h): the clocks themselves, and
-    // those that only hand the thread its own data. Looked up by name once
-    // for each number.
-    static std::uint8_t spin_kinds[2][256]; // 0: not looked at yet, 1: quiet, 2: any other
+    // The system calls a thread may make in a loop without the loop counting
+    // as work (webdiag/spin.h). Looked up by name once for each number. Every
+    // one of them is listed with all it does, because the proof that a loop
+    // changes nothing has to cover it:
+    //
+    //   time_now, tick_count, ntick_count, fast_counter
+    //       the clocks: an answer each, and time_now stores the time and
+    //       its offset into the guest's memory, which the watch is told
+    //   utc_offset, dll_tls, dll_tls_v91, heap, trap_handler,
+    //   active_scheduler, thread_request_count
+    //       hand out what the kernel keeps for the thread and change nothing
+    //   wait_for_any_request
+    //       takes one of the thread's completed requests, when there is one
+    //       (when there is none the thread sleeps: the call says so itself
+    //       and counts as any other)
+    //   thread_request_complete_eka1, request_signal
+    //       complete a request of the calling thread: one more to take, and
+    //       the first stores the result and clears the caller's pointer in
+    //       the guest's memory, which the watch is told (for another thread
+    //       the call says so and counts as any other)
+    //   push_trap_frame, pop_trap_frame
+    //       the thread's newest trap frame changes, and the push stores two
+    //       words in the frame, which the watch is told
+    //   clear_inactivity_time, get_inactivity_time
+    //       the moment the user last did something, which only the second
+    //       hands out, in whole seconds: its answer is followed, and a rest
+    //       ends before it could change (kernel_system::inactivity_changes_at)
+    //
+    // The requests not yet taken and the newest trap frame are part of the
+    // state a proof compares (spin_context::kernel).
+    static std::uint8_t spin_kinds[4][256]; // 0: not looked at yet, 1: quiet, 2: any other
 
     static bool spin_quiet(const std::uint32_t number, const std::string &name) {
-        if (number & ~0x008000FFU) {
+        if (number & ~0x00C000FFU) {
             return false;
         }
 
-        std::uint8_t &kind = spin_kinds[(number >> 23) & 1][number & 0xFF];
+        std::uint8_t &kind = spin_kinds[(number >> 22) & 3][number & 0xFF];
         if (!kind) {
             static constexpr std::string_view QUIET[] = { "time_now", "tick_count", "ntick_count", "fast_counter", "utc_offset",
-                "dll_tls", "dll_tls_v91" };
+                "dll_tls", "dll_tls_v91", "heap", "trap_handler", "active_scheduler", "thread_request_count", "wait_for_any_request",
+                "thread_request_complete_eka1", "request_signal", "push_trap_frame", "pop_trap_frame", "clear_inactivity_time",
+                "get_inactivity_time" };
             kind = 2;
             for (const std::string_view quiet : QUIET) {
                 if (name == quiet) {
@@ -1480,7 +1508,7 @@ namespace eka2l1::hle {
         }
 
 #if EKA2L1_PLATFORM(WEB)
-        if (!spin_quiet(svcnum, func.name) && webdiag::spin.other_call()) {
+        if (!spin_quiet(svcnum, func.name) && webdiag::spin.other_call(svcnum)) {
             // A proof that the thread only waits was under way: over.
             kern_->prepare_reschedule();
         }

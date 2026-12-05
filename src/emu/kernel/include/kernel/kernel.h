@@ -898,6 +898,10 @@ namespace eka2l1 {
         }
 
 #if EKA2L1_PLATFORM(WEB)
+        /// The kernel's time at which get_inactivity_time's answer next
+        /// changes when nothing resets it before (webdiag/spin.h).
+        std::uint64_t inactivity_changes_at();
+
         /// The current thread seems to read a clock in a loop and nothing
         /// else (webdiag/spin.h): when it is the only thread ready to run,
         /// the processor is stopped and watches its stores from its next

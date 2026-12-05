@@ -83,7 +83,7 @@ namespace eka2l1::arm {
         }
         const bool watched = state_->store_watch;
         if (watched) {
-            static constexpr std::uint32_t WATCHED_RUN_MOST = 1 << 15;
+            static constexpr std::uint32_t WATCHED_RUN_MOST = 1 << 13;
             state_->NumInstrsToExecute = (std::min)(instruction_count, WATCHED_RUN_MOST);
             state_->mem_cache_ = &watch_cache_;
 #if EKA2L1_DYNCOM_WASMJIT

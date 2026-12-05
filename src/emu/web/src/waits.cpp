@@ -45,7 +45,14 @@
 //                  the proven ones took, and those not completed by reason:
 //                  `stored`, a store changed memory; `noReturn`, the
 //                  processor's state did not come round; `touched`, another
-//                  thread used the kernel; `clockMoved`; `leftLoop`; and
+//                  thread used the kernel; `clockMoved`; `leftLoop`, with
+//                  `lastLeftBy`, what ended the last such proof: a system
+//                  call's number, or from 0xF0000000 one of SPIN_LEFT_BY
+//                  in webdiag/spin.h (an exception, a hook, a wait with no
+//                  request there, another thread's request completed, a
+//                  time slice with more in it than readings, and then
+//                  `lastLeftSlice` has that slice's `instructions`,
+//                  `readings` and whether it had an `otherCall`); and
 //                  `lastStored`, of the last proof that failed as `stored`:
 //                  the `address` of the first word left changed (0: not
 //                  known), what it held (`was`) and holds (`now`), and the
@@ -54,7 +61,9 @@
 //                  at its last reading, `where` the state first differed
 //                  from the one kept (0 to 15 a register, 16 the flags, 17
 //                  to 80 a floating-point register, 81 their status, 82
-//                  the thread's word), what was there `now` and what was
+//                  the thread's word, 83 the thread's completed requests
+//                  not yet taken, 84 its newest trap frame), what was there
+//                  `now` and what was
 //                  `kept`, the `readings` and time `slices` it had taken,
 //                  and the `reader`),
 //                  `notAlone` and `stepUnknown` (proofs and rests not taken
@@ -66,7 +75,9 @@
 //                  slice before was not all readings, `otherThreadOrClock`),
 //                  `readingSlices` (time slices with readings and no other
 //                  call: `count`, their `readings` and `instructions`), and
-//                  for each clock (`time`, `tick`, `ntick`, `fast`) the
+//                  for each clock (`time`, `tick`, `ntick`, `fast`, and
+//                  `none`: a loop through the active scheduler that reads
+//                  no clock and is marked by its rounds) the
 //                  `readings` that could be a turn of a waiting loop and the
 //                  guest's time that went into such loops (`loopMs`)
 //   commands       for each kind of command that returns something
@@ -174,6 +185,12 @@ namespace eka2l1::web {
                 { "readings", static_cast<double>(spin.no_return_readings.load(std::memory_order_relaxed)) },
                 { "slices", static_cast<double>(spin.no_return_slices.load(std::memory_order_relaxed)) },
                 { "reader", static_cast<double>(spin.no_return_reader.load(std::memory_order_relaxed)) },
+            }));
+            spin_proofs.emplace("lastLeftBy", static_cast<double>(spin.left_by.load(std::memory_order_relaxed)));
+            spin_proofs.emplace("lastLeftSlice", control::json({
+                { "instructions", static_cast<double>(spin.left_slice_instructions.load(std::memory_order_relaxed)) },
+                { "readings", static_cast<double>(spin.left_slice_readings.load(std::memory_order_relaxed) & 0x7FFFFFFFU) },
+                { "otherCall", (spin.left_slice_readings.load(std::memory_order_relaxed) & 0x80000000U) != 0 },
             }));
             spin_proofs.emplace("lastStored", control::json({
                 { "address", static_cast<double>(spin.stored_address.load(std::memory_order_relaxed)) },
