@@ -551,9 +551,12 @@ namespace eka2l1::webdiag {
         /// address, what it held and holds; `state(context)`, its whole
         /// state.
         /// The answer says what the kernel does next (spin_step).
-        /// `time_us` is the kernel's time, for a loop that reads no clock.
-        template <typename W, typename S, typename C>
-        spin_step reading(const spin_clock which, const void *reader, const std::uint64_t now_answer, const std::uint64_t unit_us, const std::uint64_t time_us,
+        /// `time_us()` gives the kernel's time, for a loop that reads no
+        /// clock: asked only for a round that counts (it is a reading of the
+        /// host's clock, and a game may go round its scheduler hundreds of
+        /// thousands of times a second).
+        template <typename T, typename W, typename S, typename C>
+        spin_step reading(const spin_clock which, const void *reader, const std::uint64_t now_answer, const std::uint64_t unit_us, T &&time_us,
             W &&watching, S &&stored, C &&state) {
             // A round through the active scheduler marks a turn only in a
             // loop that reads no clock; in one that does it is a call like
@@ -582,7 +585,7 @@ namespace eka2l1::webdiag {
             thread = reader;
             clock = which;
             answer = now_answer;
-            answer_us = (which == spin_clock_none) ? time_us : (now_answer * unit_us);
+            answer_us = (which == spin_clock_none) ? time_us() : (now_answer * unit_us);
             in_loop = true;
 
             if (!could) {
