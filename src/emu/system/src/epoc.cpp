@@ -822,7 +822,7 @@ namespace eka2l1 {
             webdiag::slow.ran();
             // A thread that only reads the clock in a loop rests until the
             // clock moves (webdiag/spin.h). No lock of the kernel is held.
-            webdiag::spin.slice_ran(cpu->get_num_instruction_executed(), to_run);
+            webdiag::spin.slice_ran(cpu->get_num_instruction_executed());
             // Before a rest it is proven that the loop changes nothing: the
             // processor watches its stores for a turn of it.
             if (const bool watch = webdiag::spin.wants_watch(); watch != cpu->watching_stores()) {

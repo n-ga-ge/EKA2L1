@@ -376,7 +376,6 @@ namespace eka2l1::webdiag {
         double rest_step_ms = 0.0; ///< The step the rest under way ends before.
         bool rest_idle = false; ///< ... or it ends before no step: the loop reads no clock.
 
-        std::uint64_t slice_carried = 0; ///< Instructions of slices before this one that were too short to hold a reading.
         std::uint32_t rounds_since_clock = SPIN_ROUNDS_WITHOUT_CLOCK; ///< Rounds through the active scheduler since a clock was read.
         std::uint64_t side_answers[SPIN_SIDE_COUNT]{}; ///< The last answer of each thing that changes with time.
         bool side_known[SPIN_SIDE_COUNT]{};
@@ -520,27 +519,13 @@ namespace eka2l1::webdiag {
 
         /// A time slice of the thread `runner` ended after `instructions`:
         /// was it nothing but readings of a clock?
-        void slice_ran(const std::uint64_t instructions, const void *runner = nullptr) {
+        void slice_ran(const std::uint64_t instructions) {
             if ((slice_readings != 0) && !slice_other) {
                 reading_slices.store(reading_slices.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 reading_slice_readings.store(reading_slice_readings.load(std::memory_order_relaxed) + slice_readings, std::memory_order_relaxed);
                 reading_slice_instructions.store(reading_slice_instructions.load(std::memory_order_relaxed) + instructions, std::memory_order_relaxed);
             }
-            if ((slice_readings == 0) && !slice_other && ((runner == nullptr) || (runner == thread))
-                && (slice_carried + instructions <= SPIN_MAX_BETWEEN)) {
-                // Too short a slice of the reading thread for one turn of a
-                // loop, the rest of its time after the processor was
-                // stopped for a proof for instance: it says nothing of the
-                // loop. Its instructions count with the next slice's.
-                slice_carried += instructions;
-                apart = true;
-                if ((phase != phase_idle) && (++proof_slices > SPIN_PROOF_SLICES)) {
-                    fail(proof_stored ? spin_fail_stored : spin_fail_no_return, answer_us);
-                }
-                return;
-            }
-            tight = (slice_readings != 0) && !slice_other && (slice_carried + instructions <= slice_readings * SPIN_MAX_BETWEEN + SPIN_SLICE_SLACK);
-            slice_carried = 0;
+            tight = (slice_readings != 0) && !slice_other && (instructions <= slice_readings * SPIN_MAX_BETWEEN + SPIN_SLICE_SLACK);
             if (!tight && (phase != phase_idle)) {
                 // The proof ends at the next reading: what the slice was.
                 left_slice_instructions.store(static_cast<std::uint32_t>(instructions), std::memory_order_relaxed);
