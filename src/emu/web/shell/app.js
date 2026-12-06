@@ -2286,7 +2286,11 @@ async function main() {
       console.info(`inet: the game tries ${proto} ${host}:${port}${served ? '' : ' (nothing answers there)'}`);
     };
   }
-  page.input = new Input((scancode, down) => { if (!page.paused) emu.key(scancode, down); });
+  // No game in front (page.app is null from a restart until the game is up
+  // again: for an N-Gage 2.0 game the N-Gage application is in front for
+  // about ten seconds then, and an OK there opens its Store): a key going down
+  // is dropped; one coming up still goes through, so that nothing stays held.
+  page.input = new Input((scancode, down) => { if (!page.paused && (page.app || !down)) emu.key(scancode, down); });
   page.input.attachKeyboard();
   page.input.attachButtons(document.body);
   page.input.attachDpad($('dpad'));
