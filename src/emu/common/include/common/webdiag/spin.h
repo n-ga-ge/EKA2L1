@@ -103,22 +103,43 @@ namespace eka2l1::webdiag {
         spin_clock_tick, ///< The tick count, sixty-four a second.
         spin_clock_ntick, ///< The nanokernel's tick count.
         spin_clock_fast, ///< The fast counter.
+        spin_clock_none, ///< No clock at all: a round through the active scheduler that takes a request it completed itself.
         SPIN_CLOCK_COUNT
     };
 
-    inline constexpr const char *SPIN_CLOCK_NAMES[SPIN_CLOCK_COUNT] = { "time", "tick", "ntick", "fast" };
+    inline constexpr const char *SPIN_CLOCK_NAMES[SPIN_CLOCK_COUNT] = { "time", "tick", "ntick", "fast", "none" };
+
+    /// Other things a loop can ask that change with time, each with one
+    /// answer the loop has seen last.
+    enum spin_side : std::uint32_t {
+        spin_side_inactivity, ///< The seconds since the user last did something.
+        SPIN_SIDE_COUNT
+    };
 
     /// Readings with the same answer before a loop is looked at.
     inline constexpr std::uint32_t SPIN_SAME = 4;
     /// Instructions the guest may run for each reading of a loop, counted
     /// over a time slice, and what a slice may run before its first and
-    /// after its last one.
+    /// after its last one. The loops that wait run 60 to 960. More lets
+    /// proofs begin in a game's work, where some read the time every few
+    /// thousand instructions (Open C games, 5 December 2026: at 4,000 Metal
+    /// Gear Solid Mobile, Resident Evil: Degeneration and The Sims 3 lost
+    /// most of their rests): those proofs fail, and after a failure no loop
+    /// of the thread is tried for a while, the one that waits included.
     inline constexpr std::uint64_t SPIN_MAX_BETWEEN = 1000;
     inline constexpr std::uint64_t SPIN_SLICE_SLACK = 1000;
     /// A proof is given up when the processor's state has not come round
     /// after this many readings, or this many time slices.
     inline constexpr std::uint32_t SPIN_PROOF_READINGS = 64;
     inline constexpr std::uint32_t SPIN_PROOF_SLICES = 4;
+    /// A round through the active scheduler marks the turns of a loop only
+    /// when this many of them went by without a reading of a clock: a loop
+    /// that reads one is marked by its readings.
+    inline constexpr std::uint32_t SPIN_ROUNDS_WITHOUT_CLOCK = 8;
+    /// The longest rest of a loop that reads no clock, in milliseconds: it
+    /// ends when another thread uses the kernel, and is looked at again
+    /// this often all the same.
+    inline constexpr double SPIN_IDLE_MOST_MS = 50.0;
     /// How long, on the loop's own clock, a loop that failed its proof is
     /// left alone: at first, and at most.
     inline constexpr std::uint64_t SPIN_RETRY_START_US = 50000;
@@ -168,6 +189,16 @@ namespace eka2l1::webdiag {
 
     inline constexpr const char *SPIN_FAIL_NAMES[SPIN_FAIL_COUNT] = { "stored", "noReturn", "touched", "clockMoved", "leftLoop" };
 
+    /// What made a proof fail as `left`, where it was no system call with a
+    /// number of its own (numbers of system calls stay below these).
+    inline constexpr std::uint32_t SPIN_LEFT_BY_UNNAMED = 0xF0000000; ///< Not said.
+    inline constexpr std::uint32_t SPIN_LEFT_BY_EXCEPTION = 0xF1000000; ///< An exception of the processor; its kind in the low bits.
+    inline constexpr std::uint32_t SPIN_LEFT_BY_HOOK = 0xF2000000; ///< A hook on the guest's code.
+    inline constexpr std::uint32_t SPIN_LEFT_BY_WAIT = 0xF3000000; ///< The thread waited for a request and none was there.
+    inline constexpr std::uint32_t SPIN_LEFT_BY_OTHERS_REQUEST = 0xF4000000; ///< It completed a request of another thread.
+    inline constexpr std::uint32_t SPIN_LEFT_BY_SLICE = 0xF5000000; ///< A time slice with more in it than readings.
+    inline constexpr std::uint32_t SPIN_LEFT_BY_READER = 0xF6000000; ///< Another thread or another clock read.
+
     /// The whole state of the guest's processor, as a context switch keeps
     /// it: the registers with the program counter, the flags, the
     /// floating-point registers and their status, the thread's own word.
@@ -177,15 +208,20 @@ namespace eka2l1::webdiag {
         std::array<std::uint32_t, 64> floating{};
         std::uint32_t floating_status = 0;
         std::uint32_t thread_word = 0;
+        /// And what the kernel keeps for the thread that the calls allowed
+        /// in a loop can change: the requests completed and not yet taken,
+        /// and its newest trap frame.
+        std::array<std::uint32_t, 2> kernel{};
 
         bool operator==(const spin_context &other) const {
             return (registers == other.registers) && (flags == other.flags) && (floating == other.floating)
-                && (floating_status == other.floating_status) && (thread_word == other.thread_word);
+                && (floating_status == other.floating_status) && (thread_word == other.thread_word) && (kernel == other.kernel);
         }
 
         /// Where this state first differs from `other`: 0 to 15 a register,
         /// 16 the flags, 17 to 80 a floating-point register, 81 their
-        /// status, 82 the thread's word; with what each holds there.
+        /// status, 82 the thread's word, 83 the requests not yet taken, 84
+        /// the trap frame; with what each holds there.
         std::uint32_t first_difference(const spin_context &other, std::uint32_t &here, std::uint32_t &there) const {
             for (std::uint32_t i = 0; i < 16; i++) {
                 if (registers[i] != other.registers[i]) {
@@ -206,9 +242,20 @@ namespace eka2l1::webdiag {
                     return 17 + i;
                 }
             }
-            here = (floating_status != other.floating_status) ? floating_status : thread_word;
-            there = (floating_status != other.floating_status) ? other.floating_status : other.thread_word;
-            return (floating_status != other.floating_status) ? 81 : 82;
+            if (floating_status != other.floating_status) {
+                here = floating_status;
+                there = other.floating_status;
+                return 81;
+            }
+            if (thread_word != other.thread_word) {
+                here = thread_word;
+                there = other.thread_word;
+                return 82;
+            }
+            const std::uint32_t which = (kernel[0] != other.kernel[0]) ? 0 : 1;
+            here = kernel[which];
+            there = other.kernel[which];
+            return 83 + which;
         }
     };
 
@@ -256,6 +303,13 @@ namespace eka2l1::webdiag {
         std::atomic<std::uint32_t> stored_was{ 0 };
         std::atomic<std::uint32_t> stored_now{ 0 };
         std::atomic<std::uint32_t> stored_reader{ 0 };
+        /// What ended the last proof that failed as `left`: a system call's
+        /// number, or one of SPIN_LEFT_BY.
+        std::atomic<std::uint32_t> left_by{ 0 };
+        /// Of the last time slice of a proof that was more than readings:
+        /// its instructions, and its readings (the top bit: another call).
+        std::atomic<std::uint32_t> left_slice_instructions{ 0 };
+        std::atomic<std::uint32_t> left_slice_readings{ 0 };
         // The last proof in which the processor's state did not come round:
         // at its last reading, where the state first differed from the one
         // kept (spin_context::first_difference), what it was and what the
@@ -320,6 +374,15 @@ namespace eka2l1::webdiag {
         std::uint32_t hold = 0; ///< Readings to let pass before a rest is thought of again.
         double rest_until_ms = 0.0;
         double rest_step_ms = 0.0; ///< The step the rest under way ends before.
+        bool rest_idle = false; ///< ... or it ends before no step: the loop reads no clock.
+
+        std::uint32_t rounds_since_clock = SPIN_ROUNDS_WITHOUT_CLOCK; ///< Rounds through the active scheduler since a clock was read.
+        std::uint64_t side_answers[SPIN_SIDE_COUNT]{}; ///< The last answer of each thing that changes with time.
+        bool side_known[SPIN_SIDE_COUNT]{};
+        /// A rest must be over before this (the kernel's time in
+        /// microseconds; 0: no such moment): then an answer changes that the
+        /// loop, or another thread, may ask for and no clock's step tells of.
+        std::uint64_t rest_before_us = 0;
 
         std::uint32_t judged = 0; ///< Rests since the last judgement, those found late and those that overran.
         std::uint32_t judged_late = 0;
@@ -430,23 +493,32 @@ namespace eka2l1::webdiag {
             return phase != phase_idle;
         }
 
+        /// Whether the loop looked at now reads no clock and goes round its
+        /// active scheduler: then the calls of a round are allowed in it
+        /// (spin_quiet in kernel/src/libmanager.cpp). In a loop on a clock
+        /// they end it as any other call does.
+        bool round_loop() const {
+            return in_loop && (clock == spin_clock_none);
+        }
+
         /// A system call that is no clock and tells the thread something, a
         /// hook or a fault. True when that ended a proof: the caller stops
         /// the processor if it can, so that it stops watching (it stops by
         /// the end of the time slice anyway).
-        bool other_call() {
+        bool other_call(const std::uint32_t by = SPIN_LEFT_BY_UNNAMED) {
             other = true;
             slice_other = true;
             proven = false;
             if (phase != phase_idle) {
+                left_by.store(by, std::memory_order_relaxed);
                 fail(spin_fail_left, 0);
                 return true;
             }
             return false;
         }
 
-        /// A time slice ended after `instructions`: was it nothing but
-        /// readings of a clock?
+        /// A time slice of the thread `runner` ended after `instructions`:
+        /// was it nothing but readings of a clock?
         void slice_ran(const std::uint64_t instructions) {
             if ((slice_readings != 0) && !slice_other) {
                 reading_slices.store(reading_slices.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -454,6 +526,11 @@ namespace eka2l1::webdiag {
                 reading_slice_instructions.store(reading_slice_instructions.load(std::memory_order_relaxed) + instructions, std::memory_order_relaxed);
             }
             tight = (slice_readings != 0) && !slice_other && (instructions <= slice_readings * SPIN_MAX_BETWEEN + SPIN_SLICE_SLACK);
+            if (!tight && (phase != phase_idle)) {
+                // The proof ends at the next reading: what the slice was.
+                left_slice_instructions.store(static_cast<std::uint32_t>(instructions), std::memory_order_relaxed);
+                left_slice_readings.store(slice_readings | (slice_other ? 0x80000000U : 0), std::memory_order_relaxed);
+            }
             slice_readings = 0;
             slice_other = false;
             apart = true;
@@ -474,12 +551,29 @@ namespace eka2l1::webdiag {
         /// address, what it held and holds; `state(context)`, its whole
         /// state.
         /// The answer says what the kernel does next (spin_step).
-        template <typename W, typename S, typename C>
-        spin_step reading(const spin_clock which, const void *reader, const std::uint64_t now_answer, const std::uint64_t unit_us, W &&watching, S &&stored,
-            C &&state) {
+        /// `time_us()` gives the kernel's time, for a loop that reads no
+        /// clock: asked only for a round that counts (it is a reading of the
+        /// host's clock, and a game may go round its scheduler hundreds of
+        /// thousands of times a second).
+        template <typename T, typename W, typename S, typename C>
+        spin_step reading(const spin_clock which, const void *reader, const std::uint64_t now_answer, const std::uint64_t unit_us, T &&time_us,
+            W &&watching, S &&stored, C &&state) {
+            // A round through the active scheduler marks a turn only in a
+            // loop that reads no clock; in one that does it is a call like
+            // any other that is allowed there.
+            if (which == spin_clock_none) {
+                if (rounds_since_clock < SPIN_ROUNDS_WITHOUT_CLOCK) {
+                    rounds_since_clock++;
+                    return spin_step_none;
+                }
+            } else {
+                rounds_since_clock = 0;
+            }
+
             const bool could = in_loop && tight && !other && (reader == thread) && (which == clock);
             const bool was_quiet = in_loop && !other;
             const std::uint64_t before = answer;
+            const std::uint64_t before_us = answer_us;
             // Whether the reading before was made a moment ago, at full
             // speed: only then does a changed answer say when the clock
             // stepped.
@@ -491,7 +585,7 @@ namespace eka2l1::webdiag {
             thread = reader;
             clock = which;
             answer = now_answer;
-            answer_us = now_answer * unit_us;
+            answer_us = (which == spin_clock_none) ? time_us() : (now_answer * unit_us);
             in_loop = true;
 
             if (!could) {
@@ -499,6 +593,7 @@ namespace eka2l1::webdiag {
                 why.store(why.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 const bool proving_was = (phase != phase_idle);
                 if (proving_was) {
+                    left_by.store(!was_quiet ? SPIN_LEFT_BY_UNNAMED : !tight ? SPIN_LEFT_BY_SLICE : SPIN_LEFT_BY_READER, std::memory_order_relaxed);
                     fail(spin_fail_left, answer_us);
                 }
                 proven = false;
@@ -510,6 +605,11 @@ namespace eka2l1::webdiag {
             }
 
             readings[which].store(readings[which].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            if ((which == spin_clock_none) && (answer_us > before_us) && (answer_us - before_us <= 1000000)) {
+                // No answer of a clock says how long such a loop went on:
+                // the kernel's time from one round to the next does.
+                spun_us[which].store(spun_us[which].load(std::memory_order_relaxed) + (answer_us - before_us), std::memory_order_relaxed);
+            }
 
             if (now_answer != before) {
                 // The clock moved: what was proven was proven for the answer
@@ -538,6 +638,7 @@ namespace eka2l1::webdiag {
                 // is in the middle of anything.
                 state(kept);
                 stored(true, nullptr);
+                rest_before_us = 0;
                 touched.store(false, std::memory_order_release);
                 phase = phase_proving;
                 proof_readings = 0;
@@ -622,18 +723,46 @@ namespace eka2l1::webdiag {
 
             // No proof for a rest that cannot be taken: the clock's step
             // must be known (the thread spins through the next one and
-            // sees it), and the host trusted to wake the thread on time.
-            if (!step_known) {
-                step_unknown.store(step_unknown.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-                hold = 64;
-                return spin_step_none;
-            }
-            if (fine_ms() < distrust_until_ms) {
-                hold = 1024;
-                return spin_step_none;
+            // sees it), and the host trusted to wake the thread on time. A
+            // loop that reads no clock waits for no step.
+            if (which != spin_clock_none) {
+                if (!step_known) {
+                    step_unknown.store(step_unknown.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                    hold = 64;
+                    return spin_step_none;
+                }
+                if (fine_ms() < distrust_until_ms) {
+                    hold = 1024;
+                    return spin_step_none;
+                }
             }
 
             return spin_step_prove;
+        }
+
+        /// Something else that changes with time gave the thread `value`
+        /// (spin_side). A new answer is a new input: nothing is proven for
+        /// it. True when that ended a proof under way (the caller stops the
+        /// processor).
+        bool side(const spin_side which, const std::uint64_t value) {
+            if (side_known[which] && (side_answers[which] == value)) {
+                return false;
+            }
+            side_known[which] = true;
+            side_answers[which] = value;
+            proven = false;
+            if (phase != phase_idle) {
+                fail(spin_fail_moved, answer_us);
+                return true;
+            }
+            set_alert();
+            return false;
+        }
+
+        /// An answer that no clock's step tells of changes at `until_us` of
+        /// the kernel's time: a rest ends before.
+        void rest_before(const std::uint64_t until_us) {
+            rest_before_us = until_us;
         }
 
         /// The thread is alone and its loop shall be proven: the caller
@@ -657,7 +786,10 @@ namespace eka2l1::webdiag {
         /// Works out the rest for a thread that is alone, when the answer of
         /// its clock changes once the page's clock has gone `to_change_us`
         /// further (0: at its next step). False when there is none to take.
+        /// (A loop on a clock that asks for the idle seconds is no loop to
+        /// the rule: those calls end it, so nothing here waits for them.)
         bool plan(const std::uint64_t to_change_us) {
+            rest_idle = false;
             if (!step_known) {
                 step_unknown.store(step_unknown.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 hold = 64;
@@ -692,6 +824,25 @@ namespace eka2l1::webdiag {
 
             rest_until_ms = at - guard_ms;
             rest_step_ms = at;
+            return true;
+        }
+
+        /// Works out the rest for a thread that is alone in a loop that reads
+        /// no clock: until another thread uses the kernel, SPIN_IDLE_MOST_MS
+        /// at a time.
+        bool plan_idle(const std::uint64_t now_us) {
+            double most = SPIN_IDLE_MOST_MS;
+            if (rest_before_us) {
+                if (rest_before_us <= now_us + 2 * SPIN_STEP_US) {
+                    hold = 64;
+                    return false;
+                }
+                const double left = static_cast<double>(rest_before_us - now_us - SPIN_STEP_US) / 1000.0;
+                most = (left < most) ? left : most;
+            }
+            rest_idle = true;
+            rest_until_ms = fine_ms() + most;
+            rest_step_ms = rest_until_ms;
             return true;
         }
 
@@ -809,7 +960,7 @@ namespace eka2l1::webdiag {
 
                 // How the host kept the time: a rest that ended by itself
                 // after its step held the guest up by that much.
-                const double over_ms = (why == spin_end_time) ? (to - rest_step_ms) : 0.0;
+                const double over_ms = ((why == spin_end_time) && !rest_idle) ? (to - rest_step_ms) : 0.0;
                 if (over_ms > 0.0) {
                     const std::uint64_t over = static_cast<std::uint64_t>(over_ms * 1000.0);
                     if (over > late_us_most.load(std::memory_order_relaxed)) {
@@ -819,7 +970,9 @@ namespace eka2l1::webdiag {
                         judged_over++;
                     }
                 }
-                if ((over_ms > SPIN_OVER_ONCE_MS) || (judged_over >= SPIN_OVER_MOST) || (judged_late >= SPIN_LATE_MOST)) {
+                if (rest_idle) {
+                    // No step was waited for: the host is not judged.
+                } else if ((over_ms > SPIN_OVER_ONCE_MS) || (judged_over >= SPIN_OVER_MOST) || (judged_late >= SPIN_LATE_MOST)) {
                     distrust(to);
                 } else if (++judged >= SPIN_JUDGED) {
                     if (!judged_late && !judged_over) {
@@ -830,10 +983,11 @@ namespace eka2l1::webdiag {
             }
 
             // After a rest that ran its time the thread spins up to the
-            // step; after one that was cut short it may rest again.
-            woke = true;
+            // step; after one that was cut short it may rest again, and so
+            // may a loop that waits for no step.
+            woke = !rest_idle;
             woke_in_time = (why == spin_end_time);
-            hold = woke_in_time ? ~0U : 32;
+            hold = rest_idle ? 0 : (woke_in_time ? ~0U : 32);
             ended[why].fetch_add(1, std::memory_order_relaxed);
             pending.store(false, std::memory_order_release);
             set_alert();

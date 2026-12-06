@@ -669,14 +669,33 @@ namespace eka2l1 {
         prepare_reschedule();
     }
 
+    std::uint64_t kernel_system::inactivity_changes_at() {
+        const std::uint64_t now = timing_->microseconds();
+        if (!inactivity_starts_ || (inactivity_starts_ > now)) {
+            return now;
+        }
+        const std::uint64_t second = common::microsecs_per_sec;
+        return now + (second - (now - inactivity_starts_) % second);
+    }
+
     void kernel_system::rest_spinning_thread(const webdiag::spin_clock clock) {
         if (!thr_sch_->alone(crr_thread())) {
             webdiag::spin.not_alone();
             return;
         }
 
-        // How far the page's clock has to go until the answer changes.
         const std::uint64_t now = timing_->microseconds();
+
+        if (clock == webdiag::spin_clock_none) {
+            // The loop reads no clock: it rests until something happens.
+            if (webdiag::spin.plan_idle(now)) {
+                webdiag::spin.ask();
+                prepare_reschedule();
+            }
+            return;
+        }
+
+        // How far the page's clock has to go until the answer changes.
         std::uint64_t period = 0;
 
         switch (clock) {

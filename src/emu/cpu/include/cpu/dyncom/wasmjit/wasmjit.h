@@ -187,6 +187,31 @@ namespace eka2l1::arm::wasmjit {
         // short too (standin::routine::short_one), as it did until the
         // fifth round, instead of running the routine's own code.
         bool short_standins = false;
+        // A routine the stand-ins' table marks as written out
+        // (standin::routine::written_out: the ARM runtime's division) is
+        // done by code of the function's own where the function would call
+        // its stand-in: a divide instruction and what the routine leaves
+        // beside the quotient, without the call. Like standin_returns it
+        // needs direct_steps and the registers in the state.
+        bool written_out = true;
+        // An experiment of the sixth round that gained two percent at most,
+        // inside the noise, and is off (a setting for tests; the
+        // differential test runs it): a shift by a register whose carry
+        // nobody asks for as a 32-bit shift and a select (six machine
+        // instructions) instead of the 64-bit form that keeps the bit that
+        // falls out (ten or eleven).
+        bool short_shifts = false;
+        // An instruction on the carry (HS or LO) that works on registers
+        // alone and sets no flags is compiled without a branch: its result
+        // is worked out whatever the condition, and a select keeps the
+        // register's own value where the condition does not hold. Those
+        // are the steps of a division by shifting and subtracting, which
+        // no branch predictor foresees. `select_lone`, with
+        // `select_conditions` on: every condition, not only those two (a
+        // setting for tests: slower where conditional instructions are
+        // clamps). Without `select_conditions` it does nothing.
+        bool select_conditions = true;
+        bool select_lone = false;
         bool count_exits = false; // count, per instruction kind, what sends compiled code back
         // For reading generated code. `names`: a module names its functions
         // after the guest address they start at ("j_<address>", an odd
@@ -301,7 +326,7 @@ namespace eka2l1::arm::wasmjit {
     std::size_t kept_module(std::uint32_t module, std::uint8_t *out, std::size_t most);
 
     // Entries of exit_counts(): the interpreter's decoder indices, then these.
-    constexpr std::size_t EXIT_SLOTS = 330;
+    constexpr std::size_t EXIT_SLOTS = 332;
     const std::uint32_t *exit_counts();
 
     // Slots of exit_counts() beyond the decoder's indices.
@@ -327,7 +352,8 @@ namespace eka2l1::arm::wasmjit {
         MIX_STANDIN = 325, // stand-ins called from compiled code
         MIX_MARK = 326, // not a count: the word settings::names stores a block's key to
         MIX_STANDIN_BACK = 327, // stand-ins after which compiled code went on at the caller inside the function
-        MIX_LOOP = 328 // of MIX_SELF: turns of a block's own loop (settings::self_loops)
+        MIX_LOOP = 328, // of MIX_SELF: turns of a block's own loop (settings::self_loops)
+        MIX_WRITTEN_OUT = 329 // routines done by code written out in place of their stand-in's call
     };
 
     // settings::count_blocks: the blocks that ran, those with the most

@@ -195,6 +195,9 @@ namespace eka2l1::arm::wasmjit {
         void i32_store(const std::uint32_t offset, const std::uint32_t align = 2) {
             mem(0x36, align, offset);
         }
+        void i64_store(const std::uint32_t offset, const std::uint32_t align = 3) {
+            mem(0x37, align, offset);
+        }
         void i32_store8(const std::uint32_t offset) {
             mem(0x3A, 0, offset);
         }
@@ -233,6 +236,8 @@ namespace eka2l1::arm::wasmjit {
             I32_ADD = 0x6A,
             I32_SUB = 0x6B,
             I32_MUL = 0x6C,
+            I32_DIV_U = 0x6E,
+            I32_REM_U = 0x70,
             I32_AND = 0x71,
             I32_OR = 0x72,
             I32_XOR = 0x73,

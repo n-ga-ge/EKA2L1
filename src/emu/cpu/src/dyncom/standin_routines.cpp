@@ -276,7 +276,7 @@ namespace eka2l1::arm::standin {
         /// lowest bit, and r12 with what the last step compared: half of what
         /// was left of the dividend before the last two steps, less the
         /// divisor. A division by zero is the routine's own business.
-        std::uint32_t rvct_idivmod(ARMul_State *cpu, std::uint32_t) {
+        std::uint32_t rvct_divide(ARMul_State *cpu, const bool unsigned_entry) {
             const std::uint32_t n = cpu->Reg[0];
             const std::uint32_t d = cpu->Reg[1];
 
@@ -284,9 +284,9 @@ namespace eka2l1::arm::standin {
                 return 0;
             }
 
-            const bool with_signs = ((n | d) & 0x80000000U) != 0;
-            const bool n_negative = (n & 0x80000000U) != 0;
-            const bool d_negative = (d & 0x80000000U) != 0;
+            const bool with_signs = !unsigned_entry && (((n | d) & 0x80000000U) != 0);
+            const bool n_negative = with_signs && ((n & 0x80000000U) != 0);
+            const bool d_negative = with_signs && ((d & 0x80000000U) != 0);
             const std::uint32_t dividend = n_negative ? (0 - n) : n;
             const std::uint32_t divisor = d_negative ? (0 - d) : d;
             const std::uint32_t quotient = dividend / divisor;
@@ -299,8 +299,22 @@ namespace eka2l1::arm::standin {
 
             std::uint32_t count = 0;
             bool long_way = true;
+            bool shifted = false;
 
-            if (!with_signs) {
+            if (unsigned_entry) {
+                // Three instructions, then the short ways' last three or
+                // seven steps, or two more and the long way.
+                if ((dividend >> 4) < divisor) {
+                    count = 16;
+                    long_way = false;
+                } else if ((dividend >> 8) < divisor) {
+                    count = 30;
+                    long_way = false;
+                } else {
+                    count = 7;
+                    shifted = true;
+                }
+            } else if (!with_signs) {
                 if ((dividend >> 1) < divisor) {
                     count = 9;
                     long_way = false;
@@ -312,6 +326,7 @@ namespace eka2l1::arm::standin {
                     long_way = false;
                 } else {
                     count = 11;
+                    shifted = true;
                 }
             } else if ((dividend >> 4) < divisor) {
                 // The long way's end with two steps of a round and no shift.
@@ -321,9 +336,10 @@ namespace eka2l1::arm::standin {
                 count = 39;
             } else {
                 count = 10;
+                shifted = true;
             }
 
-            if (count == 10 || count == 11) {
+            if (shifted) {
                 // The shifts: four instructions for each of the first two,
                 // eight for the third and the fourth together. No shift
                 // overflows: the divisor was at most the dividend's top 24
@@ -353,12 +369,12 @@ namespace eka2l1::arm::standin {
             subs(cpu, before_one, divisor);
 
             if (long_way) {
-                const bool differ = with_signs && (n_negative != d_negative);
+                const bool differ = n_negative != d_negative;
                 cpu->Reg[3] = differ ? 0xFFFFFFFFU : 0;
                 set_nz(cpu, cpu->Reg[3]);
-                cpu->CFlag = (with_signs && n_negative) ? 1 : 0;
+                cpu->CFlag = n_negative ? 1 : 0;
                 cpu->Reg[0] = differ ? (0 - quotient) : quotient;
-                cpu->Reg[1] = (with_signs && n_negative) ? (0 - remainder) : remainder;
+                cpu->Reg[1] = n_negative ? (0 - remainder) : remainder;
             } else {
                 cpu->Reg[0] = quotient;
                 cpu->Reg[1] = remainder;
@@ -366,6 +382,18 @@ namespace eka2l1::arm::standin {
 
             branch_exchange(cpu, cpu->Reg[14]);
             return count;
+        }
+
+        std::uint32_t rvct_idivmod(ARMul_State *cpu, std::uint32_t) {
+            return rvct_divide(cpu, false);
+        }
+
+        /// The unsigned division of the same library: an entry of its own
+        /// behind the signed routine, three instructions that go on in that
+        /// routine's code as operands that are both positive do, without the
+        /// way for quotients under 2 and for operands of any size.
+        std::uint32_t rvct_uidivmod(ARMul_State *cpu, std::uint32_t) {
+            return rvct_divide(cpu, true);
         }
 
         // ---------------------------------------------------------------
@@ -892,7 +920,18 @@ namespace eka2l1::arm::standin {
         // Wherever it is: up to the branch for a division by zero, which
         // differs from copy to copy, and from behind it to the end.
         { "arm runtime: signed division with remainder", 0, 0xE190C001, false, rvct_idivmod,
-            { { 0, 0xE8, 0x88384FAEAD0336ADULL }, { 0xEC, 0x78, 0x04EE77DD2F89F170ULL } }, {} },
+            { { 0, 0xE8, 0x88384FAEAD0336ADULL }, { 0xEC, 0x78, 0x04EE77DD2F89F170ULL } }, {}, false, WRITTEN_OUT_ARM_DIVISION },
+        // The unsigned entry, where the firmware has one behind a copy of the
+        // signed routine: 0x174 bytes behind its first instruction in one
+        // copy, 0x164 in another (the third copy has none). Its three
+        // branches into the routine differ with that, so each has its hash;
+        // the routine's own code is checked as above.
+        { "arm runtime: unsigned division with remainder", 0, 0xE071C220, false, rvct_uidivmod,
+            { { 0, 0x1C, 0x270302ACFDD97012ULL }, { -0x174, 0xE8, 0x88384FAEAD0336ADULL }, { -0x174 + 0xEC, 0x78, 0x04EE77DD2F89F170ULL } },
+            {}, false, WRITTEN_OUT_ARM_UDIVISION },
+        { "arm runtime: unsigned division with remainder, another copy", 0, 0xE071C220, false, rvct_uidivmod,
+            { { 0, 0x1C, 0x03CE99613ED1D946ULL }, { -0x164, 0xE8, 0x88384FAEAD0336ADULL }, { -0x164 + 0xEC, 0x78, 0x04EE77DD2F89F170ULL } },
+            {}, false, WRITTEN_OUT_ARM_UDIVISION },
         { "ngibackbuffer: a line of 16-bit pixels to 32 bits", 0, 0xE5903000, false, ngi_line_565_to_888,
             { { 0, 80, 0x0F5F320BA776E6C6ULL } }, {} },
         // Nineteen and twelve instructions: compiled code runs them itself.
