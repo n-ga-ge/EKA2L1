@@ -120,8 +120,13 @@ namespace eka2l1::webdiag {
     inline constexpr std::uint32_t SPIN_SAME = 4;
     /// Instructions the guest may run for each reading of a loop, counted
     /// over a time slice, and what a slice may run before its first and
-    /// after its last one.
-    inline constexpr std::uint64_t SPIN_MAX_BETWEEN = 4000;
+    /// after its last one. The loops that wait run 60 to 960. More lets
+    /// proofs begin in a game's work, where some read the time every few
+    /// thousand instructions (Open C games, 5 December 2026: at 4,000 Metal
+    /// Gear Solid Mobile, Resident Evil: Degeneration and The Sims 3 lost
+    /// most of their rests): those proofs fail, and after a failure no loop
+    /// of the thread is tried for a while, the one that waits included.
+    inline constexpr std::uint64_t SPIN_MAX_BETWEEN = 1000;
     inline constexpr std::uint64_t SPIN_SLICE_SLACK = 1000;
     /// A proof is given up when the processor's state has not come round
     /// after this many readings, or this many time slices.
@@ -489,6 +494,14 @@ namespace eka2l1::webdiag {
             return phase != phase_idle;
         }
 
+        /// Whether the loop looked at now reads no clock and goes round its
+        /// active scheduler: then the calls of a round are allowed in it
+        /// (spin_quiet in kernel/src/libmanager.cpp). In a loop on a clock
+        /// they end it as any other call does.
+        bool round_loop() const {
+            return in_loop && (clock == spin_clock_none);
+        }
+
         /// A system call that is no clock and tells the thread something, a
         /// hook or a fault. True when that ended a proof: the caller stops
         /// the processor if it can, so that it stops watching (it stops by
@@ -784,22 +797,11 @@ namespace eka2l1::webdiag {
 
         /// Works out the rest for a thread that is alone, when the answer of
         /// its clock changes once the page's clock has gone `to_change_us`
-        /// further (0: at its next step). `now_us` is the kernel's time.
-        /// False when there is none to take.
-        bool plan(std::uint64_t to_change_us, const std::uint64_t now_us) {
+        /// further (0: at its next step). False when there is none to take.
+        /// (A loop on a clock that asks for the idle seconds is no loop to
+        /// the rule: those calls end it, so nothing here waits for them.)
+        bool plan(const std::uint64_t to_change_us) {
             rest_idle = false;
-            if (rest_before_us) {
-                // The rest ends a step of the clock before that moment.
-                if (rest_before_us <= now_us + 2 * SPIN_STEP_US) {
-                    hold = 64;
-                    return false;
-                }
-                const std::uint64_t most = rest_before_us - now_us - SPIN_STEP_US;
-                if ((to_change_us == 0) ? (most < SPIN_STEP_US) : (to_change_us > most)) {
-                    to_change_us = most;
-                }
-            }
-
             if (!step_known) {
                 step_unknown.store(step_unknown.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 hold = 64;

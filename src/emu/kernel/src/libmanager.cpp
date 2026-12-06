@@ -1421,13 +1421,23 @@ namespace eka2l1::hle {
     // The system calls a thread may make in a loop without the loop counting
     // as work (webdiag/spin.h). Looked up by name once for each number. Every
     // one of them is listed with all it does, because the proof that a loop
-    // changes nothing has to cover it:
+    // changes nothing has to cover it.
+    //
+    // In any loop:
     //
     //   time_now, tick_count, ntick_count, fast_counter
     //       the clocks: an answer each, and time_now stores the time and
     //       its offset into the guest's memory, which the watch is told
-    //   utc_offset, dll_tls, dll_tls_v91, heap, trap_handler,
-    //   active_scheduler, thread_request_count
+    //   utc_offset, dll_tls, dll_tls_v91
+    //       hand out what the kernel keeps for the thread and change nothing
+    //
+    // Only in a loop that reads no clock and goes round its active scheduler
+    // (spin_state::round_loop): in a loop on a clock they end it as any other
+    // call does, because a game's work between two readings of the time
+    // makes them as well (Open C games: their proofs failed as work, and the
+    // pause after a failed proof cost the real wait its rests).
+    //
+    //   heap, trap_handler, active_scheduler, thread_request_count
     //       hand out what the kernel keeps for the thread and change nothing
     //   wait_for_any_request
     //       takes one of the thread's completed requests, when there is one
@@ -1448,7 +1458,7 @@ namespace eka2l1::hle {
     //
     // The requests not yet taken and the newest trap frame are part of the
     // state a proof compares (spin_context::kernel).
-    static std::uint8_t spin_kinds[4][256]; // 0: not looked at yet, 1: quiet, 2: any other
+    static std::uint8_t spin_kinds[4][256]; // 0: not looked at yet, 1: quiet, 3: quiet in a loop of rounds, 2: any other
 
     static bool spin_quiet(const std::uint32_t number, const std::string &name) {
         if (number & ~0x00C000FFU) {
@@ -1458,18 +1468,24 @@ namespace eka2l1::hle {
         std::uint8_t &kind = spin_kinds[(number >> 22) & 3][number & 0xFF];
         if (!kind) {
             static constexpr std::string_view QUIET[] = { "time_now", "tick_count", "ntick_count", "fast_counter", "utc_offset",
-                "dll_tls", "dll_tls_v91", "heap", "trap_handler", "active_scheduler", "thread_request_count", "wait_for_any_request",
-                "thread_request_complete_eka1", "request_signal", "push_trap_frame", "pop_trap_frame", "clear_inactivity_time",
-                "get_inactivity_time" };
+                "dll_tls", "dll_tls_v91" };
+            static constexpr std::string_view QUIET_IN_ROUNDS[] = { "heap", "trap_handler", "active_scheduler", "thread_request_count",
+                "wait_for_any_request", "thread_request_complete_eka1", "request_signal", "push_trap_frame", "pop_trap_frame",
+                "clear_inactivity_time", "get_inactivity_time" };
             kind = 2;
             for (const std::string_view quiet : QUIET) {
                 if (name == quiet) {
                     kind = 1;
                 }
             }
+            for (const std::string_view quiet : QUIET_IN_ROUNDS) {
+                if (name == quiet) {
+                    kind = 3;
+                }
+            }
         }
 
-        return kind == 1;
+        return (kind == 1) || ((kind == 3) && webdiag::spin.round_loop());
     }
 #endif
 

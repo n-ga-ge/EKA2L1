@@ -720,7 +720,7 @@ namespace eka2l1 {
         const std::uint64_t at = (clock == webdiag::spin_clock_time) ? (base_time_ + now) : now;
         const std::uint64_t to_change = period ? (period - (at % period)) : 0;
 
-        if (webdiag::spin.plan(to_change, now)) {
+        if (webdiag::spin.plan(to_change)) {
             webdiag::spin.ask();
             prepare_reschedule();
         }
