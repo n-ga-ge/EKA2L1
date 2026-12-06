@@ -64,12 +64,20 @@ namespace eka2l1::epoc {
     /// and what the rule then asks for: a proof that the loop changes
     /// nothing, for which the processor watches its stores, or the rest.
     /// `answer` is what the guest is given, counted in units of `unit_us`
-    /// microseconds.
+    /// microseconds. A round through the active scheduler that finds a
+    /// request waiting is told the same way, as a reading of no clock
+    /// (spin_clock_none): it marks the turns of a loop that reads none.
     static void spin_reading(kernel_system *kern, const webdiag::spin_clock clock, const std::uint64_t answer, const std::uint64_t unit_us) {
         arm::core *cpu = kern->get_cpu();
+        kernel::thread *thread = kern->crr_thread();
 
+        // The kernel's time is only wanted for a round that counts, which
+        // has no answer of its own: asked for at every reading, it is a
+        // second reading of the host's clock (a loop on the time turned 3
+        // to 4% fewer times a second, and Glimmerati, 430,000 rounds a
+        // second, 8% fewer; 6 December 2026).
         const webdiag::spin_step step = webdiag::spin.reading(
-            clock, kern->crr_thread(), answer, unit_us,
+            clock, thread, answer, unit_us, [kern] { return kern->get_ntimer()->microseconds(); },
             [cpu] { return cpu->watching_stores(); },
             [cpu](const bool again, std::uint32_t *where) {
                 arm::core::changed_word first;
@@ -81,7 +89,7 @@ namespace eka2l1::epoc {
                 }
                 return changed;
             },
-            [cpu](webdiag::spin_context &state) {
+            [cpu, thread](webdiag::spin_context &state) {
                 arm::core::thread_context context;
                 cpu->save_context(context);
                 state.registers = context.cpu_registers;
@@ -89,6 +97,9 @@ namespace eka2l1::epoc {
                 state.floating = context.fpu_registers;
                 state.floating_status = context.fpscr;
                 state.thread_word = context.uprw;
+                // What the calls allowed in a loop change in the kernel
+                // (the list is at spin_quiet in libmanager.cpp).
+                state.kernel = { static_cast<std::uint32_t>(thread->request_count()), thread->trap_frame_top() };
             });
 
         switch (step) {
@@ -1979,6 +1990,16 @@ namespace eka2l1::epoc {
     }
 
     BRIDGE_FUNC(void, wait_for_any_request) {
+#if EKA2L1_PLATFORM(WEB)
+        // With a request waiting the thread takes it and goes on: a round
+        // through its active scheduler, which may be all a loop does
+        // (webdiag/spin.h). With none it sleeps, and that is no loop.
+        if (kern->crr_thread()->request_count() > 0) {
+            spin_reading(kern, webdiag::spin_clock_none, 0, 0);
+        } else if (webdiag::spin.other_call(webdiag::SPIN_LEFT_BY_WAIT)) {
+            kern->prepare_reschedule();
+        }
+#endif
         kern->crr_thread()->wait_for_any_request();
     }
 
@@ -3050,10 +3071,25 @@ namespace eka2l1::epoc {
     /*********************/
     BRIDGE_FUNC(void, clear_inactivity_time) {
         kern->reset_inactivity_time();
+#if EKA2L1_PLATFORM(WEB)
+        // A thread that rests in a loop (webdiag/spin.h) would have reset
+        // this again and again: the rest ends before anyone could be told
+        // another number of seconds than without it.
+        webdiag::spin.rest_before(kern->inactivity_changes_at());
+#endif
     }
 
     BRIDGE_FUNC(std::uint32_t, get_inactivity_time) {
-        return kern->inactivity_time();
+        const std::uint32_t seconds = kern->inactivity_time();
+#if EKA2L1_PLATFORM(WEB)
+        // An answer that changes with time, by the second: a new one ends
+        // what was proven of a loop, and a rest ends before the next.
+        if (webdiag::spin.side(webdiag::spin_side_inactivity, seconds)) {
+            kern->prepare_reschedule();
+        }
+        webdiag::spin.rest_before(kern->inactivity_changes_at());
+#endif
+        return seconds;
     }
 
     BRIDGE_FUNC(std::int32_t, timer_create) {
@@ -5610,6 +5646,14 @@ namespace eka2l1::epoc {
     }
 
     BRIDGE_FUNC(address, push_trap_frame, eka2l1::ptr<kernel::trap> new_trap_frame) {
+#if EKA2L1_PLATFORM(WEB)
+        // The two words the kernel stores in the frame are watched like the
+        // guest's own stores while a loop is proven (webdiag/spin.h).
+        if (arm::core *cpu = kern->get_cpu(); cpu->watching_stores()) {
+            cpu->note_store(new_trap_frame.ptr_address() + offsetof(kernel::trap, next_), sizeof(address));
+            cpu->note_store(new_trap_frame.ptr_address() + offsetof(kernel::trap, trap_handler_), sizeof(address));
+        }
+#endif
         return kern->crr_thread()->push_trap_frame(new_trap_frame.ptr_address());
     }
 
@@ -5731,6 +5775,21 @@ namespace eka2l1::epoc {
             LOG_ERROR(KERNEL, "Status for request complete is null!");
             return;
         }
+
+#if EKA2L1_PLATFORM(WEB)
+        // A thread that completes a request of its own may be going round
+        // its active scheduler and nothing else (webdiag/spin.h): the two
+        // stores below are then watched like the guest's own. A request of
+        // another thread is that thread's business, and no such loop.
+        if (thr != kern->crr_thread()) {
+            if (webdiag::spin.other_call(webdiag::SPIN_LEFT_BY_OTHERS_REQUEST)) {
+                kern->prepare_reschedule();
+            }
+        } else if (arm::core *cpu = kern->get_cpu(); cpu->watching_stores()) {
+            cpu->note_store(*sts_addr + offsetof(epoc::request_status, status), sizeof(sts->status));
+            cpu->note_store(cpu->get_reg(0), sizeof(address));
+        }
+#endif
 
         sts->set(code, true);
         *sts_addr = 0; // Empty out the address as the behavior in the document.
