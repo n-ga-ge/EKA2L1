@@ -615,6 +615,21 @@ namespace eka2l1::arm::wasmjit {
                 bool reads;
                 bool writes;
                 u32 local; // the host address of base + lo, or 0 when the accesses must each ask
+                bool hoisted = false; // looked up at the block's start (settings::group_copies)
+            };
+
+            // What a block's code knows of the state at a point, for
+            // compiling the rest of the block a second time from there
+            // (settings::group_copies). Unlike a snapshot it leaves the code
+            // and what the region as a whole reads and sets alone.
+            struct copy_point {
+                known_regs known;
+                flag_state fs;
+                u32 blk_loaded;
+                u32 blk_def;
+                u32 blk_dirty;
+                u32 acc_bases;
+                int in_cond;
             };
 
             struct snapshot {
@@ -662,6 +677,7 @@ namespace eka2l1::arm::wasmjit {
             flag_state fs_;
             u32 regs_read_ = 0; // registers whose value at entry the code may read
             u32 regs_written_ = 0; // registers the code may write: stored at the exit
+            int copy_ = 0; // settings::group_copies: 0 one copy, 1 the copy with plain loads and stores, 2 the copy without the groups
             u32 acc_bases_ = 0; // registers an access of this block went through, unchanged since
             std::vector<std::pair<u32, u32>> standin_spans_; // code the stand-ins called in front of blocks rely on
             bool has_standin_ = false; // a stand-in is called: it wants every register in the state
@@ -698,6 +714,7 @@ namespace eka2l1::arm::wasmjit {
             void flush_regs(bool keep);
             bool self_loop(const block &b, u32 &touched, u32 &written);
             void gen_block_code(block &b);
+            void gen_block_insts(block &b);
             void store_tflag_const(u32 v);
             void store_tflag_bit0(u32 local);
 
@@ -1120,6 +1137,7 @@ namespace eka2l1::arm::wasmjit {
             }
             const u32 page = 1U << at_.page_bits;
             const u32 span_most = std::min<u32>(std::max<u32>(limits_.group_span, 8), page / 2);
+            const u32 copied_most = std::min<u32>(std::max<u32>(limits_.copied_span, 8), page / 2);
 
             struct candidate {
                 int k;
@@ -1128,6 +1146,7 @@ namespace eka2l1::arm::wasmjit {
                 std::int32_t offset;
                 u32 size;
                 bool write;
+                bool cond; // made on a condition
             };
             std::vector<candidate> found;
             u32 epoch[16] = {};
@@ -1137,6 +1156,7 @@ namespace eka2l1::arm::wasmjit {
                 if (simple_access(d, m.rn, m.offset, m.size, m.write)) {
                     m.k = static_cast<int>(k);
                     m.epoch = epoch[m.rn];
+                    m.cond = !thumb_ && (d.w >> 28) < 14;
                     found.push_back(m);
                 }
                 // After the access: a load into its own base reads the old one.
@@ -1167,12 +1187,34 @@ namespace eka2l1::arm::wasmjit {
             while (from < found.size()) {
                 // As many as fit the span, from the lowest offset up.
                 const candidate &lowest = found[from];
-                std::int64_t end = static_cast<std::int64_t>(lowest.offset) + lowest.size;
-                std::size_t to = from + 1;
-                while (to < found.size() && found[to].rn == lowest.rn && found[to].epoch == lowest.epoch
-                    && static_cast<std::int64_t>(found[to].offset) + found[to].size - lowest.offset <= span_most) {
-                    end = std::max<std::int64_t>(end, static_cast<std::int64_t>(found[to].offset) + found[to].size);
-                    to++;
+                std::int64_t end = 0;
+                const auto run = [&](const u32 most) {
+                    end = static_cast<std::int64_t>(lowest.offset) + lowest.size;
+                    std::size_t to = from + 1;
+                    while (to < found.size() && found[to].rn == lowest.rn && found[to].epoch == lowest.epoch
+                        && static_cast<std::int64_t>(found[to].offset) + found[to].size - lowest.offset <= most) {
+                        end = std::max<std::int64_t>(end, static_cast<std::int64_t>(found[to].offset) + found[to].size);
+                        to++;
+                    }
+                    return to;
+                };
+                // settings::group_copies: a group through a register the
+                // block has not written before it is looked up at the
+                // block's start, and may be as wide as settings::copied_span;
+                // but only one of whose accesses is made whenever the block
+                // gets there. One whose accesses are all on a condition may
+                // go through no page at all where they are not made (a null
+                // pointer tested first), and would send the block to its
+                // copy without groups every time; it is looked up in front
+                // of its first access instead, as wide as group_span.
+                const bool copyable = limits_.group_copies && lowest.epoch == 0;
+                std::size_t to = run(copyable ? copied_most : span_most);
+                bool hoisted = false;
+                for (std::size_t i = from; copyable && i < to; i++) {
+                    hoisted = hoisted || !found[i].cond;
+                }
+                if (copyable && !hoisted && copied_most != span_most) {
+                    to = run(span_most);
                 }
                 if (to - from >= least && groups_.size() < GROUPS_MOST) {
                     access_group g{};
@@ -1181,6 +1223,7 @@ namespace eka2l1::arm::wasmjit {
                     g.lo = static_cast<u32>(lowest.offset);
                     g.span = static_cast<u32>(end - lowest.offset);
                     g.local = L_G0 + static_cast<u32>(groups_.size());
+                    g.hoisted = hoisted;
                     for (std::size_t i = from; i < to; i++) {
                         g.first = std::min(g.first, found[i].k);
                         g.reads = g.reads || !found[i].write;
@@ -2603,7 +2646,19 @@ namespace eka2l1::arm::wasmjit {
 
             // In a group (plan_groups)? Then the group's local has the host
             // address, or 0 and the access finds its page as any other.
-            const int group = static_cast<std::size_t>(k) < group_of_.size() ? group_of_[k] : -1;
+            int group = static_cast<std::size_t>(k) < group_of_.size() ? group_of_[k] : -1;
+            // settings::group_copies: of a group looked up at the block's
+            // start, an access is a plain load or store in the copy that runs
+            // when all those pages were found, and one without a group in
+            // the other copy.
+            bool plain = false;
+            if (group >= 0 && copy_ && groups_[group].hoisted) {
+                if (copy_ == 2) {
+                    group = -1;
+                } else {
+                    plain = true;
+                }
+            }
 
             // The address. R15 as a base reads word-aligned.
             const auto address = [&]() {
@@ -2669,7 +2724,11 @@ namespace eka2l1::arm::wasmjit {
             };
 
             if (load) {
-                if (group >= 0) {
+                if (plain) {
+                    count_exit(MIX_GROUPED);
+                    c.get(groups_[group].local);
+                    load_from(group_delta_[k]);
+                } else if (group >= 0) {
                     const access_group &g = groups_[group];
                     c.get(g.local);
                     c.if_hint(true, T_I32);
@@ -2712,6 +2771,13 @@ namespace eka2l1::arm::wasmjit {
                 return R_OK;
             }
 
+            if (plain) {
+                count_exit(MIX_GROUPED);
+                c.get(groups_[group].local);
+                get_reg(rd, d); // R15: the instruction's address plus two instructions
+                store_to(group_delta_[k]);
+                return R_OK;
+            }
             if (group >= 0) {
                 // A group's accesses write nothing back, so the value can be
                 // read first (R15: the instruction's address plus two
@@ -4235,12 +4301,73 @@ namespace eka2l1::arm::wasmjit {
                 }
             }
 
+            // settings::group_copies: the groups through registers the block
+            // has not written before them are looked up here, at its start,
+            // where their bases already hold what the accesses will use. If
+            // any of their pages was not found (not known yet, the group
+            // runs into the next page, or the page may not be read or
+            // written as the group does), the block runs a copy compiled as
+            // without those groups; otherwise one in which each of their
+            // accesses is a plain load or store. Nothing can take a page
+            // away before the block ends (see gen_group).
+            bool copies = false;
+            if (!b.standin) {
+                for (const access_group &g : groups_) {
+                    copies = copies || g.hoisted;
+                }
+            }
+            if (!copies) {
+                gen_block_insts(b);
+                return;
+            }
+            const dinst &first = insts_[b.first];
+            bool any = false;
+            for (const access_group &g : groups_) {
+                if (!g.hoisted) {
+                    continue;
+                }
+                gen_group(g, first);
+                c.get(g.local);
+                c.o(op::I32_EQZ);
+                if (any) {
+                    c.o(op::I32_OR);
+                }
+                any = true;
+            }
+            const copy_point at{ known_, fs_, blk_loaded_, blk_def_, blk_dirty_, acc_bases_, in_cond_ };
+            c.if_hint(false);
+            {
+                count_exit(MIX_SECOND_COPY);
+                // The rare copy needs no hints of its own: the host takes
+                // everything behind a branch hinted unlikely for rare.
+                const bool hinting = c.hinting;
+                c.hinting = false;
+                copy_ = 2;
+                gen_block_insts(b);
+                c.hinting = hinting;
+            }
+            known_ = at.known;
+            fs_ = at.fs;
+            blk_loaded_ = at.blk_loaded;
+            blk_def_ = at.blk_def;
+            blk_dirty_ = at.blk_dirty;
+            acc_bases_ = at.acc_bases;
+            in_cond_ = at.in_cond;
+            c.else_();
+            copy_ = 1;
+            gen_block_insts(b);
+            copy_ = 0;
+            c.end();
+        }
+
+        // The block's instructions, from the first to where it ends.
+        void compiler::gen_block_insts(block &b) {
             for (std::size_t k = 0; k < b.count; k++) {
                 const dinst &d = insts_[b.first + k];
                 const dinst *prev = k ? &insts_[b.first + k - 1] : nullptr;
 
                 for (const access_group &g : groups_) {
-                    if (g.first == static_cast<int>(k)) {
+                    if (g.first == static_cast<int>(k) && !(copy_ && g.hoisted)) {
                         gen_group(g, d);
                     }
                 }

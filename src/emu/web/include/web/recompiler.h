@@ -53,6 +53,13 @@ namespace eka2l1::web {
     // between its result and the register's own value), "selectLone" (true
     // or 1, with "selectConditions" on: instructions on every other
     // condition are selects as well; alone it changes nothing),
+    // "groupCopies" (false or 0: a block's access groups are each looked up
+    // in front of their first access and every access of a group asks
+    // whether its page was found, instead of the block being compiled twice,
+    // with plain loads and stores where the groups it looks up at its start
+    // found their pages; it takes effect with the next "again" or flush),
+    // "copiedSpan" (8 to 2048, 2048 by default: the most bytes a group looked
+    // up at a block's start may cover; "groupSpan" is the others'),
     // "shortShifts" (true or 1; an experiment that gained nothing and is
     // off: a shift by a register whose carry nobody asks for is done in 32
     // bits with a select, not through 64 bits),
