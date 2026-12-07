@@ -133,11 +133,14 @@ namespace eka2l1::arm::wasmjit {
         // store. Where that check fails (the page is not known yet, or they
         // lie in two pages) each looks its page up as without this.
         // `group_span`: the most bytes such a group may cover; the wider,
-        // the more often it lies in two pages. `group_least`: the fewest
-        // accesses that make a group (the lookup in front costs about what
-        // one access and a half cost alone).
+        // the more often it lies in two pages (then, with group_copies, its
+        // block runs its copy without groups), and the fewer groups a block
+        // keeps addresses of. Half a page: Ducati Moto's frame of 1.2 KB is
+        // one group instead of three. `group_least`: the fewest accesses
+        // that make a group (the lookup in front costs about what one access
+        // and a half cost alone).
         bool access_groups = true;
-        std::uint32_t group_span = 256;
+        std::uint32_t group_span = 2048;
         std::uint32_t group_least = 3;
         // A block whose groups go through registers it has not written
         // before them looks all those groups up at its start, and is
