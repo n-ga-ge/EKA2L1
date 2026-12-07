@@ -139,6 +139,16 @@ namespace eka2l1::arm::wasmjit {
         bool access_groups = true;
         std::uint32_t group_span = 256;
         std::uint32_t group_least = 3;
+        // A block whose groups go through registers it has not written
+        // before them looks all those groups up at its start, and is
+        // compiled twice: once with each of their loads and stores one
+        // plain load or store, which runs when every one of their pages was
+        // found, and once as without those groups, which runs when one was
+        // not. Without this each access of a group first asks whether its
+        // group's page was found: a test and a branch each, and the group's
+        // address kept alive to its last access, often in the host's stack
+        // frame.
+        bool group_copies = true;
         // A load or store of two or four bytes first asks one thing: are
         // the low bits of the page's word and of the address all clear? An
         // address that is a multiple of the access's size cannot run into
@@ -353,7 +363,8 @@ namespace eka2l1::arm::wasmjit {
         MIX_MARK = 326, // not a count: the word settings::names stores a block's key to
         MIX_STANDIN_BACK = 327, // stand-ins after which compiled code went on at the caller inside the function
         MIX_LOOP = 328, // of MIX_SELF: turns of a block's own loop (settings::self_loops)
-        MIX_WRITTEN_OUT = 329 // routines done by code written out in place of their stand-in's call
+        MIX_WRITTEN_OUT = 329, // routines done by code written out in place of their stand-in's call
+        MIX_SECOND_COPY = 330 // blocks that ran their copy without groups, a group's page not found (settings::group_copies)
     };
 
     // settings::count_blocks: the blocks that ran, those with the most
