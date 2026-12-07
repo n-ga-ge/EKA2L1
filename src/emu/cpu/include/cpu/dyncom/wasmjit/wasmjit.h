@@ -133,14 +133,11 @@ namespace eka2l1::arm::wasmjit {
         // store. Where that check fails (the page is not known yet, or they
         // lie in two pages) each looks its page up as without this.
         // `group_span`: the most bytes such a group may cover; the wider,
-        // the more often it lies in two pages (then, with group_copies, its
-        // block runs its copy without groups), and the fewer groups a block
-        // keeps addresses of. Half a page: Ducati Moto's frame of 1.2 KB is
-        // one group instead of three. `group_least`: the fewest accesses
-        // that make a group (the lookup in front costs about what one access
-        // and a half cost alone).
+        // the more often it lies in two pages. `group_least`: the fewest
+        // accesses that make a group (the lookup in front costs about what
+        // one access and a half cost alone).
         bool access_groups = true;
-        std::uint32_t group_span = 2048;
+        std::uint32_t group_span = 256;
         std::uint32_t group_least = 3;
         // A block whose groups go through registers it has not written
         // before them looks all those groups up at its start, and is
@@ -152,6 +149,12 @@ namespace eka2l1::arm::wasmjit {
         // address kept alive to its last access, often in the host's stack
         // frame.
         bool group_copies = true;
+        // The most bytes a group looked up at a block's start may cover. One
+        // that lies in two pages costs a run of the copy without groups, not
+        // a question in front of every access, so it may be wider than
+        // group_span: half a page makes Ducati Moto's stack frame of 1.2 KB
+        // one group instead of three, one lookup and one address kept.
+        std::uint32_t copied_span = 2048;
         // A load or store of two or four bytes first asks one thing: are
         // the low bits of the page's word and of the address all clear? An
         // address that is a multiple of the access's size cannot run into
@@ -357,7 +360,7 @@ namespace eka2l1::arm::wasmjit {
         MIX_FLAGS = 317, // times C and V were worked out because a block ended
         MIX_GROUPED = 318, // single loads and stores that took their page from their group
         MIX_GROUP = 319, // access groups looked up
-        MIX_GROUP_MISS = 320, // loads and stores of a group that had to find their page themselves
+        MIX_GROUP_MISS = 320, // loads and stores of a group that had to find their page themselves (a group looked up in front of its first access)
         MIX_BACK = 321, // branches to an earlier block of the same function (round its loop)
         MIX_SELF = 322, // of them: a block to itself
         MIX_OUT_KNOWN = 323, // times a function was left for an address known when it was compiled

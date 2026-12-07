@@ -108,6 +108,7 @@ namespace eka2l1::web {
                 }
                 take("groupSpan", tune.group_span, 8, 2048);
                 take("groupLeast", tune.group_least, 2, 64);
+                take("copiedSpan", tune.copied_span, 8, 2048);
                 for (const auto &[name, value] : { std::pair<const char *, bool *>{ "names", &tune.names },
                          std::pair<const char *, bool *>{ "keep", &tune.keep_modules },
                          std::pair<const char *, bool *>{ "countBlocks", &tune.count_blocks },
@@ -194,6 +195,7 @@ namespace eka2l1::web {
                 { "accessGroups", tune.access_groups },
                 { "groupSpan", static_cast<double>(tune.group_span) },
                 { "groupLeast", static_cast<double>(tune.group_least) },
+                { "copiedSpan", static_cast<double>(tune.copied_span) },
                 { "alignedTest", tune.aligned_test },
                 { "branchHints", tune.branch_hints },
                 { "directSteps", tune.direct_steps },

@@ -1137,6 +1137,7 @@ namespace eka2l1::arm::wasmjit {
             }
             const u32 page = 1U << at_.page_bits;
             const u32 span_most = std::min<u32>(std::max<u32>(limits_.group_span, 8), page / 2);
+            const u32 copied_most = std::min<u32>(std::max<u32>(limits_.copied_span, 8), page / 2);
 
             struct candidate {
                 int k;
@@ -1145,6 +1146,7 @@ namespace eka2l1::arm::wasmjit {
                 std::int32_t offset;
                 u32 size;
                 bool write;
+                bool cond; // made on a condition
             };
             std::vector<candidate> found;
             u32 epoch[16] = {};
@@ -1154,6 +1156,7 @@ namespace eka2l1::arm::wasmjit {
                 if (simple_access(d, m.rn, m.offset, m.size, m.write)) {
                     m.k = static_cast<int>(k);
                     m.epoch = epoch[m.rn];
+                    m.cond = !thumb_ && (d.w >> 28) < 14;
                     found.push_back(m);
                 }
                 // After the access: a load into its own base reads the old one.
@@ -1184,12 +1187,34 @@ namespace eka2l1::arm::wasmjit {
             while (from < found.size()) {
                 // As many as fit the span, from the lowest offset up.
                 const candidate &lowest = found[from];
-                std::int64_t end = static_cast<std::int64_t>(lowest.offset) + lowest.size;
-                std::size_t to = from + 1;
-                while (to < found.size() && found[to].rn == lowest.rn && found[to].epoch == lowest.epoch
-                    && static_cast<std::int64_t>(found[to].offset) + found[to].size - lowest.offset <= span_most) {
-                    end = std::max<std::int64_t>(end, static_cast<std::int64_t>(found[to].offset) + found[to].size);
-                    to++;
+                std::int64_t end = 0;
+                const auto run = [&](const u32 most) {
+                    end = static_cast<std::int64_t>(lowest.offset) + lowest.size;
+                    std::size_t to = from + 1;
+                    while (to < found.size() && found[to].rn == lowest.rn && found[to].epoch == lowest.epoch
+                        && static_cast<std::int64_t>(found[to].offset) + found[to].size - lowest.offset <= most) {
+                        end = std::max<std::int64_t>(end, static_cast<std::int64_t>(found[to].offset) + found[to].size);
+                        to++;
+                    }
+                    return to;
+                };
+                // settings::group_copies: a group through a register the
+                // block has not written before it is looked up at the
+                // block's start, and may be as wide as settings::copied_span;
+                // but only one of whose accesses is made whenever the block
+                // gets there. One whose accesses are all on a condition may
+                // go through no page at all where they are not made (a null
+                // pointer tested first), and would send the block to its
+                // copy without groups every time; it is looked up in front
+                // of its first access instead, as wide as group_span.
+                const bool copyable = limits_.group_copies && lowest.epoch == 0;
+                std::size_t to = run(copyable ? copied_most : span_most);
+                bool hoisted = false;
+                for (std::size_t i = from; copyable && i < to; i++) {
+                    hoisted = hoisted || !found[i].cond;
+                }
+                if (copyable && !hoisted && copied_most != span_most) {
+                    to = run(span_most);
                 }
                 if (to - from >= least && groups_.size() < GROUPS_MOST) {
                     access_group g{};
@@ -1198,7 +1223,7 @@ namespace eka2l1::arm::wasmjit {
                     g.lo = static_cast<u32>(lowest.offset);
                     g.span = static_cast<u32>(end - lowest.offset);
                     g.local = L_G0 + static_cast<u32>(groups_.size());
-                    g.hoisted = limits_.group_copies && lowest.epoch == 0;
+                    g.hoisted = hoisted;
                     for (std::size_t i = from; i < to; i++) {
                         g.first = std::min(g.first, found[i].k);
                         g.reads = g.reads || !found[i].write;
