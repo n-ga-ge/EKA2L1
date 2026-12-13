@@ -21,6 +21,15 @@
 //                   as old as the suspension)
 //   streamsCutShort streams ended because their source gave less than asked
 //                   for; a clip that simply reached its end counts too
+//   guest           the guest's PCM and MP3 streams (dsp_shared.cpp):
+//     starvedFrames   frames a playing stream filled with silence because the
+//                     game had not written them yet (in the stream's own
+//                     frames)
+//     starvedTurns    mixer turns in which that happened: each is a gap heard
+//                     as a crackle, the game's (or the emulation's) lateness,
+//                     not the browser's
+//     streams         each stream open now: rate, channels, playing, pausing
+//                     and the frames it has played
 //   clips           the audio player's MP3 files (a song a game keeps as a
 //                   file; player_minimp3.cpp):
 //     opened          files and descriptors opened
@@ -58,8 +67,8 @@
 //     gaps            runs of such blocks, which is what is heard as one gap
 //
 // All but rate, attached, capacity, fill, targetMs, sounding, streams,
-// playing and the clips' three times are totals since the page loaded; the
-// worklet's wrap at 2^32. An empty ring while the game is silent is no
+// playing, the guest's streams and the clips' three times are totals since
+// the page loaded; the worklet's wrap at 2^32. An empty ring while the game is silent is no
 // underrun: the worklet looks at `sounding` to tell.
 
 #include <web/diag.h>
@@ -77,6 +86,11 @@ namespace eka2l1::web {
         }
 
         const drivers::web_audio_ring &ring = *driver->ring();
+        control::json::array stream_list;
+        for (const auto &info : driver->describe_streams()) {
+            stream_list.push_back(control::json({ { "rate", info.rate }, { "channels", static_cast<std::uint32_t>(info.channels) },
+                { "playing", info.playing }, { "pausing", info.pausing }, { "frames", static_cast<double>(info.frames_played) } }));
+        }
         const webdiag::audio_counters &counters = webdiag::audio;
         const auto ms = [](const std::atomic<std::uint64_t> &us) {
             return static_cast<double>(us.load(std::memory_order_relaxed)) / 1000.0;
@@ -98,6 +112,11 @@ namespace eka2l1::web {
             { "streams", counters.streams.load(std::memory_order_relaxed) },
             { "playing", counters.streams_playing.load(std::memory_order_relaxed) },
             { "streamsCutShort", total(counters.streams_cut_short) },
+            { "guest", control::json({
+                           { "starvedFrames", total(counters.starved_frames) },
+                           { "starvedTurns", total(counters.starved_turns) },
+                           { "streams", control::json(stream_list) },
+                       }) },
             { "clips", control::json({
                            { "opened", total(counters.clips_opened) },
                            { "refused", total(counters.clips_refused) },

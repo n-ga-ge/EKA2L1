@@ -45,6 +45,19 @@ namespace eka2l1::webdiag {
         // (stream_web.cpp). A clip that reached its end counts as well.
         std::atomic<std::uint64_t> streams_cut_short{ 0 };
 
+        // The guest's PCM and MP3 streams (drivers/audio/backend/dsp_shared.cpp):
+        // frames a playing stream had to fill with silence because the guest had
+        // not written them yet, and the mixer turns in which that happened. Each
+        // such turn is a gap heard as a crackle, and it is the emulation's
+        // doing (the game answered late), not the browser's.
+        std::atomic<std::uint64_t> starved_frames{ 0 };
+        std::atomic<std::uint64_t> starved_turns{ 0 };
+
+        void starved(const std::uint64_t frames) {
+            starved_frames.fetch_add(frames, std::memory_order_relaxed);
+            starved_turns.fetch_add(1, std::memory_order_relaxed);
+        }
+
         // The audio player's MP3 files (drivers/audio/backend/minimp3/
         // player_minimp3.cpp): sources it opened, and sources it refused
         // because they hold no MP3 (the guest is told "not supported").

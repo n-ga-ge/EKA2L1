@@ -38,6 +38,10 @@ namespace eka2l1::drivers {
     protected:
         static constexpr std::size_t RING_BUFFER_MAX_SAMPLE_COUNT = 0x20000;
 
+        // The least sound kept queued ahead of the device on the web: what a phone's
+        // sound device holds of the client's buffers (low_water_mark_samples()).
+        static constexpr std::size_t DEVICE_QUEUE_MS = 100;
+
         drivers::audio_driver *aud_;
         std::unique_ptr<drivers::audio_output_stream> stream_;
 
