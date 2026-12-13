@@ -1138,6 +1138,12 @@ namespace eka2l1::arm::wasmjit {
             const u32 page = 1U << at_.page_bits;
             const u32 span_most = std::min<u32>(std::max<u32>(limits_.group_span, 8), page / 2);
             const u32 copied_most = std::min<u32>(std::max<u32>(limits_.copied_span, 8), page / 2);
+            // A block with a stand-in in front of it is not compiled twice
+            // (gen_block_code), so none of its groups is looked up at its
+            // start and none is wider than group_span: a group as wide as
+            // copied_span that asks in front of every access lies in two
+            // pages too often for that.
+            const bool two_copies = limits_.group_copies && standin_at(b.pc) < 0;
 
             struct candidate {
                 int k;
@@ -1207,7 +1213,7 @@ namespace eka2l1::arm::wasmjit {
                 // pointer tested first), and would send the block to its
                 // copy without groups every time; it is looked up in front
                 // of its first access instead, as wide as group_span.
-                const bool copyable = limits_.group_copies && lowest.epoch == 0;
+                const bool copyable = two_copies && lowest.epoch == 0;
                 std::size_t to = run(copyable ? copied_most : span_most);
                 bool hoisted = false;
                 for (std::size_t i = from; copyable && i < to; i++) {
@@ -4309,12 +4315,17 @@ namespace eka2l1::arm::wasmjit {
             // written as the group does), the block runs a copy compiled as
             // without those groups; otherwise one in which each of their
             // accesses is a plain load or store. Nothing can take a page
-            // away before the block ends (see gen_group).
+            // away before the block ends (see gen_group). The misses are
+            // one test together, so with several such groups the copy for a
+            // miss drops them all, also those whose pages were found.
+            // Keeping those (each access asking its own group there) was
+            // tried and left out: in four games a block ran this copy once
+            // in 450 to 23,000 group lookups, and a kept group served 6
+            // accesses in 100,000 at most. A block with a stand-in in front
+            // of it has no such group (plan_groups).
             bool copies = false;
-            if (!b.standin) {
-                for (const access_group &g : groups_) {
-                    copies = copies || g.hoisted;
-                }
+            for (const access_group &g : groups_) {
+                copies = copies || g.hoisted;
             }
             if (!copies) {
                 gen_block_insts(b);
