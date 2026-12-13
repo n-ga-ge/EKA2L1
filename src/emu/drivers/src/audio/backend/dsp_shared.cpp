@@ -19,7 +19,12 @@
 
 #include <common/algorithm.h>
 #include <common/log.h>
+#include <common/platform.h>
 #include <drivers/audio/backend/dsp_shared.h>
+
+#if EKA2L1_PLATFORM(WEB)
+#include <common/webdiag/audio.h>
+#endif
 
 namespace eka2l1::drivers {
     dsp_output_stream_shared::dsp_output_stream_shared(drivers::audio_driver *aud)
@@ -172,7 +177,19 @@ namespace eka2l1::drivers {
         const std::size_t guest_buffer = common::min<std::size_t>(
             last_write_samples_.load(std::memory_order_relaxed), half_second);
 
+#if EKA2L1_PLATFORM(WEB)
+        // A phone's sound device keeps several of the client's buffers queued, so a
+        // client writing small ones (Age of Empires III: 10 ms at 8 kHz) has as long as
+        // that queue lasts to answer. One of its buffers or four mixer turns (about
+        // 20 ms) is too little for a game that answers between two of its frames:
+        // whenever a frame takes longer, as it does on a slow device, the stream runs
+        // dry, dozens of times a second, which is heard as crackling.
+        const std::size_t device_queue = static_cast<std::size_t>(freq_) * common::max<std::size_t>(channels_, 1)
+            * DEVICE_QUEUE_MS / 1000;
+        return common::max(common::max(hardware_low, guest_buffer), device_queue);
+#else
         return common::max(hardware_low, guest_buffer);
+#endif
     }
 
     bool dsp_output_stream_shared::internal_decode_running_out() {
@@ -230,6 +247,9 @@ namespace eka2l1::drivers {
         frame_wrote += frame_to_wrote;
 
         if (frame_wrote < frame_count) {
+#if EKA2L1_PLATFORM(WEB)
+            if (!virtual_stop && samples_copied_.load(std::memory_order_relaxed)) webdiag::audio.starved(frame_count - frame_wrote); // played before and not stopped: the guest is late
+#endif
             std::memset(&buffer[frame_wrote * channels_], 0, (frame_count - frame_wrote) * channels_ * sizeof(std::int16_t));
         }
 

@@ -203,6 +203,16 @@ namespace eka2l1::drivers {
         }
     }
 
+    std::vector<web_audio_driver::stream_info> web_audio_driver::describe_streams() {
+        std::lock_guard<std::recursive_mutex> guard(streams_lock_);
+        std::vector<stream_info> infos;
+        for (web_audio_output_stream *stream : streams_) {
+            infos.push_back({ stream->get_sample_rate(), stream->get_channels(), stream->playing_.load(std::memory_order_relaxed),
+                stream->pausing_.load(std::memory_order_relaxed), stream->frames_played_.load(std::memory_order_relaxed) });
+        }
+        return infos;
+    }
+
     std::unique_ptr<audio_output_stream> web_audio_driver::new_output_stream(const std::uint32_t sample_rate,
         const std::uint8_t channels, data_callback callback) {
         return std::make_unique<web_audio_output_stream>(this, sample_rate, channels, std::move(callback));

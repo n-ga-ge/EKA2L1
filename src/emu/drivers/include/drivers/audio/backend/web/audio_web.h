@@ -102,5 +102,16 @@ namespace eka2l1::drivers {
         web_audio_ring *ring() {
             return &ring_;
         }
+
+        // For the diagnostics: each open stream's format and state.
+        struct stream_info {
+            std::uint32_t rate;
+            std::uint8_t channels;
+            bool playing;
+            bool pausing;
+            std::uint64_t frames_played;
+        };
+
+        std::vector<stream_info> describe_streams();
     };
 }
