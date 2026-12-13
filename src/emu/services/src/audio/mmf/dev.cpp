@@ -641,6 +641,12 @@ namespace eka2l1 {
 
         conf_ = settings->conf_;
 
+        // The channels are flags (EMMFMono 1, EMMFStereo 2), and a client that starts
+        // from Capabilities() may pass both: FIFA 09 sets 3 and writes stereo, which
+        // played one and a half times too fast as three channels. A device plays
+        // stereo when the stereo flag is set.
+        conf_.channels_ = (conf_.channels_ & 2) ? 2 : 1;
+
         const std::uint32_t freq = freq_enum_to_number(static_cast<epoc::mmf_sample_rate>(conf_.rate_));
 
         conf_.buffer_size_ = static_cast<std::int32_t>(recommended_buffer_size(freq, conf_.channels_));
