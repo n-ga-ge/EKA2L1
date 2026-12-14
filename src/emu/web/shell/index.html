@@ -21,9 +21,9 @@
   </header>
 
   <main id="console">
-    <div class="pad pad-left touch-only" aria-label="Direction controls">
+    <div class="pad pad-left touch-only" role="group" aria-label="Direction controls">
       <button type="button" class="key soft" data-key="lsk" aria-label="Left soft key">◧</button>
-      <div id="dpad" class="dpad" aria-label="Direction pad"><span></span></div>
+      <div id="dpad" class="dpad" role="group" aria-label="Direction pad"><span></span></div>
       <div class="pad-row">
         <button type="button" class="key round primary" data-key="ok">OK</button>
         <button type="button" class="key round" data-key="clear">C</button>
@@ -56,9 +56,9 @@
       </form>
     </div>
 
-    <div class="pad pad-right touch-only" aria-label="Keypad">
+    <div class="pad pad-right touch-only" role="group" aria-label="Keypad">
       <button type="button" class="key soft" data-key="rsk" aria-label="Right soft key">◨</button>
-      <div id="game-keys" class="pad-row phone-only" aria-label="Game keys">
+      <div id="game-keys" class="pad-row phone-only" role="group" aria-label="Game keys">
         <button type="button" class="key round" data-key="a" aria-label="Game key A"><b>A</b><small></small></button>
         <button type="button" class="key round" data-key="b" aria-label="Game key B"><b>B</b><small></small></button>
       </div>
@@ -73,8 +73,8 @@
 
   <p id="help" class="desktop-only"></p>
 
-  <dialog id="menu">
-    <h2>Menu</h2>
+  <dialog id="menu" aria-labelledby="menu-title">
+    <h2 id="menu-title">Menu</h2>
     <div class="menu-grid">
       <button type="button" id="m-restart" disabled>Restart game</button>
       <button type="button" id="m-mute" disabled>Mute</button>
@@ -94,8 +94,8 @@
     <form method="dialog"><button type="submit">Close</button></form>
   </dialog>
 
-  <dialog id="controls">
-    <h2>Controls</h2>
+  <dialog id="controls" aria-labelledby="controls-title">
+    <h2 id="controls-title">Controls</h2>
     <label class="row">Layout
       <select id="profile-select"></select>
     </label>
@@ -111,8 +111,8 @@
     </form>
   </dialog>
 
-  <dialog id="display">
-    <h2>Display</h2>
+  <dialog id="display" aria-labelledby="display-title">
+    <h2 id="display-title">Display</h2>
     <label class="row">Scaling
       <select id="filter-select"></select>
     </label>
@@ -145,8 +145,8 @@
     <form method="dialog"><button type="submit">Close</button></form>
   </dialog>
 
-  <dialog id="saves">
-    <h2>Saves</h2>
+  <dialog id="saves" aria-labelledby="saves-title">
+    <h2 id="saves-title">Saves</h2>
     <p class="hint">Games keep their saves and settings in the phone's memory under <code>C:\System\Apps</code>. Export downloads all of it as a .zip; import puts a .zip back and replaces files with the same name.</p>
     <div class="table-wrap"><table id="save-list">
       <thead><tr><th>File</th><th>Size</th><th>Changed</th></tr></thead>
@@ -161,8 +161,8 @@
     </form>
   </dialog>
 
-  <dialog id="multiplayer">
-    <h2>Multiplayer</h2>
+  <dialog id="multiplayer" aria-labelledby="multiplayer-title">
+    <h2 id="multiplayer-title">Multiplayer</h2>
     <p class="notice" id="mp-notice" role="status"></p>
 
     <div id="mp-lobby">
@@ -221,14 +221,14 @@
     <form method="dialog"><button type="submit" id="cd-cancel">Cancel</button></form>
   </dialog>
 
-  <dialog id="guide">
-    <h2>Guide</h2>
+  <dialog id="guide" aria-labelledby="guide-title">
+    <h2 id="guide-title">Guide</h2>
     <div id="guide-body"></div>
     <form method="dialog"><button type="submit">Close</button></form>
   </dialog>
 
-  <dialog id="info">
-    <h2>Diagnostics</h2>
+  <dialog id="info" aria-labelledby="info-title">
+    <h2 id="info-title">Diagnostics</h2>
     <div id="info-body"></div>
     <p class="hint" id="info-note" role="status"></p>
     <form method="dialog">

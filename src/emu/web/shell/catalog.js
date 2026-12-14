@@ -27,14 +27,21 @@
 // missing, so the page works the same on a bare build.
 
 let configPromise = null;
-let indexPromise = null;
 const games = new Map();
 const enhancements = new Map();
 
+// The JSON object at `url`; null when there is none there (not found, not
+// JSON); undefined when it could not be fetched (no network, a server error),
+// which the lookups below do not keep, so that it is asked again next time.
 async function fetchJson(url, options) {
+  let response;
   try {
-    const response = await fetch(url, options);
-    if (!response.ok) return null;
+    response = await fetch(url, options);
+  } catch {
+    return undefined;
+  }
+  if (!response.ok) return response.status >= 500 ? undefined : null;
+  try {
     const value = await response.json();
     return value && typeof value === 'object' ? value : null;
   } catch {
@@ -46,25 +53,43 @@ const withSlash = (base) => (base.endsWith('/') ? base : `${base}/`);
 
 // The site's config.json, or {} when there is none.
 export function siteConfig() {
-  if (!configPromise) configPromise = fetchJson('config.json', { cache: 'no-store' }).then((config) => config || {});
+  if (!configPromise) {
+    const promise = fetchJson('config.json', { cache: 'no-store' }).then((config) => {
+      if (config === undefined && configPromise === promise) configPromise = null;
+      return config || {};
+    });
+    configPromise = promise;
+  }
   return configPromise;
 }
 
+// A file of the catalogue, kept by `cache` under `key` once it was fetched
+// (or found missing); not kept when it, or config.json before it, could not
+// be fetched.
+function fromCatalog(cache, key, file) {
+  if (!cache.has(key)) {
+    const promise = siteConfig().then(async (config) => {
+      const configKept = configPromise !== null;
+      const value = config.catalog ? await fetchJson(`${withSlash(config.catalog)}${file}`) : null;
+      if ((value === undefined || !configKept) && cache.get(key) === promise) cache.delete(key);
+      return value || null;
+    });
+    cache.set(key, promise);
+  }
+  return cache.get(key);
+}
+
+const indexCache = new Map();
+
 // { games: [...] } or null.
 export function catalogIndex() {
-  if (!indexPromise) {
-    indexPromise = siteConfig().then((config) => (config.catalog ? fetchJson(`${withSlash(config.catalog)}index.json`) : null));
-  }
-  return indexPromise;
+  return fromCatalog(indexCache, 'index', 'index.json');
 }
 
 // The full entry of one game, or null.
 export function gameBySlug(slug) {
   if (!/^[a-z0-9-]+$/.test(String(slug))) return Promise.resolve(null);
-  if (!games.has(slug)) {
-    games.set(slug, siteConfig().then((config) => (config.catalog ? fetchJson(`${withSlash(config.catalog)}games/${slug}.json`) : null)));
-  }
-  return games.get(slug);
+  return fromCatalog(games, slug, `games/${slug}.json`);
 }
 
 // The entry for an app UID as the emulator reports it ("0x101FD3F6"). Variants

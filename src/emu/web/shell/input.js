@@ -109,6 +109,15 @@ export class Input {
     }
   }
 
+  // Sends a press for every key held now. The page drops presses while the
+  // game is paused or starting again, but the key stays held here: once the
+  // game runs, a direction held all along must be down for it too.
+  resendHeld() {
+    for (const [scancode, sources] of this.holders) {
+      if (sources.size) this.send(scancode, true);
+    }
+  }
+
   releaseAll() {
     for (const [scancode, sources] of this.holders) {
       if (sources.size) this.send(scancode, false);
@@ -151,15 +160,25 @@ export class Input {
       }
 
       const keys = this.keyboard.get(event.code);
-      if (!keys || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (!keys) return;
+      // A key coming up is always let go, whatever has the focus now: a key
+      // held when a dialog opened (the Multiplayer dialog opens by itself
+      // when a room ends) or a modifier went down would stay down for the
+      // game otherwise. Letting go of a key the game was not given does
+      // nothing.
+      if (!down) {
+        for (const key of keys) this.release('keyboard:' + event.code, key);
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       const element = event.target;
       if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) return;
       if (document.querySelector('dialog[open]')) return; // typing in a dialog is not for the game
+      // The setup screen's buttons (Play, Load) take Enter and Space themselves:
+      // no game runs while it is shown.
+      if (element instanceof Element && element.closest('#setup')) return;
       event.preventDefault();
-      for (const key of keys) {
-        if (down) this.press('keyboard:' + event.code, key);
-        else this.release('keyboard:' + event.code, key);
-      }
+      for (const key of keys) this.press('keyboard:' + event.code, key);
     };
 
     target.addEventListener('keydown', onKey(true), true);

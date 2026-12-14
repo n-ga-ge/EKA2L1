@@ -9,7 +9,9 @@ sections (`shell/diag/`) are written that way so that what they conclude
 page's own decisions: `adapt.test.mjs` (the steps the page takes on a slow
 device, `shell/adapt.js`), `speedmode.test.mjs` (when the speed mode comes on
 by itself, `shell/speedmode.js`), `chooser.test.mjs` (the device chooser,
-`shell/chooser.js`, with the parts of `net.js` and `input.js` it works with)
+`shell/chooser.js`, with the parts of `net.js` and `input.js` it works with),
+`catalog.test.mjs` (what the page keeps of the site's catalogue for a visit
+and what it asks again after a failed fetch, `shell/catalog.js`),
 `canvas.test.mjs` (how the canvas is handed to the graphics thread,
 `shell/canvas.js`), `games.test.mjs` (the keys of each platform, the N-Gage
 2.0 game keys A and B, and the layouts built from catalogue entries,
