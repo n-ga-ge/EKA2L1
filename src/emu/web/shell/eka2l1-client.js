@@ -322,6 +322,14 @@ export class Eka2l1 {
     return this.module._eka2l1_web_frames();
   }
 
+  // When the graphics thread presented the newest frame, on the page's clock
+  // (performance.now()), or null before the first frame. Read it after
+  // frames(): the time is stored before the frame is counted.
+  frameTime() {
+    const at = this.module._eka2l1_web_frame_time ? this.module._eka2l1_web_frame_time() : 0;
+    return at > 0 ? at - performance.timeOrigin : null;
+  }
+
   // Counters for performance readouts: frames presented, time the graphics
   // thread spent drawing, and the size of the wasm heap.
   //

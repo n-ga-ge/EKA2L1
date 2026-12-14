@@ -188,6 +188,31 @@ test('Pacer: a rest breaks the list once, and an empty list is not broken', () =
   assert.deepEqual(pacer.list, [50, null, 20]);
 });
 
+test('Pacer: the emulator\'s time of a frame is used, not the reading\'s', () => {
+  // Frames every 50 ms, presented 0.3 ms after the page's animation frames
+  // at 0, 50, 100 and 150 ms; the page's readings at 33.3 ms intervals see
+  // the one at 100 only a refresh later.
+  const pacer = new Pacer();
+  pacer.tick(0.2, 0, null);
+  pacer.tick(16.7, 1, 0.3);
+  pacer.tick(50.1, 1, 0.3); // read just before the present at 50.3
+  pacer.tick(66.8, 2, 50.3);
+  pacer.tick(100.2, 2, 50.3); // read just before the present at 100.3
+  pacer.tick(116.9, 3, 100.3);
+  pacer.tick(150.4, 4, 150.3); // read just after the present at 150.3
+  assert.deepEqual(pacer.list.map((ms) => Math.round(ms * 10) / 10), [50, 50, 50]);
+});
+
+test('Pacer: a frame time that does not fit falls back to the reading', () => {
+  const pacer = new Pacer();
+  pacer.tick(0, 0);
+  pacer.tick(16, 1, 15);
+  pacer.tick(66, 2, 15); // not after the frame before
+  pacer.tick(116, 3, 1e12); // another clock
+  pacer.tick(166, 4, 165);
+  assert.deepEqual(pacer.list, [51, 50, 49]);
+});
+
 test('Pacer: a counter that went back starts the measuring again', () => {
   const pacer = new Pacer();
   pacer.tick(0, 50);

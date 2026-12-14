@@ -187,8 +187,8 @@ namespace eka2l1::enhance {
         int texture_loc_ = -1, mode_loc_ = -1, triangle_screen_loc_ = -1, view_loc_ = -1, table_loc_ = -1, extent_loc_ = -1;
         int screen_loc_ = -1, params_loc_ = -1;
         int scale_screen_loc_ = -1, scale_payload_loc_ = -1, scale_params_loc_ = -1;
-        int before_loc_ = -1, after_loc_ = -1, options_loc_ = -1;
-        int scale_before_loc_ = -1, scale_after_loc_ = -1, scale_options_loc_ = -1;
+        int before_loc_ = -1, options_loc_ = -1;
+        int scale_before_loc_ = -1, scale_options_loc_ = -1;
         bool resources_failed_ = false;
         std::atomic<bool> broken_{ false };
 
@@ -232,13 +232,19 @@ namespace eka2l1::enhance {
         // A game that shows its picture through the window server has it drawn
         // into the screen texture, where the window server draws only what
         // the game drew since the last time; the rest is the layer's own
-        // picture from then. The screen texture as the layer found it
-        // (`before_`) and as it left it the last time (`after_`): the pixels
-        // that are the same in both are left alone, so the layer does not
-        // take its own picture for the game's.
-        drivers::handle before_ = 0, after_ = 0;
+        // picture from then. The layer leaves a mark in the alpha of the
+        // screen texture after each picture (`marked_`), which whatever the
+        // window server draws replaces. The screen texture as the layer found
+        // it (`before_`): the pixels that still have the mark are put back as
+        // they were, so the layer does not take its own picture for the
+        // game's. Comparing colours instead cannot tell a pixel the window
+        // server did not draw from one it drew in the colour the layer had
+        // left there: the scaler then stopped rounding such pixels off, and
+        // the 3D drawn next to the key colour showed on them every other
+        // picture (the edges of Shadowkey's interface shimmered).
+        drivers::handle before_ = 0;
         eka2l1::vec2 copies_size_;
-        bool after_valid_ = false;
+        bool marked_ = false;
         bool through_server_ = false;
     };
 }

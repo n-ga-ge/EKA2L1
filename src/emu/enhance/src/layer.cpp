@@ -155,14 +155,14 @@ uniform sampler2D uScreen;
 // the screen made already). Two: the same, but everywhere (a test frame's own
 // picture, which the screen did not copy). Three: the picture over the
 // triangles and everything else. Four: what each pixel puts on the screen,
-// at the picture's own size, for the scaler (see layer.h).
+// at the picture's own size, for the scaler (see layer.h). Five: the layer's
+// mark, into the alpha of every pixel (see `LEFT`).
 // y: one to smooth the picture between its pixels; z, w: its size in pixels.
 uniform vec4 uParams;
-// The screen texture as it was before this picture, and as the layer left it
-// after the one before: a pixel that is the same in both was not drawn by the
-// window server since, and is left alone (x one) by pass three.
+// The screen texture as it was before this picture: a pixel that still has
+// the layer's mark was not drawn by the window server since, and pass three
+// puts it back as it was (x one).
 uniform sampler2D uBefore;
-uniform sampler2D uAfter;
 // y: one when the picture is drawn at its own size. A pixel in the key colour
 // that no triangle covers is then one at the very edge of the 3D, and the
 // picture's pixel for it is right beside it.
@@ -180,6 +180,11 @@ const int MIXED_REACH = 2;
 const float GREY_WITHIN = 0.08;
 // How much of the key colour makes a pixel one that may be mixed with it.
 const float MIXED_FROM = 0.2;
+// The alpha the layer leaves in every pixel of the screen texture it drew.
+// Whatever the window server draws replaces it (its drawing is opaque, and
+// adds its own alpha to what is there), so a pixel that still has it was
+// not drawn since. The screen's alpha is not shown, nor read back.
+const float LEFT = 254.0 / 255.0;
 
 bool isKey(vec3 c) {
     return c.r > 0.96 && c.g < 0.04 && c.b > 0.96;
@@ -195,8 +200,14 @@ float keyShare(vec3 c) {
 ivec2 last;
 
 bool unchanged() {
-    ivec2 at = ivec2(gl_FragCoord.xy);
-    return texelFetch(uBefore, at, 0) == texelFetch(uAfter, at, 0);
+    return abs(texelFetch(uBefore, ivec2(gl_FragCoord.xy), 0).a - LEFT) < 0.5 / 255.0;
+}
+
+// What the screen texture had there before steps 2 and 3, which may have
+// drawn over it: with the blend of pass three, which keeps `alpha` of what
+// is there, this puts it back.
+vec4 asBefore() {
+    return vec4(texelFetch(uBefore, ivec2(gl_FragCoord.xy), 0).rgb, 0.0);
 }
 
 vec3 pixel(ivec2 at) {
@@ -231,6 +242,11 @@ vec3 picture(vec3 here) {
 }
 
 void main() {
+    if (uParams.x > 4.5) {
+        oColor = vec4(0.0, 0.0, 0.0, LEFT);
+        return;
+    }
+
     last = ivec2(uParams.zw) - ivec2(1);
     ivec2 cell = clamp(ivec2(floor(vTexCoord)), ivec2(0), last);
     vec3 here = pixel(cell);
@@ -276,7 +292,14 @@ void main() {
     if (uParams.x > 2.5) {
         // Over the triangles, drawn with a blend that keeps `alpha` of what
         // is there and adds this colour.
-        if (key || (uOptions.x > 0.5 && unchanged())) {
+        if (uOptions.x > 0.5 && unchanged()) {
+            // Not discarded: the triangles may have been drawn here (on a
+            // pixel with some of the key colour in it), and would stay.
+            oColor = asBefore();
+            return;
+        }
+
+        if (key) {
             discard;
         }
 
@@ -672,7 +695,7 @@ void main() {
             // What the window server drew is still the guest's own picture,
             // which the screen may read back into the guest's buffer: only a
             // texture the layer drew into is kept from that.
-            after_valid_ = false;
+            marked_ = false;
             const std::lock_guard<std::mutex> guard(lock_);
             passed_++;
             return !from_screen;
@@ -777,8 +800,8 @@ void main() {
             triangle_program_ = compose_program_ = scale_program_ = vertex_buffer_ = input_layout_ = 0;
             screen_copy_ = 0;
             payload_ = 0;
-            before_ = after_ = 0;
-            after_valid_ = false;
+            before_ = 0;
+            marked_ = false;
             screen_texture_ = 0;
             cache_.clear();
             cache_bytes_ = 0;
@@ -852,10 +875,8 @@ void main() {
         scale_payload_loc_ = scale_meta.get_uniform_binding("uPayload");
         scale_params_loc_ = scale_meta.get_uniform_binding("uParams");
         before_loc_ = compose_meta.get_uniform_binding("uBefore");
-        after_loc_ = compose_meta.get_uniform_binding("uAfter");
         options_loc_ = compose_meta.get_uniform_binding("uOptions");
         scale_before_loc_ = scale_meta.get_uniform_binding("uBefore");
-        scale_after_loc_ = scale_meta.get_uniform_binding("uAfter");
         scale_options_loc_ = scale_meta.get_uniform_binding("uOptions");
 
         drivers::input_descriptor layout[4] = {};
@@ -905,17 +926,15 @@ void main() {
                 builder->destroy_bitmap(payload_);
             }
 
-            for (const drivers::handle copy : { before_, after_ }) {
-                if (copy) {
-                    builder->destroy_bitmap(copy);
-                }
+            if (before_) {
+                builder->destroy_bitmap(before_);
             }
         }
 
         screen_copy_ = 0;
         payload_ = 0;
-        before_ = after_ = 0;
-        after_valid_ = false;
+        before_ = 0;
+        marked_ = false;
         cache_.clear();
         cache_bytes_ = 0;
         screen_texture_ = 0;
@@ -1195,7 +1214,7 @@ void main() {
         drivers::handle picture = scr->dsa_texture;
         eka2l1::vec2 picture_size = scr->current_mode().size;
         // Whether pixels the window server did not draw since the last picture
-        // are left alone.
+        // (those with the layer's mark) are put back as they were.
         bool compare = false;
 
         if (from_screen && f.screen_pixels.empty()) {
@@ -1220,6 +1239,8 @@ void main() {
             builder.set_feature(drivers::graphics_feature::clipping, false);
             builder.set_feature(drivers::graphics_feature::blend, false);
             builder.set_feature(drivers::graphics_feature::depth_test, false);
+            // The copy below keeps the alpha, which holds the layer's mark.
+            builder.set_color_mask(0b1111);
             builder.set_texture_filter(scr->screen_texture, true, drivers::filter_option::nearest);
             builder.set_texture_filter(scr->screen_texture, false, drivers::filter_option::nearest);
             builder.draw_bitmap(scr->screen_texture, 0, eka2l1::rect(eka2l1::vec2(0, 0), picture_size),
@@ -1228,25 +1249,23 @@ void main() {
 
             // And the screen texture as it is, at its size.
             through_server_ = true;
-            if (!before_ || !after_ || copies_size_ != scaled) {
-                for (drivers::handle *copy : { &before_, &after_ }) {
-                    if (*copy) {
-                        builder.destroy_bitmap(*copy);
-                    }
-                    *copy = drivers::create_bitmap(driver, scaled, 32);
+            if (!before_ || copies_size_ != scaled) {
+                if (before_) {
+                    builder.destroy_bitmap(before_);
                 }
+                before_ = drivers::create_bitmap(driver, scaled, 32);
                 copies_size_ = scaled;
-                after_valid_ = false;
+                marked_ = false;
             }
 
-            if (!before_ || !after_) {
+            if (!before_) {
                 return false;
             }
 
             builder.bind_bitmap(before_);
             builder.draw_bitmap(scr->screen_texture, 0, eka2l1::rect(eka2l1::vec2(0, 0), scaled),
                 eka2l1::rect(eka2l1::vec2(0, 0), scaled), eka2l1::vec2(0, 0), 0.0f, 0);
-            compare = after_valid_;
+            compare = marked_;
         }
 
         if (!f.screen_pixels.empty()) {
@@ -1453,11 +1472,10 @@ void main() {
             drivers::blend_factor::one, drivers::blend_factor::frag_out_alpha,
             drivers::blend_factor::zero, drivers::blend_factor::one);
 
-        // Before and after, or the picture for both when nothing is compared
-        // (a texture must be bound all the same).
+        // The screen texture as it was, or the picture when nothing is
+        // compared (a texture must be bound all the same).
         compare = compare && !own_picture;
         builder.bind_texture(compare ? before_ : picture, 2);
-        builder.bind_texture(compare ? after_ : picture, 3);
         const float options[4] = { compare ? 1.0f : 0.0f, pass_options[1], 0.0f, 0.0f };
 
         if (scaler) {
@@ -1468,7 +1486,6 @@ void main() {
             builder.set_texture_for_shader(0, scale_screen_loc_, drivers::shader_module_type::fragment);
             builder.set_texture_for_shader(1, scale_payload_loc_, drivers::shader_module_type::fragment);
             builder.set_texture_for_shader(2, scale_before_loc_, drivers::shader_module_type::fragment);
-            builder.set_texture_for_shader(3, scale_after_loc_, drivers::shader_module_type::fragment);
             builder.set_dynamic_uniform(scale_params_loc_, drivers::shader_var_type::vec4, params, sizeof(params));
             builder.set_dynamic_uniform(scale_options_loc_, drivers::shader_var_type::vec4, options, sizeof(options));
             builder.draw_arrays(drivers::graphics_primitive_mode::triangles, 0, QUAD_VERTICES, 0);
@@ -1478,7 +1495,6 @@ void main() {
             builder.bind_texture(picture, 0);
             builder.set_texture_for_shader(0, screen_loc_, drivers::shader_module_type::fragment);
             builder.set_texture_for_shader(2, before_loc_, drivers::shader_module_type::fragment);
-            builder.set_texture_for_shader(3, after_loc_, drivers::shader_module_type::fragment);
             builder.set_dynamic_uniform(params_loc_, drivers::shader_var_type::vec4, params, sizeof(params));
             builder.set_dynamic_uniform(options_loc_, drivers::shader_var_type::vec4, options, sizeof(options));
             builder.draw_arrays(drivers::graphics_primitive_mode::triangles, 0, QUAD_VERTICES, 0);
@@ -1487,21 +1503,20 @@ void main() {
         // Leave the blend as the window server sets it for its own drawing.
         builder.set_feature(drivers::graphics_feature::clipping, false);
         builder.set_feature(drivers::graphics_feature::blend, false);
+
+        if (through_server_ && before_) {
+            // The layer's mark, in the alpha of the whole screen texture, for
+            // the next picture through the window server: what the window
+            // server draws until then replaces it.
+            builder.set_color_mask(0b1000);
+            picture_pass(5.0f);
+            marked_ = true;
+        }
+
         builder.blend_formula(drivers::blend_equation::add, drivers::blend_equation::add,
             drivers::blend_factor::frag_out_alpha, drivers::blend_factor::one_minus_frag_out_alpha,
             drivers::blend_factor::one, drivers::blend_factor::one);
         builder.set_color_mask(0b1111);
-
-        if (through_server_ && after_ && copies_size_ == eka2l1::vec2(static_cast<int>(picture_size.x * scr->display_scale_factor),
-                static_cast<int>(picture_size.y * scr->display_scale_factor))) {
-            // What the layer leaves, for the next picture through the window server.
-            builder.bind_bitmap(after_);
-            builder.set_texture_filter(scr->screen_texture, true, drivers::filter_option::nearest);
-            builder.set_texture_filter(scr->screen_texture, false, drivers::filter_option::nearest);
-            builder.draw_bitmap(scr->screen_texture, 0, eka2l1::rect(eka2l1::vec2(0, 0), copies_size_),
-                eka2l1::rect(eka2l1::vec2(0, 0), copies_size_), eka2l1::vec2(0, 0), 0.0f, 0);
-            after_valid_ = true;
-        }
 
         builder.bind_bitmap(0);
 
@@ -1520,7 +1535,8 @@ void main() {
         // Step 2: under the triangles.
         picture_pass(own_picture ? 2.0f : 0.0f);
 
-        // Step 3, the triangles. Alpha is left alone: the screen texture is opaque.
+        // Step 3, the triangles. Alpha is left alone: the screen is opaque, and
+        // its alpha is the layer's mark (see `render`).
         const float extent[4] = { static_cast<float>(picture_size.x), static_cast<float>(picture_size.y), scaler ? 1.0f : 0.0f, 0.0f };
         builder.use_program(triangle_program_);
         builder.bind_texture(picture, 1);

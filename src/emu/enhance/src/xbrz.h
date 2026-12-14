@@ -66,11 +66,10 @@ uniform sampler2D uScreen;
 uniform sampler2D uPayload;
 // x, y: screen pixels to a pixel of the picture; z, w: its size in pixels.
 uniform vec4 uParams;
-// The screen texture as it was before this picture, and as the layer left it
-// after the one before: a pixel that is the same in both was not drawn by the
-// window server since, and is left alone (x one).
+// The screen texture as it was before this picture: a pixel that still has
+// the layer's mark in its alpha (see layer.cpp) was not drawn by the window
+// server since, and is put back as it was (x one).
 uniform sampler2D uBefore;
-uniform sampler2D uAfter;
 uniform vec4 uOptions;
 
 in vec2 vTexCoord;
@@ -132,9 +131,14 @@ vec4 Q(int x, int y) {
 
 void main() {
     if (uOptions.x > 0.5) {
-        ivec2 at = ivec2(gl_FragCoord.xy);
-        if (texelFetch(uBefore, at, 0) == texelFetch(uAfter, at, 0)) {
-            discard;
+        vec4 before = texelFetch(uBefore, ivec2(gl_FragCoord.xy), 0);
+        if (abs(before.a - 254.0 / 255.0) < 0.5 / 255.0) {
+            // Put back, not discarded: the triangles are drawn on the pixels
+            // next to the key colour too, which may be such a pixel. With the
+            // blend of this pass, which keeps `alpha` of what is there, this
+            // is the pixel as it was.
+            oColor = vec4(before.rgb, 0.0);
+            return;
         }
     }
 

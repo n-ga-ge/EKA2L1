@@ -326,6 +326,18 @@ EMSCRIPTEN_KEEPALIVE double eka2l1_web_frames() {
     return static_cast<double>(state.frames.load());
 }
 
+// When the graphics thread presented the newest frame, in milliseconds since
+// the epoch (emscripten_get_now() of a thread: the page's
+// performance.timeOrigin + performance.now()); 0 before the first. For frame
+// times (shell/diag/hud.js): a page that reads the counter on its own
+// animation frames reads it about when the graphics thread presents, so it
+// sees a frame now in its frame and now in the next one, and an even game
+// looks uneven by a whole refresh (Shadowkey's 50 ms frames as 17 and 67).
+// The time is stored before the frame is counted: read the counter first.
+EMSCRIPTEN_KEEPALIVE double eka2l1_web_frame_time() {
+    return state.frame_time.load();
+}
+
 // For tests of a page the browser does not draw (a tab in the background, a
 // window that is covered): 1 makes the graphics thread act as if no animation
 // frame arrived, 2 also switches off the timer that stands in for them, which
