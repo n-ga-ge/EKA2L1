@@ -106,7 +106,9 @@ export class Eka2l1 {
   }
 
   // Loads the wasm module and resolves once the emulator core is up.
-  // `persist: false` keeps everything in memory (nothing survives a reload).
+  // `persist: false` keeps everything in memory (nothing survives a reload);
+  // 'read' brings back what was kept and keeps nothing (another tab stores
+  // the saves: app.js).
   // memoryMB: the heap's ceiling, 1024 (the default) to 2048. A browser that
   // refuses a larger one gets 1024; `memoryMB` on the instance says what it got.
   async start({ canvas, baseUrl = HERE, onLog = null, persist = true, memoryMB = DEFAULT_MEMORY_MB } = {}) {
@@ -127,7 +129,7 @@ export class Eka2l1 {
     const loaded = createEka2l1({
       canvas,
       ...(wasmMemory ? { wasmMemory } : {}),
-      arguments: persist ? [] : ['--no-persist'],
+      arguments: persist === 'read' ? ['--persist-read'] : persist ? [] : ['--no-persist'],
       locateFile: (name) => baseUrl + name,
       print: (line) => { this.keepLog(line); if (onLog) onLog(line); else console.log(line); },
       printErr: (line) => {

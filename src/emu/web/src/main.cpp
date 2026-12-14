@@ -372,9 +372,13 @@ EMSCRIPTEN_KEEPALIVE void eka2l1_web_audio_set_rate(int rate) {
 
 int main(int argc, char **argv) {
     bool persist = true;
+    // Another tab's page holds the store: bring the saves back, store nothing.
+    bool read_only = false;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--no-persist") == 0) {
             persist = false;
+        } else if (std::strcmp(argv[i], "--persist-read") == 0) {
+            read_only = true;
         }
     }
 
@@ -396,7 +400,7 @@ int main(int argc, char **argv) {
 
     if (persist) {
         // Bring back what a previous visit saved.
-        if (web::persist::restore("/eka2l1/data")) {
+        if (web::persist::restore("/eka2l1/data", !read_only)) {
             std::printf("Restored saved data\n");
         }
     }
@@ -435,8 +439,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    persist_enabled = persist;
-    if (persist) {
+    persist_enabled = persist && !read_only;
+    if (persist_enabled) {
         web::persist::start("/eka2l1/data", [](std::uint64_t ticket, bool stored) {
             notify_page(((stored ? "saved:" : "save-failed:") + std::to_string(ticket)).c_str());
         });
