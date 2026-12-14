@@ -19,7 +19,8 @@
 // their saves) to the browser's private file storage (OPFS) in passes: one
 // every ten seconds, and one at once when the page asks. After each pass it
 // sends the page "saved:<n>", n being the number of the last request the pass
-// covers. Nothing says when a pass begins, so its length is read from the
+// covers, or "save-failed:<n>" when the storage refused something that had
+// changed (it is full, for one; the next pass tries again). Nothing says when a pass begins, so its length is read from the
 // reports: a pass that no request hurried began ten seconds after the report
 // before it, and what the gap between the two reports exceeds ten seconds by
 // is how long it took. That costs no pass of its own.
@@ -122,7 +123,7 @@ export function timedPasses(events) {
 // moment the page last came into view or woke up; `unseen`: the page is
 // hidden or its clock stood still, so nothing can be said about now. Returns
 // null while the emulator is not up and nothing stands in the way of saving.
-export function savesFacts({ persistOff, opfs, events, reports, since, unseen, now }) {
+export function savesFacts({ persistOff, opfs, events, reports, failedReports = 0, since, unseen, now }) {
   const up = events.length > 0;
   // Whether a game had run by the last report: the pass after it is then one
   // of play, and not of the start-up (see timedPasses).
@@ -137,6 +138,8 @@ export function savesFacts({ persistOff, opfs, events, reports, since, unseen, n
   if (!up && reason === null) return null;
   const facts = {
     kept: reason === null, reason, up, played, passes: reports, timed: 0, setupMs: null, lastMs: null, longestMs: null, longestAgoS: null, overdueMs: null,
+    // How many passes the storage refused something, and whether the last did.
+    failedPasses: failedReports, failing: up && Boolean(events[events.length - 1].failed),
   };
   if (!up || persistOff || opfs === 'none' || opfs === 'blocked') return facts;
 
@@ -188,6 +191,7 @@ const state = {
   track: { first: null, lastMB: 0, grewAt: null, growths: 0 },
   events: [], // the moment the emulator came up, then the reports of passes: see timedPasses
   reports: 0,
+  failedReports: 0,
   visibleSince: -Infinity, // when the page last came into view or woke up; Infinity while hidden
   changedAt: -Infinity, // when it last came into or went out of view, or woke up
   tickAt: null, // the last tick of this section's own timer: the sign that the page's clock runs
@@ -317,13 +321,15 @@ export default {
       state.visibleSince = document.hidden ? Infinity : state.changedAt;
     });
     ctx.emu.onEvent((name) => {
-      if (!name.startsWith('saved:')) return;
+      const failed = name.startsWith('save-failed:');
+      if (!failed && !name.startsWith('saved:')) return;
       const t = performance.now();
       const before = state.events[state.events.length - 1];
       const ticking = state.tickAt === null || t - state.tickAt <= STALL_MS;
       if (ctx.page.app) state.played = true;
-      state.events.push({ t, n: Number(name.slice(6)) || 0, quiet: !document.hidden && ticking && state.changedAt < before.t, played: state.played });
+      state.events.push({ t, n: Number(name.slice(name.indexOf(':') + 1)) || 0, quiet: !document.hidden && ticking && state.changedAt < before.t, played: state.played, failed });
       state.reports++;
+      if (failed) state.failedReports++;
       if (state.events.length > EVENTS_KEPT) state.events.splice(0, state.events.length - EVENTS_KEPT);
     });
     setInterval(() => {
@@ -375,6 +381,7 @@ export default {
         opfs: state.opfs,
         events: state.events,
         reports: state.reports,
+        failedReports: state.failedReports,
         since: last ? Math.max(last.t, state.visibleSince) : NaN,
         unseen: (typeof document !== 'undefined' && document.hidden) || (state.tickAt !== null && ctx.now - state.tickAt > STALL_MS),
         now: ctx.now,
@@ -443,6 +450,16 @@ export default {
       found.push({ code: 'saves-not-kept', level: 'warn', title: why.title, detail: why.detail + stuck, advice: saves.up ? `${why.advice} ${saves.reason === 'silent' ? 'Before you close the page, export them: Saves in the menu.' : EXPORT_ADVICE}` : why.advice });
     }
 
+    if (saves && saves.kept && saves.failing) {
+      found.push({
+        code: 'save-failed',
+        level: 'warn',
+        title: 'Some saves could not be stored',
+        detail: `The browser refused to store part of what the game wrote${saves.failedPasses > 1 ? `, ${saves.failedPasses} times since the page opened` : ''}. The player tries again every 10 seconds, but until it succeeds those saves are lost when the tab is closed.`,
+        advice: `The usual cause is a disk, or a storage for this site, that is full: free some space. ${EXPORT_ADVICE}`,
+      });
+    }
+
     if (saves && saves.kept) {
       // A pass that does not end counts once a game had run by the report
       // before it: what is stored while the first game is still being set up
@@ -501,13 +518,14 @@ export default {
         note = saves.passes ? `Stored every 10 seconds, ${saves.passes} times so far.` : 'Stored every 10 seconds; not yet since the emulator started.';
         if (saves.lastMs !== null) note += ` The last time took ${number(saves.lastMs)} ms`;
         if (saves.lastMs !== null) note += saves.longestMs !== null ? `, the longest of ${saves.timed} took ${number(saves.longestMs)} ms.` : '.';
+        if (saves.failedPasses) note += ` The storage refused part of ${saves.failedPasses === 1 ? 'one of them' : `${saves.failedPasses} of them`}${saves.failing ? ', the last one among them' : ''}.`;
         if (saves.setupMs !== null) note += ` Before the game ran, the longest took ${number(saves.setupMs)} ms.`;
       }
       list.push({
         label: 'Saves',
         value: saves.kept ? 'kept between visits' : `not kept: ${NOT_KEPT[saves.reason] ? NOT_KEPT[saves.reason].short : 'unknown reason'}`,
         note,
-        mark: saves.kept ? 'ok' : 'warn',
+        mark: saves.kept && !saves.failing ? 'ok' : 'warn',
       });
     }
     if (downloads) {

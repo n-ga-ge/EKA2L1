@@ -35,6 +35,7 @@ export const CODES = {
   'storage-nearly-full': 'memory',
   'saves-not-kept': 'memory',
   'save-slow': 'memory',
+  'save-failed': 'memory',
   // environment.js
   'device-slow': 'environment',
   'few-cores': 'environment',

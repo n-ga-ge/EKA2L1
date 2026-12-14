@@ -25,8 +25,10 @@ namespace eka2l1::web::persist {
     // Starts the background mirror: copies files that changed since the last
     // pass, removes ones that disappeared, on request and every few seconds.
     // `on_pass` is called after each pass with the highest request ticket that
-    // pass covers.
-    void start(const std::string &live_root, std::function<void(std::uint64_t)> on_pass);
+    // pass covers, and whether it stored everything that had changed (false
+    // when the storage refused a file, for instance when it is full; that
+    // file is tried again by the next pass).
+    void start(const std::string &live_root, std::function<void(std::uint64_t, bool)> on_pass);
 
     // Asks for a pass now (after saves were imported, or when the page is
     // being hidden or left).

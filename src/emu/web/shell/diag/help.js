@@ -42,6 +42,7 @@ export const HELP_ANCHORS = {
   'storage-nearly-full': 'the-storage-for-this-site-is-almost-full',
   'saves-not-kept': 'saves-will-not-be-kept',
   'save-slow': 'storing-the-saves-takes-long',
+  'save-failed': 'some-saves-could-not-be-stored',
   'device-slow': 'the-processor-is-slower-than-the-emulator-needs',
   'few-cores': 'the-processor-has-too-few-cores',
   'tab-was-hidden': 'the-page-was-in-the-background',
