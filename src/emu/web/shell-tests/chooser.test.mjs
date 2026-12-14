@@ -279,14 +279,24 @@ function inputWithPad() {
   const input = new Input((scancode, down) => sent.push([scancode, down]));
   input.setBindings({ keyboard: {}, gamepad: { ok: ['b0'], down: ['b13'] } });
   let state = pad();
+  // The page's poll is a timer that sets itself again at another pace once a
+  // pad is there (input.js): the timers stay made up until restore(), and
+  // poll() runs whatever was last set.
   let poll = null;
-  const real = { setInterval: globalThis.setInterval, window: globalThis.window, navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator') };
-  globalThis.setInterval = (fn) => { poll = fn; return 0; };
+  const real = {
+    setInterval: globalThis.setInterval, setTimeout: globalThis.setTimeout, clearInterval: globalThis.clearInterval,
+    window: globalThis.window, navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  };
+  globalThis.setInterval = (fn) => { poll = fn; return 1; };
+  globalThis.setTimeout = (fn) => { poll = fn; return 1; };
+  globalThis.clearInterval = () => {};
   globalThis.window = { addEventListener() {} };
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { getGamepads: () => [{ ...state, connected: true }] } });
   input.attachGamepads();
-  globalThis.setInterval = real.setInterval;
   const restore = () => {
+    globalThis.setInterval = real.setInterval;
+    globalThis.setTimeout = real.setTimeout;
+    globalThis.clearInterval = real.clearInterval;
     globalThis.window = real.window;
     if (real.navigator) Object.defineProperty(globalThis, 'navigator', real.navigator);
     else delete globalThis.navigator;
