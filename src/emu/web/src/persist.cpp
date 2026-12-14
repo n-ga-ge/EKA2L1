@@ -348,21 +348,29 @@ namespace eka2l1::web::persist {
         }
     }
 
-    bool restore(const std::string &live_root) {
+    bool restore(const std::string &live_root, bool writer) {
         if (!mount()) {
             std::fprintf(stderr, "Persistent storage is unavailable; data will be lost on reload\n");
             return false;
         }
 
-        recover();
+        if (writer) {
+            recover();
+        }
 
         std::error_code ec;
         if (!fs::exists(STORE_ROOT, ec)) {
             return false;
         }
 
+        const std::string suffix = STAGED_SUFFIX;
         std::size_t restored = 0;
         walk_kept(STORE_ROOT, [&](const fs::path &path, const std::string &name) {
+            // Only a reader meets these: the writer's recover() has dealt with them.
+            if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                return;
+            }
+
             const fs::path target = fs::path(live_root) / name;
 
             if (mirror_file(path, target)) {

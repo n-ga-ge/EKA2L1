@@ -22,6 +22,9 @@ namespace eka2l1::kernel {
 
         void notify_change_requester();
 
+        // Reports changes (TChanges bits): completes a waiting logon with them, or keeps them for the next.
+        void notify(const std::uint32_t changes);
+
         void do_state(common::chunkyseri &seri) override;
     };
 }

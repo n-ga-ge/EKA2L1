@@ -10,6 +10,10 @@ import { KEYS } from './eka2l1-client.js';
 
 const STICK_THRESHOLD = 0.5;
 const PAD_POLL_MS = 8;
+// While no gamepad is connected: a browser shows a pad only once one of its
+// buttons is pressed, and not every one says so with an event, so the page
+// still looks, only seldom (a quarter of a second to the first press).
+const PAD_IDLE_POLL_MS = 250;
 
 // Keeps a touch bound to the control it started on. Capture can be refused
 // (the pointer may already be gone), which only costs the binding.
@@ -348,9 +352,24 @@ export class Input {
     };
 
     // A timer rather than requestAnimationFrame: input must keep flowing at a
-    // steady rate regardless of how often the page repaints.
-    setInterval(poll, PAD_POLL_MS);
-    window.addEventListener('gamepadconnected', poll);
-    window.addEventListener('gamepaddisconnected', poll);
+    // steady rate regardless of how often the page repaints. Fast only while
+    // a pad is connected: getGamepads() 125 times a second for every visit
+    // without one costs for nothing.
+    let every = 0;
+    let timer = null;
+    const run = () => {
+      poll();
+      const want = this.padCount > 0 ? PAD_POLL_MS : PAD_IDLE_POLL_MS;
+      if (want !== every) {
+        clearInterval(timer);
+        every = want;
+        timer = setInterval(run, want);
+      }
+    };
+    // The first look comes after the caller has set onGamepadChange (app.js
+    // sets it once this returns), so a pad already there is reported.
+    setTimeout(run, 0);
+    window.addEventListener('gamepadconnected', run);
+    window.addEventListener('gamepaddisconnected', run);
   }
 }

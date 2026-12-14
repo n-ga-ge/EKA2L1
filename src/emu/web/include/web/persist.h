@@ -20,7 +20,13 @@ namespace eka2l1::web::persist {
     // Mounts persistent storage and copies a previous snapshot into `live_root`.
     // Returns false when storage is unavailable or empty. Call before the
     // emulator reads its data tree.
-    bool restore(const std::string &live_root);
+    //
+    // `writer` false is for a page that another tab's page holds the store
+    // for (the page decides with a lock, `shell/app.js`): it only reads.
+    // It does not finish or clear the other's pass (recover() would delete
+    // files that page has staged and not yet committed), takes no staged
+    // file, and start() must not be called after it.
+    bool restore(const std::string &live_root, bool writer = true);
 
     // Starts the background mirror: copies files that changed since the last
     // pass, removes ones that disappeared, on request and every few seconds.

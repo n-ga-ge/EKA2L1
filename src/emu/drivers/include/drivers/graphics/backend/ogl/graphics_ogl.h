@@ -36,6 +36,7 @@
 #endif
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 
@@ -168,6 +169,10 @@ namespace eka2l1::drivers {
 
         std::uint32_t feature_flags_;
         std::unique_ptr<graphics::gl_context> context_;
+        // Set from the window server's thread at every launch and by the
+        // frontend, read by the graphics thread when it draws: both strings
+        // are guarded, and a commit works on its own copy.
+        mutable std::mutex upscale_shader_lock_;
         std::string pending_upscale_shader_;
         std::string active_upscale_shader_;
 

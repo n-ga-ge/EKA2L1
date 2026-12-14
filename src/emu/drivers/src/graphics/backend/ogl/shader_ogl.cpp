@@ -265,7 +265,9 @@ namespace eka2l1::drivers {
         ogl_shader_module *ogl_vertex_module = reinterpret_cast<ogl_shader_module*>(vertex_module);
         ogl_shader_module *ogl_fragment_module = reinterpret_cast<ogl_shader_module*>(fragment_module);
 
-        if (!ogl_vertex_module || !ogl_fragment_module) {
+        // A module whose shader did not compile has no shader to attach (WebGL
+        // throws on it, which ends the graphics thread).
+        if (!ogl_vertex_module || !ogl_fragment_module || !ogl_vertex_module->shader_handle() || !ogl_fragment_module->shader_handle()) {
             return false;
         }
 

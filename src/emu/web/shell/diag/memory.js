@@ -115,7 +115,8 @@ export function timedPasses(events) {
 }
 
 // What is known about the saves. `persistOff`: the page was told to keep
-// nothing; `opfs`: null while not known, 'none' when the browser has no
+// nothing; `elsewhere`: another tab stores them, so this one keeps nothing
+// (app.js, holdSaves); `opfs`: null while not known, 'none' when the browser has no
 // private file storage, 'blocked' when it refuses it, 'open'; `events` as for
 // timedPasses, empty while the emulator is not up; `reports`: how many
 // reports there were in all (`events` holds the last of them); `since`: the
@@ -123,7 +124,7 @@ export function timedPasses(events) {
 // moment the page last came into view or woke up; `unseen`: the page is
 // hidden or its clock stood still, so nothing can be said about now. Returns
 // null while the emulator is not up and nothing stands in the way of saving.
-export function savesFacts({ persistOff, opfs, events, reports, failedReports = 0, since, unseen, now }) {
+export function savesFacts({ persistOff, elsewhere = false, opfs, events, reports, failedReports = 0, since, unseen, now }) {
   const up = events.length > 0;
   // Whether a game had run by the last report: the pass after it is then one
   // of play, and not of the start-up (see timedPasses).
@@ -134,6 +135,7 @@ export function savesFacts({ persistOff, opfs, events, reports, failedReports = 
   if (persistOff) reason = 'off';
   else if (opfs === 'none') reason = 'unsupported';
   else if (opfs === 'blocked') reason = 'blocked';
+  else if (elsewhere) reason = 'elsewhere';
   else if (!reports && overdueMs !== null && overdueMs >= SILENT_MS - PASS_INTERVAL_MS) reason = 'silent';
   if (!up && reason === null) return null;
   const facts = {
@@ -141,7 +143,7 @@ export function savesFacts({ persistOff, opfs, events, reports, failedReports = 
     // How many passes the storage refused something, and whether the last did.
     failedPasses: failedReports, failing: up && Boolean(events[events.length - 1].failed),
   };
-  if (!up || persistOff || opfs === 'none' || opfs === 'blocked') return facts;
+  if (!up || persistOff || opfs === 'none' || opfs === 'blocked' || elsewhere) return facts;
 
   facts.overdueMs = overdueMs;
   const all = timedPasses(events);
@@ -291,6 +293,12 @@ const NOT_KEPT = {
     advice: 'Open the page in a normal window, or allow the site to store data.',
     short: 'the browser refuses to store data (a private window, or storage blocked for this site)',
   },
+  elsewhere: {
+    title: 'Saves are not kept in this tab: the player is open in another one',
+    detail: 'One tab at a time stores the saves, and another tab of this site had them when this one started. This tab began with the saves as they were then; what you save here is lost when it is closed.',
+    advice: 'Close the other tab and load this page again.',
+    short: 'another tab stores them',
+  },
   silent: {
     title: 'Saves are not being stored',
     detail: 'The emulator stores the saves every 10 seconds and tells the page. It has not done so since it started.',
@@ -378,6 +386,7 @@ export default {
       const last = state.events[state.events.length - 1];
       saves = savesFacts({
         persistOff: persistOff(),
+        elsewhere: Boolean(ctx.page.savesElsewhere),
         opfs: state.opfs,
         events: state.events,
         reports: state.reports,

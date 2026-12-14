@@ -96,6 +96,7 @@ const page = {
   diag: null, // the Diagnostics object (diag/core.js)
   site: null, // config.json, when the host provides one
   downloads: null, // promise of the download cache (loader.js)
+  savesElsewhere: false, // another tab stores the saves; this one keeps none (holdSaves)
   app: null, // { uid, name } of the running game
   ended: null, // set once that game has closed or crashed by itself, or the emulator has stopped (onEmulatorEvent)
   source: null, // { fw, game } URLs the running game came from, { device, app, game }, or { slug }
@@ -2267,6 +2268,31 @@ async function storageWorks() {
   }
 }
 
+// One tab at a time stores the saves. Two pages writing the one store undo
+// each other's work: a page starting up finishes or clears what it finds
+// half done there, which is the other page's pass in progress. The lock is
+// held for the life of the page. A page that does not get it within a few
+// seconds (a reload waits for the page it replaces to let go) runs on what
+// was kept and keeps nothing; the diagnostics say why ("saves-not-kept").
+const SAVES_LOCK = 'eka2l1-saves';
+const SAVES_LOCK_WAIT_MS = 3000;
+
+async function holdSaves() {
+  if (!navigator.locks || typeof navigator.locks.request !== 'function') return true;
+  const timeout = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(SAVES_LOCK_WAIT_MS) : undefined;
+  return new Promise((resolve) => {
+    navigator.locks.request(SAVES_LOCK, timeout ? { signal: timeout } : { ifAvailable: true }, (lock) => {
+      resolve(Boolean(lock));
+      // Held until the page goes away.
+      return lock ? new Promise(() => {}) : undefined;
+      // Not granted in time (the request fails with the signal's reason, a
+      // TimeoutError; AbortError where a browser gives that): another page
+      // has it. Any other failure of the lock leaves saving as it was
+      // without one.
+    }).catch((error) => resolve(!(error && (error.name === 'TimeoutError' || error.name === 'AbortError'))));
+  });
+}
+
 async function loadSiteConfig() {
   try {
     const response = await fetch('config.json', { cache: 'no-store' });
@@ -2337,7 +2363,9 @@ async function main() {
   // it (a private window in Firefox). The emulator would stop while starting
   // there, so it is started without saving, and the diagnostics say why
   // (diag/memory.js: "saves-not-kept").
-  const persist = wantPersist && await storageWorks();
+  const storage = wantPersist && await storageWorks();
+  page.savesElsewhere = storage && !(await holdSaves());
+  const persist = storage ? (page.savesElsewhere ? 'read' : true) : false;
 
   showStep('Starting emulator…');
   try {

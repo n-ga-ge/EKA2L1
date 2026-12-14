@@ -145,7 +145,7 @@ test('storage-nearly-full: a download that did not fit, whatever the browser say
 });
 
 test('saves-not-kept: says why', () => {
-  for (const [reason, words] of [['off', /persist=0/], ['unsupported', /lacks the private file storage/], ['blocked', /private window/], ['silent', /has not done so/]]) {
+  for (const [reason, words] of [['off', /persist=0/], ['unsupported', /lacks the private file storage/], ['blocked', /private window/], ['elsewhere', /another tab/], ['silent', /has not done so/]]) {
     const found = memory.findings(data({ saves: kept({ kept: false, reason, passes: 0, timed: 0, setupMs: null, lastMs: null, longestMs: null, longestAgoS: null, overdueMs: null }) }));
     assert.deepEqual(codes(found), ['saves-not-kept'], reason);
     assert.equal(found[0].level, 'warn');
@@ -319,6 +319,11 @@ test('savesFacts: why saves are not kept', () => {
   assert.equal(at({ opfs: 'none' }).reason, 'unsupported');
   assert.equal(at({ opfs: 'blocked' }).reason, 'blocked');
   assert.equal(at({ opfs: 'blocked' }).overdueMs, null);
+  // Another tab stores them: nothing is expected of this one, not even late.
+  assert.equal(at({ elsewhere: true }).reason, 'elsewhere');
+  assert.equal(at({ elsewhere: true, now: 600000 }).reason, 'elsewhere');
+  assert.equal(at({ elsewhere: true }).overdueMs, null);
+  assert.equal(at({ elsewhere: true, persistOff: true }).reason, 'off');
   // 70 seconds without one report, with the page in view: the first pass is
   // due after ten and is given a minute.
   assert.equal(at({ now: 31000 }).kept, true);

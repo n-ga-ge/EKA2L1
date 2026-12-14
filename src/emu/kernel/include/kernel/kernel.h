@@ -479,6 +479,9 @@ namespace eka2l1 {
         std::int32_t utc_offset();
         void set_base_time(std::uint64_t time);
 
+        // Exec::NotifyChanges: tells every change notifier of the given changes.
+        void notify_changes(const std::uint32_t changes);
+
         void reschedule();
         void unschedule_wakeup();
         void prepare_reschedule();
