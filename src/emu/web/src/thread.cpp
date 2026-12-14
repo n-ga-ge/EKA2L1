@@ -38,20 +38,20 @@ namespace eka2l1::web {
 
         int width = 0, height = 0;
         emscripten_get_canvas_element_size(state.canvas_selector.c_str(), &width, &height);
-        state.surface_size = eka2l1::vec2(width, height);
-        state.graphics_driver->update_surface_size(state.surface_size);
+        state.surface_packed.store(web::emulator::pack_size(width, height), std::memory_order_release);
+        state.graphics_driver->update_surface_size(state.surface_size());
 
         state.graphics_driver->set_display_hook([&state]() {
             state.frames.fetch_add(1, std::memory_order_relaxed);
 
             // Resize requests from the page are applied here, on the thread
             // that owns the canvas, and take effect with the next frame.
-            const int width = state.wanted_width.exchange(0);
-            const int height = state.wanted_height.exchange(0);
-            if (width > 0 && height > 0 && (width != state.surface_size.x || height != state.surface_size.y)) {
-                emscripten_set_canvas_element_size(state.canvas_selector.c_str(), width, height);
-                state.surface_size = eka2l1::vec2(width, height);
-                state.graphics_driver->update_surface_size(state.surface_size);
+            const eka2l1::vec2 wanted = web::emulator::unpack_size(state.wanted_size.exchange(0));
+            const eka2l1::vec2 current = state.surface_size();
+            if (wanted.x > 0 && wanted.y > 0 && (wanted.x != current.x || wanted.y != current.y)) {
+                emscripten_set_canvas_element_size(state.canvas_selector.c_str(), wanted.x, wanted.y);
+                state.surface_packed.store(web::emulator::pack_size(wanted.x, wanted.y), std::memory_order_release);
+                state.graphics_driver->update_surface_size(wanted);
             }
 
             if (state.wanted_shader_pending.exchange(false)) {

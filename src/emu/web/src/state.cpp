@@ -75,7 +75,7 @@ namespace eka2l1::web {
     }
 
     void emulator::draw(drivers::graphics_command_builder &builder, epoc::screen *scr) {
-        const eka2l1::vec2 swapchain_size = surface_size;
+        const eka2l1::vec2 swapchain_size = surface_size();
 
         eka2l1::rect viewport;
         viewport.size = swapchain_size;
