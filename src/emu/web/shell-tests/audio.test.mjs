@@ -57,7 +57,7 @@ test('outputState: every case', () => {
   assert.equal(state({ error: 'no' }), 'failed');
   assert.equal(state({}), 'waiting');
   assert.equal(state({ contextState: 'running' }), 'running');
-  assert.equal(state({ contextState: 'running', muted: true }), 'running');
+  assert.equal(state({ contextState: 'running', muted: true }), 'muted');
   assert.equal(state({ contextState: 'suspended' }), 'suspended');
   assert.equal(state({ contextState: 'interrupted' }), 'suspended');
   assert.equal(state({ contextState: 'suspended', muted: true }), 'muted');

@@ -337,8 +337,7 @@ EMSCRIPTEN_KEEPALIVE void eka2l1_web_debug_animation_frames(int mode) {
 // Backing size of the canvas in pixels. Applied by the graphics thread with
 // the next frame the guest presents.
 EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_surface_size(int width, int height) {
-    state.wanted_height = height;
-    state.wanted_width = width;
+    state.wanted_size.store(web::emulator::pack_size(width, height));
 }
 
 // Chooses how the guest screen is scaled to the canvas: an empty name for
@@ -438,8 +437,8 @@ int main(int argc, char **argv) {
 
     persist_enabled = persist;
     if (persist) {
-        web::persist::start("/eka2l1/data", [](std::uint64_t ticket) {
-            notify_page(("saved:" + std::to_string(ticket)).c_str());
+        web::persist::start("/eka2l1/data", [](std::uint64_t ticket, bool stored) {
+            notify_page(((stored ? "saved:" : "save-failed:") + std::to_string(ticket)).c_str());
         });
     }
 

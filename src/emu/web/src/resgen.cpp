@@ -147,14 +147,27 @@ namespace eka2l1::web {
             all.insert(all.end(), record.begin(), record.end());
 
             // Leave out the oldest whole records past the limit.
+            // A file that does not read as whole records (cut short by a tab
+            // closed while it was written, or damaged) is dropped and only the
+            // new record kept. The lengths are summed in 64 bits: size_t is 32
+            // bits here, and a damaged length would wrap around.
             std::size_t start = 0;
             while (all.size() - start > KEEP_BYTES) {
-                const std::size_t game_end = start + 8 + le(all, start + 4);
-                if (le(all, start) != MAGIC || game_end + 4 > all.size()) {
+                if (start + 8 > all.size() || le(all, start) != MAGIC) {
                     start = all.size() - record.size();
                     break;
                 }
-                start = game_end + 4 + le(all, game_end);
+                const std::uint64_t game_end = static_cast<std::uint64_t>(start) + 8 + le(all, start + 4);
+                if (game_end + 4 > all.size()) {
+                    start = all.size() - record.size();
+                    break;
+                }
+                const std::uint64_t next = game_end + 4 + le(all, static_cast<std::size_t>(game_end));
+                if (next > all.size()) {
+                    start = all.size() - record.size();
+                    break;
+                }
+                start = static_cast<std::size_t>(next);
             }
 
             if (std::FILE *out = std::fopen(path.c_str(), "wb")) {

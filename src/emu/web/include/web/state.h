@@ -61,14 +61,31 @@ namespace eka2l1::web {
         std::size_t system_reset_cbh = 0;
         int present_status = 0;
 
-        // Canvas the graphics thread renders to, and its backing size in pixels.
+        // Canvas the graphics thread renders to, and its backing size in
+        // pixels. Only the graphics thread changes it; the guest's thread
+        // reads it for every frame it draws, so it is kept in one word
+        // (pack_size), whose halves are always read and written together.
         std::string canvas_selector;
-        eka2l1::vec2 surface_size{ 0, 0 };
+        std::atomic<std::uint64_t> surface_packed{ 0 };
 
-        // Size the page asked for; the graphics thread, which owns the canvas,
-        // applies it before the next present. Zero means no request.
-        std::atomic<int> wanted_width{ 0 };
-        std::atomic<int> wanted_height{ 0 };
+        // Size the page asked for, packed the same way; the graphics thread,
+        // which owns the canvas, applies it before the next present. Zero
+        // means no request. One word, so that a frame between the page's
+        // writes of the width and the height cannot take one without the
+        // other and lose the request.
+        std::atomic<std::uint64_t> wanted_size{ 0 };
+
+        static std::uint64_t pack_size(const int width, const int height) {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(width)) << 32) | static_cast<std::uint32_t>(height);
+        }
+
+        static eka2l1::vec2 unpack_size(const std::uint64_t packed) {
+            return eka2l1::vec2(static_cast<int>(static_cast<std::uint32_t>(packed >> 32)), static_cast<int>(static_cast<std::uint32_t>(packed)));
+        }
+
+        eka2l1::vec2 surface_size() const {
+            return unpack_size(surface_packed.load(std::memory_order_acquire));
+        }
 
         // Draw the guest screen through the driver's upscale shader instead of
         // plain nearest/linear filtering. The page's choice is handed to the

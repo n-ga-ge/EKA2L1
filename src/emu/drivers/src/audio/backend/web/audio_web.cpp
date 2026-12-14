@@ -151,7 +151,13 @@ namespace eka2l1::drivers {
             if (attached) {
                 // Follow the audio clock: keep a fixed amount queued ahead of the worklet.
                 const std::uint32_t fill = ring_.write_pos.load(std::memory_order_relaxed) - ring_.read_pos.load(std::memory_order_acquire);
-                const std::uint32_t target = rate * TARGET_FILL_MS / 1000;
+                // Never more than the ring holds less a block: an output of
+                // 384 kHz (a DAC set so, which Chrome takes as the context's
+                // rate) would want 23,040 frames queued in a ring of 16,384,
+                // and the mixer would write over what the worklet has yet to
+                // play.
+                const std::uint32_t target = std::min<std::uint32_t>(rate * TARGET_FILL_MS / 1000,
+                    ring_.capacity - static_cast<std::uint32_t>(MAX_BLOCK_FRAMES));
                 frames = (fill < target) ? (target - fill) : 0;
                 owed = 0.0;
 

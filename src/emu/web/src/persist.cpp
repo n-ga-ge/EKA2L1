@@ -4,6 +4,7 @@
 
 #include <emscripten/wasmfs.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -167,24 +168,37 @@ namespace eka2l1::web::persist {
                 return true;
             }
 
-            // Storage without rename: copy, then drop the staged file.
-            const bool copied = mirror_file(staged, target);
+            // Storage without rename: copy, then drop the staged file. A copy
+            // that failed (storage full) has cut the target short, so the
+            // staged file is the only whole copy: it stays, and so does the
+            // journal (apply_journal), for the next start to try again.
+            if (!mirror_file(staged, target)) {
+                return false;
+            }
             fs::remove(staged, ec);
-            return copied;
+            return true;
         }
 
         // Carries out a journal: promote every "W" entry, delete every "D".
-        void apply_journal(const std::vector<std::pair<char, std::string>> &entries) {
+        // Returns the names whose promotion failed; while there are any, the
+        // journal is kept, so that recover() finishes it on the next start.
+        std::vector<std::string> apply_journal(const std::vector<std::pair<char, std::string>> &entries) {
             std::error_code ec;
+            std::vector<std::string> failed;
             for (const auto &[kind, name] : entries) {
                 const fs::path target = fs::path(STORE_ROOT) / name;
                 if (kind == 'W') {
-                    promote(target);
+                    if (!promote(target)) {
+                        failed.push_back(name);
+                    }
                 } else {
                     fs::remove(target, ec);
                 }
             }
-            fs::remove(JOURNAL, ec);
+            if (failed.empty()) {
+                fs::remove(JOURNAL, ec);
+            }
+            return failed;
         }
 
         bool write_journal(const std::vector<std::pair<char, std::string>> &entries) {
@@ -250,8 +264,11 @@ namespace eka2l1::web::persist {
             }
         }
 
-        std::size_t pass(const std::string &live_root) {
+        // Returns false when something that changed could not be stored (the
+        // storage refused it, or is full); it is tried again by the next pass.
+        bool pass(const std::string &live_root) {
             std::error_code ec;
+            bool ok = true;
             std::map<std::string, signature> current;
 
             if (fs::exists(live_root, ec)) {
@@ -272,10 +289,23 @@ namespace eka2l1::web::persist {
 
                 fs::path target = fs::path(STORE_ROOT) / name;
                 target += STAGED_SUFFIX;
-                if (mirror_file(fs::path(live_root) / name, target)) {
-                    entries.emplace_back('W', name);
-                    staged[name] = sig;
+                const fs::path live = fs::path(live_root) / name;
+                if (!mirror_file(live, target)) {
+                    fs::remove(target, ec);
+                    ok = false;
+                    continue;
                 }
+                // A file the game wrote to while it was copied (a save made
+                // just as the tab is closed) may be half old and half new:
+                // it waits for the next pass rather than replace a whole one.
+                std::error_code stat_ec;
+                const signature after{ fs::file_size(live, stat_ec), fs::last_write_time(live, stat_ec) };
+                if (stat_ec || !(after == sig)) {
+                    fs::remove(target, ec);
+                    continue;
+                }
+                entries.emplace_back('W', name);
+                staged[name] = sig;
             }
 
             for (const auto &[name, sig] : saved) {
@@ -285,7 +315,7 @@ namespace eka2l1::web::persist {
             }
 
             if (entries.empty()) {
-                return 0;
+                return ok;
             }
 
             // The journal is the commit point.
@@ -297,20 +327,24 @@ namespace eka2l1::web::persist {
                         fs::remove(target, ec);
                     }
                 }
-                return 0;
+                return false;
             }
 
-            apply_journal(entries);
+            const std::vector<std::string> failed = apply_journal(entries);
 
             for (const auto &[kind, name] : entries) {
                 if (kind == 'W') {
-                    saved[name] = staged[name];
+                    // One that was not promoted is not what the store holds:
+                    // it is staged again by the next pass.
+                    if (std::find(failed.begin(), failed.end(), name) == failed.end()) {
+                        saved[name] = staged[name];
+                    }
                 } else {
                     saved.erase(name);
                 }
             }
 
-            return entries.size();
+            return ok && failed.empty();
         }
     }
 
@@ -342,7 +376,7 @@ namespace eka2l1::web::persist {
         return restored > 0;
     }
 
-    void start(const std::string &live_root, std::function<void(std::uint64_t)> on_pass) {
+    void start(const std::string &live_root, std::function<void(std::uint64_t, bool)> on_pass) {
         if (!mounted) {
             return;
         }
@@ -370,7 +404,7 @@ namespace eka2l1::web::persist {
                     covers = requested;
                 }
 
-                pass(live_root);
+                const bool stored = pass(live_root);
 
                 {
                     std::lock_guard<std::mutex> guard(lock);
@@ -378,7 +412,7 @@ namespace eka2l1::web::persist {
                 }
 
                 if (on_pass) {
-                    on_pass(covers);
+                    on_pass(covers, stored);
                 }
             }
         }).detach();

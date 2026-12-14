@@ -159,6 +159,7 @@ test('saves-not-kept: storage refused before the emulator is up says that this c
   const blocked = facts([], { opfs: 'blocked', since: NaN, now: 60000 });
   assert.deepEqual(blocked, {
     kept: false, reason: 'blocked', up: false, played: false, passes: 0, timed: 0, setupMs: null, lastMs: null, longestMs: null, longestAgoS: null, overdueMs: null,
+    failedPasses: 0, failing: false,
   });
   const found = memory.findings(data({ heap: null, saves: blocked, downloads: null }));
   assert.deepEqual(codes(found), ['saves-not-kept']);
@@ -189,6 +190,29 @@ test('save-slow: a pass that took long, or one that does not end', () => {
   assert.deepEqual(codes(memory.findings(data({ saves: kept({ played: false, passes: 0, timed: 0, setupMs: null, lastMs: null, longestMs: null, longestAgoS: null, overdueMs: 15000 }) }))), []);
   // Saves that are not kept are not slow as well.
   assert.deepEqual(codes(memory.findings(data({ saves: kept({ kept: false, reason: 'silent', overdueMs: 25000 }) }))), ['saves-not-kept']);
+});
+
+test('save-failed: while the last pass was refused, not after one that stored it all', () => {
+  const found = memory.findings(data({ saves: kept({ failedPasses: 3, failing: true }) }));
+  assert.deepEqual(codes(found), ['save-failed']);
+  assert.equal(found[0].level, 'warn');
+  assert.match(found[0].detail, /3 times since the page opened/);
+  assert.match(found[0].advice, /[Ee]xport/);
+  assert.doesNotMatch(memory.findings(data({ saves: kept({ failedPasses: 1, failing: true }) }))[0].detail, /times/);
+  assert.deepEqual(codes(memory.findings(data({ saves: kept({ failedPasses: 2, failing: false }) }))), []);
+  // Saves that are not kept at all are that finding alone.
+  assert.deepEqual(codes(memory.findings(data({ saves: kept({ kept: false, reason: 'silent', failing: true }) }))), ['saves-not-kept']);
+});
+
+test('save-failed: the facts come from the reports', () => {
+  const events = [{ t: 0, n: 0, quiet: true, played: false }, { t: 10000, n: 0, quiet: true, played: true, failed: true }];
+  const refused = facts(events, { failedReports: 1, since: 10000, now: 12000 });
+  assert.equal(refused.failedPasses, 1);
+  assert.equal(refused.failing, true);
+  events.push({ t: 20000, n: 0, quiet: true, played: true });
+  const stored = facts(events, { failedReports: 1, since: 20000, now: 22000 });
+  assert.equal(stored.failedPasses, 1);
+  assert.equal(stored.failing, false);
 });
 
 test('every finding has its texts and one of the section\'s codes', () => {
@@ -259,6 +283,7 @@ test('savesFacts: kept, with the passes of the start-up apart from the others', 
   const known = facts(events, { since: last, now: last + 4000 });
   assert.deepEqual(known, {
     kept: true, reason: null, up: true, played: true, passes: 5, timed: 3, setupMs: 5000, lastMs: 2, longestMs: 350, longestAgoS: 14, overdueMs: 0,
+    failedPasses: 0, failing: false,
   });
   // Storing took long before the game ran; that is not found slow.
   assert.deepEqual(memory.findings(data({ saves: known })), []);

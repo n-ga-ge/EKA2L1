@@ -14,17 +14,29 @@
 
 namespace eka2l1::common {
     // A guest asking for the phone's browser opens the link in a new tab. The
-    // page may block it as a popup when no user gesture is active.
+    // page may block it as a popup when no user gesture is active. Only a web
+    // address is opened: the text comes from a game, or from what the page's
+    // online services handed the game, and a javascript: or data: address
+    // would run in the site's own origin. One without a scheme
+    // ("www.n-gage.com") is taken as http, as the phone's browser does.
     bool launch_browser(const std::string &url) {
         // The call is asynchronous, so the page gets its own copy to free.
         char *copy = static_cast<char *>(std::malloc(url.size() + 1));
         std::memcpy(copy, url.c_str(), url.size() + 1);
 
         MAIN_THREAD_ASYNC_EM_ASM({
-            const target = UTF8ToString($0);
+            const text = UTF8ToString($0).trim();
             _free($0);
-            if (typeof window !== 'undefined') {
-                window.open(target, '_blank', 'noopener');
+            let target = null;
+            try {
+                target = new URL(/^[a-z][a-z0-9+.-]*:/i.test(text) ? text : 'http://' + text);
+            } catch (error) {
+                target = null;
+            }
+            if (!target || (target.protocol !== 'http:' && target.protocol !== 'https:')) {
+                console.warn('The game asked to open an address that is not a web page: ' + text);
+            } else if (typeof window !== 'undefined') {
+                window.open(target.href, '_blank', 'noopener');
             }
         }, copy);
         return true;
