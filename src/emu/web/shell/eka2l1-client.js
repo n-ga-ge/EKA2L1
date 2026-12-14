@@ -299,8 +299,10 @@ export class Eka2l1 {
   }
 
   // Writes the phone's memory (the saves) to persistent storage now. Resolves once a
-  // storage pass that began after this call has finished, so everything
-  // written before it is safe; resolves at once when persistence is off.
+  // storage pass that began after this call has finished: true when it stored
+  // everything written before the call, false when the storage refused some
+  // of it (it is full, for instance; the emulator tries again every few
+  // seconds) and at once when persistence is off.
   save() {
     return new Promise((resolve) => {
       const ticket = this.module._eka2l1_web_save();
@@ -308,6 +310,7 @@ export class Eka2l1 {
       const done = (stored) => { off(); clearTimeout(timer); resolve(stored); };
       const off = this.onEvent((name) => {
         if (name.startsWith('saved:') && Number(name.slice(6)) >= ticket) done(true);
+        else if (name.startsWith('save-failed:') && Number(name.slice(12)) >= ticket) done(false);
       });
       const timer = setTimeout(() => done(false), 60000);
     });
@@ -343,9 +346,15 @@ export class Eka2l1 {
   pause() { return this.call('POST', '/v1/emulator/pause'); }
   resume() { return this.call('POST', '/v1/emulator/resume'); }
 
+  // Mute silences the output and leaves it running: the worklet goes on
+  // reading the ring, so the emulator's mixer goes on pulling the game's
+  // streams at the pace of the sound card. A suspended context stops that
+  // pull, and a game that waits for its sound (a song's position, a buffer
+  // to fill, a clip that ends) would stand still while muted. Pausing the
+  // game is what suspends the context (app.js).
   setMuted(muted) {
-    if (!this.audio) return;
-    if (muted) this.audio.suspend(); else this.audio.resume();
+    this.muted = Boolean(muted);
+    if (this.gain) this.gain.gain.value = this.muted ? 0 : 1;
   }
 
   // Starts audio output. Must run inside a user gesture (click or key press),
@@ -381,7 +390,9 @@ export class Eka2l1 {
         outputChannelCount: [2],
         processorOptions: { memory: this.module.wasmMemory, ring },
       });
-      node.connect(context.destination);
+      const gain = new GainNode(context, { gain: this.muted ? 0 : 1 });
+      node.connect(gain).connect(context.destination);
+      this.gain = gain;
     } catch (error) {
       // Why sound could not be started, for the diagnostics (diag/audio.js).
       this.audioError = String(error && error.message ? error.message : error);

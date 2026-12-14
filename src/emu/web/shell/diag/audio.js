@@ -52,7 +52,7 @@ const perMinute = (count, seconds) => (count === null || !(seconds > 0) ? null :
 //   unsupported  the browser has no AudioContext or no AudioWorklet
 //   failed       starting sound threw an error
 //   waiting      no click or key press yet, so no AudioContext
-//   muted        suspended by the visitor's "Mute"
+//   muted        silenced by the visitor's "Mute" (it runs on, silent)
 //   paused       suspended because the game is paused
 //   suspended    suspended by the browser
 //   closed       the context was closed
@@ -61,7 +61,7 @@ export function outputState({ supported, error, contextState, muted, paused }) {
   if (!supported) return 'unsupported';
   if (error) return 'failed';
   if (!contextState) return 'waiting';
-  if (contextState === 'running') return 'running';
+  if (contextState === 'running') return muted ? 'muted' : 'running';
   if (contextState === 'closed') return 'closed';
   // 'suspended', and Safari's 'interrupted'.
   return muted ? 'muted' : paused ? 'paused' : 'suspended';
