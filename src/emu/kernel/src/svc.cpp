@@ -3287,6 +3287,11 @@ namespace eka2l1::epoc {
         return epoc::error_none;
     }
 
+    BRIDGE_FUNC(void, notify_changes, std::uint32_t changes) {
+        // Exec::NotifyChanges (TLocale::Set and such): every change notifier hears of the change.
+        kern->notify_changes(changes);
+    }
+
     /* MESSAGE QUEUE */
     BRIDGE_FUNC(std::int32_t, message_queue_notify_data_available, const kernel::handle h, eka2l1::ptr<epoc::request_status> sts) {
         kernel::thread *request_thread = kern->crr_thread();
@@ -3580,6 +3585,15 @@ namespace eka2l1::epoc {
 
     BRIDGE_FUNC(std::int32_t, set_exception_handler_eka1, address handler, std::uint32_t mask, kernel::handle h) {
         return set_exception_handler(kern, h, handler, mask);
+    }
+
+    BRIDGE_FUNC(void, modify_exception_mask_eka1, std::uint32_t clear_mask, std::uint32_t set_mask, kernel::handle h) {
+        // RThread::ModifyExceptionMask on EKA1: the handle comes last, as in SetExceptionHandler.
+        kernel::thread *thr = kern->get<kernel::thread>(h);
+
+        if (thr) {
+            thr->set_exception_mask((thr->get_exception_mask() & ~clear_mask) | set_mask);
+        }
     }
 
     BRIDGE_FUNC(std::int32_t, raise_exception, kernel::handle h, std::int32_t type) {
@@ -6419,6 +6433,7 @@ namespace eka2l1::epoc {
         BRIDGE_REGISTER(0xE0, leave_start),
         BRIDGE_REGISTER(0xE1, leave_end),
         BRIDGE_REGISTER(0xE3, get_module_name_from_address),
+        BRIDGE_REGISTER(0xE4, notify_changes),
         BRIDGE_REGISTER(0xE6, session_security_info),
         BRIDGE_REGISTER(0xE9, btrace_out),
         BRIDGE_REGISTER(0xF6, thread_user_exiting),
@@ -6606,6 +6621,7 @@ namespace eka2l1::epoc {
         BRIDGE_REGISTER(0xDF, leave_start),
         BRIDGE_REGISTER(0xE0, leave_end),
         BRIDGE_REGISTER(0xE2, get_module_name_from_address),
+        BRIDGE_REGISTER(0xE3, notify_changes),
         BRIDGE_REGISTER(0xE5, session_security_info),
         BRIDGE_REGISTER(0xE8, btrace_out)
     };
@@ -6799,6 +6815,7 @@ namespace eka2l1::epoc {
         BRIDGE_REGISTER(0xDE, leave_start),
         BRIDGE_REGISTER(0xDF, leave_end),
         BRIDGE_REGISTER(0xE1, get_module_name_from_address),
+        BRIDGE_REGISTER(0xE2, notify_changes),
         BRIDGE_REGISTER(0xE4, session_security_info),
         BRIDGE_REGISTER(0xE7, btrace_out)
     };
@@ -6926,6 +6943,7 @@ namespace eka2l1::epoc {
         BRIDGE_REGISTER(0xC0007B, add_event),
         BRIDGE_REGISTER(0xC00097, debug_command_execute),
         BRIDGE_REGISTER(0xC0009F, set_exception_handler_eka1),
+        BRIDGE_REGISTER(0xC000A0, modify_exception_mask_eka1),
         BRIDGE_REGISTER(0xC000A1, raise_exception_eka1),
         BRIDGE_REGISTER(0xC000BF, session_send_sync_eka1),
         BRIDGE_REGISTER(0xC10000, hle_dispatch),
@@ -7058,6 +7076,7 @@ namespace eka2l1::epoc {
         BRIDGE_REGISTER(0xC0007B, add_event),
         BRIDGE_REGISTER(0xC00097, debug_command_execute),
         BRIDGE_REGISTER(0xC0009F, set_exception_handler_eka1),
+        BRIDGE_REGISTER(0xC000A0, modify_exception_mask_eka1),
         BRIDGE_REGISTER(0xC000A1, raise_exception_eka1),
         BRIDGE_REGISTER(0xC000BF, session_send_sync_eka1),
         BRIDGE_REGISTER(0xC000F2, timer_after_ticks_eka1),
@@ -7182,6 +7201,7 @@ namespace eka2l1::epoc {
         BRIDGE_REGISTER(0xC0007B, add_event),
         BRIDGE_REGISTER(0xC00097, debug_command_execute),
         BRIDGE_REGISTER(0xC0009F, set_exception_handler_eka1),
+        BRIDGE_REGISTER(0xC000A0, modify_exception_mask_eka1),
         BRIDGE_REGISTER(0xC000A1, raise_exception_eka1),
         BRIDGE_REGISTER(0xC000BF, session_send_sync_eka1),
         BRIDGE_REGISTER(0xC10000, hle_dispatch),

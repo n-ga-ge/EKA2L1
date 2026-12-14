@@ -78,6 +78,14 @@ namespace eka2l1 {
             req_info_.complete(epoc::error_none);
         }
 
+        void change_notifier::notify(const std::uint32_t changes) {
+            changes_ |= changes;
+
+            if (changes_ && !req_info_.empty()) {
+                req_info_.complete(static_cast<int>(std::exchange(changes_, 0)));
+            }
+        }
+
         void change_notifier::do_state(common::chunkyseri &seri) {
             req_info_.do_state(seri);
             seri.absorb(changes_);

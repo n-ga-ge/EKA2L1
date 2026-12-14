@@ -186,6 +186,14 @@ namespace eka2l1 {
         wiping_ = false;
     }
 
+    void kernel_system::notify_changes(const std::uint32_t changes) {
+        for (auto &obj : change_notifiers_) {
+            if (obj) {
+                reinterpret_cast<kernel::change_notifier *>(obj.get())->notify(changes);
+            }
+        }
+    }
+
     void kernel_system::reset() {
         wipeout();
 
