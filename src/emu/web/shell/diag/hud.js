@@ -175,12 +175,19 @@ export const LINES = [
 
 // The time between the frames the game presents, from readings of the frame
 // counter. Each reading that finds the counter moved gives the time since the
-// reading that last did, shared out over the frames presented since: so a
-// frame's time is known to within one reading (an animation frame, 17 ms on
-// most screens), and a page that was held up for a while spreads the time
-// evenly over the frames it missed. `list` holds the last `capacity` times in
-// milliseconds, oldest first, with null where they do not join up: a pause,
-// or readings that stopped for more than a second (the page was hidden).
+// reading that last did, shared out over the frames presented since, and a
+// page that was held up for a while spreads the time evenly over the frames
+// it missed. `list` holds the last `capacity` times in milliseconds, oldest
+// first, with null where they do not join up: a pause, or readings that
+// stopped for more than a second (the page was hidden).
+//
+// The time of a frame is the one the emulator gives its newest frame
+// (`at`, emu.frameTime()), where there is one. The time of the reading is
+// only near it: the page reads the counter on its own animation frames, and
+// the graphics thread presents on the same beat, a fraction of a millisecond
+// apart, so a frame is seen now in the reading of its own refresh and now in
+// the next one. Shadowkey's even 50 ms frames (three refreshes) then read as
+// 17 and 67 ms a few times a second, a stutter the game does not have.
 export class Pacer {
   constructor(capacity = FRAMES_KEPT) {
     this.capacity = capacity;
@@ -188,11 +195,14 @@ export class Pacer {
     this.changed = false; // something was added since the reader last set this to false
     this.readAt = null; // the last reading; null: not reading
     this.frames = 0;
-    this.frameAt = null; // the reading that last saw a frame; null: waiting for the first
+    this.frameAt = null; // when the frame last seen came; null: waiting for the first
   }
 
-  // A reading: `now` in milliseconds, `frames` the counter.
-  tick(now, frames) {
+  // A reading: `now` in milliseconds, `frames` the counter, `at` when the
+  // newest of those frames was presented (on the same clock as `now`), or
+  // null where that is not known. A time that does not fit (not after the
+  // frame before, or far from the reading: another clock) is not used.
+  tick(now, frames, at = null) {
     if (this.readAt === null || now - this.readAt > TICK_GAP_MS || frames < this.frames) {
       // Starting, or starting again: the next frame seen is where the
       // measuring begins, because when the one before it came is not known.
@@ -204,14 +214,16 @@ export class Pacer {
     this.readAt = now;
     const count = frames - this.frames;
     if (count <= 0) return;
+    const fits = Number.isFinite(at) && Math.abs(now - at) < TICK_GAP_MS && (this.frameAt === null || at > this.frameAt);
+    const when = fits ? at : now;
     if (this.frameAt !== null) {
-      const each = (now - this.frameAt) / count;
+      const each = (when - this.frameAt) / count;
       for (let i = Math.min(count, this.capacity); i > 0; i--) this.list.push(each);
       this.trim();
       this.changed = true;
     }
     this.frames = frames;
-    this.frameAt = now;
+    this.frameAt = when;
   }
 
   // The readings stop (a pause, the game ended, the overlay was closed): what
@@ -534,7 +546,9 @@ class Hud {
       this.write(this.parts.stretch, 'no measurement');
       this.ask();
     }
-    this.pacer.tick(now, page.emu.frames());
+    // The counter first, then the time (eka2l1-client.js: frameTime).
+    const frames = page.emu.frames();
+    this.pacer.tick(now, frames, typeof page.emu.frameTime === 'function' ? page.emu.frameTime() : null);
     if (this.pacer.changed && now - this.drawnAt >= REDRAW_MS) {
       this.drawnAt = now;
       this.drawPace();

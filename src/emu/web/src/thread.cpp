@@ -42,7 +42,10 @@ namespace eka2l1::web {
         state.graphics_driver->update_surface_size(state.surface_size());
 
         state.graphics_driver->set_display_hook([&state]() {
-            state.frames.fetch_add(1, std::memory_order_relaxed);
+            // The time first, then the count: a page that reads the count
+            // and then the time never gets a time older than the count.
+            state.frame_time.store(emscripten_get_now());
+            state.frames.fetch_add(1);
 
             // Resize requests from the page are applied here, on the thread
             // that owns the canvas, and take effect with the next frame.

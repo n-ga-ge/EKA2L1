@@ -53,6 +53,8 @@ namespace eka2l1::web {
         std::atomic<bool> stage_two_inited{ false };
         std::atomic<bool> has_surface{ false };
         std::atomic<std::uint64_t> frames{ 0 };
+        // When the newest of them was presented (eka2l1_web_frame_time).
+        std::atomic<double> frame_time{ 0.0 };
 
         common::semaphore pause_sema;
         common::event graphics_init_done;
