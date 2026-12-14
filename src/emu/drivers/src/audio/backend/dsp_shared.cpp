@@ -135,7 +135,10 @@ namespace eka2l1::drivers {
         more_requested = false;
         last_write_samples_.store(0, std::memory_order_relaxed);
 
-        buffer_.reset();
+        {
+            const std::lock_guard<std::mutex> guard(buffer_reset_lock_);
+            buffer_.reset();
+        }
 
         return true;
     }
@@ -219,7 +222,11 @@ namespace eka2l1::drivers {
             }
         }
 
-        std::size_t frame_to_wrote = buffer_.pop(buffer, frame_count * channels_) / channels_;
+        std::size_t frame_to_wrote = 0;
+        {
+            const std::lock_guard<std::mutex> guard(buffer_reset_lock_);
+            frame_to_wrote = buffer_.pop(buffer, frame_count * channels_) / channels_;
+        }
 
         samples_copied_.fetch_add(frame_to_wrote * channels_, std::memory_order_relaxed);
 

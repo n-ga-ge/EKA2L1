@@ -46,6 +46,16 @@ namespace eka2l1::drivers {
         std::unique_ptr<drivers::audio_output_stream> stream_;
 
         common::ring_buffer<std::uint16_t, RING_BUFFER_MAX_SAMPLE_COUNT> buffer_;
+
+        // The ring has one writer (the guest thread) and one reader (the render
+        // callback), which need no lock between them, but stop() empties it from
+        // the guest thread by moving the reader's index too. A pop under way then
+        // stores its own read index over the reset one, and the ring's size wraps
+        // to billions: the stream plays whatever the ring held before, over and
+        // over, and never asks the guest for more until the next stop. The reset
+        // and the pop are kept apart.
+        std::mutex buffer_reset_lock_;
+
         std::size_t avg_frame_count_;
 
         bool virtual_stop;
