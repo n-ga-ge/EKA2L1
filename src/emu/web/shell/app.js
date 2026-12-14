@@ -145,6 +145,15 @@ async function changeEmulator(method, target, body = null, stillWanted = () => t
   }
 }
 
+// changeEmulator() for a change the page cannot go on without (pause,
+// resume, ending a session, launching): throws when it was refused, as
+// emu.call() does, and returns the parsed answer.
+async function mustChange(method, target, body = null) {
+  const response = await changeEmulator(method, target, body);
+  if (!response.ok) throw new Error(`${method} ${target} failed (${response.status}): ${response.text()}`);
+  return response.type.startsWith('application/json') ? response.json() : response;
+}
+
 function escapeHtml(text) {
   return String(text).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 }
@@ -267,7 +276,7 @@ async function launch(app) {
   if (!(page.ended && page.ended.stopped)) page.ended = null;
   page.launched = Date.now();
   if (app.beside) await launchBeside(app);
-  else await page.emu.call('POST', `/v1/apps/${app.uid}/launch`);
+  else await mustChange('POST', `/v1/apps/${app.uid}/launch`);
   performance.mark('eka2l1:launched'); // read back by the diagnostics, as the mark in wireSetup
   page.app = app;
   launches += 1;
@@ -283,12 +292,15 @@ async function launch(app) {
   applyBindings();
   applyDisplay();
   watchDevice();
+  page.input.resendHeld();
   setStatus(app.name);
   // It can have ended already, before the launch request was answered.
   if (page.ended) showEnded();
   refreshControls();
   // After a restart in a multiplayer room: the link comes up again.
   if (page.net) page.net.release();
+  // The tab may have been hidden while the game loaded.
+  followVisibility();
 }
 
 // An N-Gage 2.0 game is started as on a phone: the N-Gage application first,
@@ -737,8 +749,10 @@ function renderControls() {
     : 'This layout has been customised.';
 
   const chips = (key, device) => el('div', { class: 'chips' },
-    (bindings[device][key] || []).map((input) => el('button', { type: 'button', class: 'chip', title: 'Remove', data: { device, key, input } },
-      device === 'keyboard' ? keyName(input) : padName(input))),
+    (bindings[device][key] || []).map((input) => {
+      const name = device === 'keyboard' ? keyName(input) : padName(input);
+      return el('button', { type: 'button', class: 'chip', title: 'Remove', 'aria-label': `Remove ${name}`, data: { device, key, input } }, name);
+    }),
     el('button', { type: 'button', class: 'chip add', title: 'Add a binding', data: { device, key } }, '+'));
 
   $('bindings').tBodies[0].replaceChildren(...keysFor(page.platform).map(({ id, label }) => el('tr', null,
@@ -752,20 +766,32 @@ function editableBindings(profile) {
   return settings.bindings[profile.id];
 }
 
+// Which click recorded the binding being listened for: a capture that a
+// newer click replaced or cancelled leaves the table to that click.
+let captureTicket = 0;
+
 async function onBindingClick(event) {
   const chip = event.target.closest('.chip');
   if (!chip) return;
 
   const profile = activeProfile();
   const { device, key } = chip.dataset;
+  const ticket = ++captureTicket;
 
-  if (!chip.classList.contains('add')) {
+  if (chip.classList.contains('listening')) {
+    // A second click on "Press a key…" cancels: a keyboard capture takes
+    // every key as the binding, Escape and Tab included.
+    page.input.cancelCapture();
+  } else if (!chip.classList.contains('add')) {
+    page.input.cancelCapture();
     const table = editableBindings(profile)[device];
     table[key] = (table[key] || []).filter((input) => input !== chip.dataset.input);
   } else {
     chip.classList.add('listening');
     chip.textContent = device === 'keyboard' ? 'Press a key…' : 'Press a button…';
+    chip.title = 'Click again to cancel';
     const input = await page.input.captureNext(device);
+    if (ticket !== captureTicket) return;
     if (input) {
       const table = editableBindings(profile)[device];
       // One host input presses one N-Gage key: take it away from any other.
@@ -1961,16 +1987,25 @@ async function setPaused(paused, byUser) {
   // then on nothing is sent to it (see the Input's send), and a key left
   // down would be down for the game, and repeating, when it goes on.
   if (paused) page.input.releaseAll();
+  const before = { paused: page.paused, userPaused: page.userPaused };
   page.paused = paused;
+  try {
+    await mustChange('POST', paused ? '/v1/emulator/pause' : '/v1/emulator/resume');
+  } catch (error) {
+    // The emulator did not change: neither does the page.
+    page.paused = before.paused;
+    page.userPaused = before.userPaused;
+    refreshControls();
+    throw error;
+  }
   if (paused) {
-    await page.emu.pause();
     if (page.emu.audio) page.emu.audio.suspend();
     overlay.textContent = 'Paused';
     overlay.hidden = !byUser;
   } else {
-    await page.emu.resume();
-    if (page.emu.audio && !page.muted) page.emu.audio.resume();
+    if (page.emu.audio) page.emu.audio.resume();
     overlay.hidden = true;
+    page.input.resendHeld();
   }
   refreshControls();
 }
@@ -2040,6 +2075,10 @@ async function restart() {
   if (!page.emu || !page.app) return;
   // A stopped emulator answers no request: say so again and leave it.
   if (page.ended && page.ended.stopped) { showEnded(); return; }
+  // A paused emulator stays paused through a new session: the game would be
+  // launched and never run (and an N-Gage 2.0 game's launch would wait a
+  // minute for the N-Gage application).
+  if (page.paused) await setPaused(false, true);
   const app = page.app;
   page.app = null;
   refreshControls();
@@ -2049,18 +2088,28 @@ async function restart() {
   // down until the game is up again (launch), so that nothing from the other
   // players arrives in between.
   if (page.net) page.net.hold();
-  await page.emu.call('DELETE', '/v1/session');
-  await launch(app);
+  try {
+    await mustChange('DELETE', '/v1/session');
+    await launch(app);
+  } catch (error) {
+    // Leave the page with the game it had, so that Restart can be tried again.
+    if (!page.app) page.app = app;
+    if (page.net) page.net.release();
+    refreshControls();
+    throw error;
+  }
 }
 page.restart = restart;
 
 async function closeGame() {
   if (!page.emu || !page.app) return;
+  // The next game would start paused otherwise (see restart()).
+  if (page.paused) await setPaused(false, true);
   page.input.releaseAll();
   page.emu.module._eka2l1_web_save();
   // A room is for one game: leave it with the game.
   if (page.net) page.net.leave();
-  await page.emu.call('DELETE', '/v1/session');
+  await mustChange('DELETE', '/v1/session');
   page.app = null;
   page.source = null;
   overlay.hidden = true;
@@ -2077,12 +2126,12 @@ async function closeGame() {
 function followVisibility() {
   if (!page.emu) return;
   const hidden = document.visibilityState === 'hidden';
-  if (hidden && !(page.net && page.net.shared)) setPaused(true, false);
-  else if (!page.userPaused) setPaused(false, false);
+  if (hidden && !(page.net && page.net.shared)) setPaused(true, false).catch(reportError);
+  else if (!page.userPaused) setPaused(false, false).catch(reportError);
 }
 
 function wireControls() {
-  $('btn-pause').addEventListener('click', () => setPaused(!page.paused, true));
+  $('btn-pause').addEventListener('click', () => setPaused(!page.paused, true).catch(reportError));
   $('btn-menu').addEventListener('click', () => { refreshControls(); $('menu').showModal(); });
 
   // A menu entry closes the menu and then acts.
@@ -2094,13 +2143,17 @@ function wireControls() {
   entry('m-restart', restart);
   entry('m-mute', () => {
     page.muted = !page.muted;
-    page.emu.setMuted(page.muted || page.paused);
+    page.emu.setMuted(page.muted);
     refreshControls();
   });
   entry('m-fullscreen', () => {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+    if (document.fullscreenElement) return document.exitFullscreen().catch(() => {});
+    if (document.documentElement.requestFullscreen) return document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+    return undefined;
   });
+  // A browser without fullscreen for a page (Safari on an iPhone) gets no
+  // entry that does nothing.
+  if (!document.fullscreenEnabled) $('m-fullscreen').hidden = true;
   entry('m-controls', () => { renderControls(); $('controls').showModal(); });
   entry('m-display', () => { renderDisplay(); $('display').showModal(); refreshEnhance(); });
   entry('m-saves', async () => { await renderSaves(); $('saves').showModal(); });
@@ -2159,14 +2212,30 @@ function wireControls() {
 }
 
 function wireAudio() {
-  // Browsers only allow sound after a user gesture.
+  // Browsers only allow sound after a user gesture. Every gesture tries until
+  // sound has started: one made while the game was still loading, or one
+  // whose start failed, must not leave the "for sound" overlay over the game
+  // with nothing listening any more.
   const unlock = () => {
-    page.emu.enableAudio().then(() => { if (page.muted || page.paused) page.emu.setMuted(true); })
-      .catch((error) => console.warn('audio unavailable:', error));
     if (!page.paused) overlay.hidden = true;
+    if (page.emu.audio) { stop(); return; }
+    page.emu.enableAudio()
+      .then(() => {
+        if (!page.emu.audio) return;
+        stop();
+        page.emu.setMuted(page.muted);
+        // Sound started by a gesture made while the game is paused waits
+        // for the game.
+        if (page.paused) page.emu.audio.suspend();
+      })
+      .catch((error) => console.warn('audio unavailable:', error));
   };
-  window.addEventListener('keydown', unlock, { once: true });
-  window.addEventListener('pointerdown', unlock, { once: true });
+  const stop = () => {
+    window.removeEventListener('keydown', unlock);
+    window.removeEventListener('pointerdown', unlock);
+  };
+  window.addEventListener('keydown', unlock);
+  window.addEventListener('pointerdown', unlock);
   page.input.onGamepadChange = (count) => {
     if (count > 0) unlock();
     page.gamepads = count;
