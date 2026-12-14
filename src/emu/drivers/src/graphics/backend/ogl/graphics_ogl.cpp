@@ -494,16 +494,23 @@ namespace eka2l1::drivers {
     }
 
     void ogl_graphics_driver::commit_upscale_shader_change() {
-        if (pending_upscale_shader_.empty()) {
+        std::string pending;
+        {
+            const std::lock_guard<std::mutex> guard(upscale_shader_lock_);
+            pending = std::move(pending_upscale_shader_);
+            pending_upscale_shader_.clear();
+        }
+
+        if (pending.empty()) {
             return;
         }
 
         std::string extra_header = "";
 
-        if ((pending_upscale_shader_ == "default") || (pending_upscale_shader_ == "Default")) {
-            pending_upscale_shader_ = sprite_upscaled_f_path;
+        if ((pending == "default") || (pending == "Default")) {
+            pending = sprite_upscaled_f_path;
         } else {
-            pending_upscale_shader_ = "resources//upscale//" + pending_upscale_shader_ + ".frag";
+            pending = "resources//upscale//" + pending + ".frag";
             if (is_gles) {
                 extra_header = "#version 300 es\n";
             } else {
@@ -512,12 +519,12 @@ namespace eka2l1::drivers {
         }
 
         auto sprite_norm_vertex_module = std::make_unique<ogl_shader_module>(eka2l1::runtime_resource_path(sprite_norm_v_path), shader_module_type::vertex);
-        auto sprite_upscale_fragment_module = std::make_unique<ogl_shader_module>(eka2l1::runtime_resource_path(pending_upscale_shader_), shader_module_type::fragment, extra_header);
+        auto sprite_upscale_fragment_module = std::make_unique<ogl_shader_module>(eka2l1::runtime_resource_path(pending), shader_module_type::fragment, extra_header);
 
         auto upscale_program_new = std::make_unique<ogl_shader_program>();
 
+        // A shader that did not compile keeps the program that was there.
         if (!upscale_program_new->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get())) {
-            pending_upscale_shader_.clear();
             return;
         }
 
@@ -530,11 +537,10 @@ namespace eka2l1::drivers {
         pixel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_pixelDelta").value_or(-1);
         in_position_loc_upscale = upscale_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc_upscale = upscale_program->get_attrib_location("in_texcoord").value_or(-1);
-
-        pending_upscale_shader_.clear();
     }
 
     void ogl_graphics_driver::set_upscale_shader(const std::string &name) {
+        const std::lock_guard<std::mutex> guard(upscale_shader_lock_);
         if (name.empty()) {
             pending_upscale_shader_ = "Default";
             active_upscale_shader_ = "Default";
@@ -2419,6 +2425,7 @@ namespace eka2l1::drivers {
     }
 
     std::string ogl_graphics_driver::get_active_upscale_shader() const {
+        const std::lock_guard<std::mutex> guard(upscale_shader_lock_);
         return active_upscale_shader_;
     }
 }
